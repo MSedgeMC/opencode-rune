@@ -138,6 +138,13 @@ pub fn open_by_id(s: &mut App, id: &str, tx: &mut Tx) {
         None => (source::entry_key(crate::servers::runtime::active(s), id), false, Some(id.to_owned())),
     };
     let st = s.kernel.slots.get_mut(&AUTOMATIONS);
+    if pending.is_some() {
+        // Its rows aren't loaded yet: mark every server due so `source::poll` fetches now and
+        // `loading` stays true until they arrive, instead of dropping the pending open.
+        for srv in st.servers.values_mut() {
+            srv.phase = source::FetchPhase::Idle;
+        }
+    }
     st.selected = Some(key);
     st.pending_open_id = pending;
     if done {

@@ -69,14 +69,34 @@ pub fn resolved_label<S: TimelineHost>(s: &S, origin: &Origin) -> Option<String>
     IncomingOrigin::from_origin(origin).and_then(|o| resolved_incoming_label(s, o))
 }
 
+/// A session's real name: trimmed, and `None` when it's missing or a timestamped fallback
+/// (`New session - <ISO>`, `Child session - <ISO>`), as `isFallbackTitle` reads it. The
+/// session ref already leaves out archived and active sessions, so nothing else is consulted.
+fn real_title(title: &str) -> Option<String> {
+    let title = title.trim();
+    (!title.is_empty() && !is_fallback_title(title)).then(|| title.to_owned())
+}
+
+/// `New session - 2026-07-11T09:20:00.000Z`, as `packages/util/src/session-title-fallback.ts:3`
+/// reads a title the server hasn't named yet.
+fn is_fallback_title(title: &str) -> bool {
+    let Some(stamp) = title.strip_prefix("New session - ").or_else(|| title.strip_prefix("Child session - ")) else {
+        return false;
+    };
+    let b = stamp.as_bytes();
+    b.len() == 24 && b.iter().enumerate().all(|(i, c)| match i {
+        4 | 7 => *c == b'-',
+        10 => *c == b'T',
+        13 | 16 => *c == b':',
+        19 => *c == b'.',
+        23 => *c == b'Z',
+        _ => c.is_ascii_digit(),
+    })
+}
+
 fn resolved_incoming_label<S: TimelineHost>(s: &S, origin: IncomingOrigin<'_>) -> Option<String> {
     match origin {
-        IncomingOrigin::Session { session_id } => match s.session_ref(session_id) {
-            Some(r) => Some(r.title).filter(|t| !t.trim().is_empty()),
-            None => s
-                .session_title(session_id)
-                .filter(|t| !t.trim().is_empty() && t != opencode_i18n::t!("rune.session.untitled")),
-        },
+        IncomingOrigin::Session { session_id } => s.session_ref(session_id).and_then(|r| real_title(&r.title)),
         IncomingOrigin::Automation { automation_id, name, .. } => s
             .automation_name(automation_id)
             .filter(|t| !t.trim().is_empty())
