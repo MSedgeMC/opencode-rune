@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use opencode_kernel::{CommandEntry, Feature, KernelBuilder, OverlayRegistration, Slot};
+use opencode_kit::model::{AutomationInfo, AutomationStatus};
 use opencode_kit::servers::ServerKey;
 use rune::{Icon, TextEdit, Tx};
 
@@ -114,24 +115,29 @@ pub fn open(s: &mut App, tx: &mut Tx) {
     tx.instant();
 }
 
-/// Looks up a loaded automation's name by id, checking the active server first.
-pub fn name_of(s: &App, id: &str) -> Option<String> {
+fn find_row<'a>(s: &'a App, id: &str) -> Option<(&'a ServerKey, &'a AutomationInfo)> {
     let st = s.kernel.slots.get(&AUTOMATIONS);
     let active = crate::servers::runtime::active(s);
-    let from = |srv: &ServerState| srv.rows.iter().find(|r| r.id == id).map(|r| r.name.clone()).filter(|n| !n.trim().is_empty());
-    st.servers.get(active).and_then(from).or_else(|| st.servers.values().find_map(from))
+    let at = |k: &'a ServerKey, srv: &'a ServerState| srv.rows.iter().find(|r| r.id == id).map(|r| (k, r));
+    st.servers.get_key_value(active).and_then(|(k, srv)| at(k, srv)).or_else(|| st.servers.iter().find_map(|(k, srv)| at(k, srv)))
 }
 
-/// Opens /automations and selects automation `id` if loaded.
+/// Looks up a loaded automation's name by id, checking the active server first.
+pub fn name_of(s: &App, id: &str) -> Option<String> {
+    find_row(s, id).map(|(_, r)| r.name.clone()).filter(|n| !n.trim().is_empty())
+}
+
+/// Opens /automations and selects automation `id`, pre-seeding the active server key when rows
+/// haven't loaded yet and expanding the Done group if the matched automation is Done.
 pub fn open_by_id(s: &mut App, id: &str, tx: &mut Tx) {
-    let key = {
-        let st = s.kernel.slots.get(&AUTOMATIONS);
-        let active = crate::servers::runtime::active(s);
-        let find = |k: &ServerKey, srv: &ServerState| srv.rows.iter().any(|r| r.id == id).then(|| source::entry_key(k, id));
-        st.servers.get(active).and_then(|srv| find(active, srv)).or_else(|| st.servers.iter().find_map(|(k, srv)| find(k, srv)))
+    let (key, done) = match find_row(s, id) {
+        Some((srv, row)) => (source::entry_key(srv, id), row.status == AutomationStatus::Done),
+        None => (source::entry_key(crate::servers::runtime::active(s), id), false),
     };
-    if let Some(key) = key {
-        s.kernel.slots.get_mut(&AUTOMATIONS).selected = Some(key);
+    let st = s.kernel.slots.get_mut(&AUTOMATIONS);
+    st.selected = Some(key);
+    if done {
+        st.show_done = true;
     }
     open(s, tx);
 }

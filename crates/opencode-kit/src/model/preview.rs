@@ -271,7 +271,7 @@ fn write_origin(w: &mut W, origin: Option<&Origin>) {
         Some(Origin::Voice { label, transcript }) => {
             w.0.push(3);
             w.os(label.as_deref());
-            w.os(transcript.as_deref());
+            w.os(transcript.as_deref().filter(|t| t.len() <= INLINE_MAX));
         }
         Some(Origin::External { label, url }) => {
             w.0.push(4);

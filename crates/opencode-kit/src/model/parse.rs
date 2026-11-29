@@ -105,7 +105,7 @@ pub fn parse_message(m: &Value) -> Option<Message> {
                 set_user_files(&id, files);
             }
             let raw_text = s(&m["text"]);
-            let origin = crate::origin::Origin::parse(&m["metadata"], &raw_text);
+            let origin = crate::origin::Origin::parse(&m["metadata"]);
             // The mentions' offsets count from the user's own words (`request.ts`), which quotes
             // lead since opencode#66247.
             let (text, aligned) = quoted_text(&id, raw_text, &m["metadata"]);

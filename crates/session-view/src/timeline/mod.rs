@@ -77,7 +77,7 @@ pub enum RowContent {
     TurnFooter { reply: Option<usize>, anchor: usize, interrupted: bool, sources: bool },
     /// A prompt's images, and a tool's (by id, in messages `start..end`): built, and so
     /// fetched and decoded, only when the row mounts.
-    UserImages { id: String, pt: f32 },
+    UserImages { id: String, pt: f32, incoming: bool },
     ToolImages { start: usize, end: usize, tool: String },
     /// Changed files: the run that ended at message `idle` (its idle marker), from prompt
     /// `from`, which changed `files`.
@@ -305,7 +305,7 @@ impl RowSpec {
                         let meta = prompt_meta(s, t, Some(*message));
                         let (turn, more) = if s.assistive() { (turn_of(t, *message), s.more_above(&t.session)) } else { ((0, 0), false) };
                         let look = (p.theme, p.generation, p.dark, opencode_i18n::locale().id(), crate::style::hover_none());
-                        let ver = (&t.session, id.as_str(), text.as_str(), (origin, origin_lbl), [*above, *below, fold.past, s.fold_user_messages(), open, tr_open, self.streaming, s.smooth_timeline()], (look, fold.viewport.to_bits(), [top.to_bits(), self.room_under(s).to_bits()], crate::scroller::device_scale().to_bits()), find_ver, s.user_status_version(id), &meta, crate::style::content_w().to_bits(), (turn, more, s.assistive()));
+                        let ver = (&t.session, id.as_str(), text.as_str(), (origin, origin_lbl), [*above, *below, fold.past, s.fold_user_messages(), open, tr_open, self.streaming, s.smooth_timeline(), s.can_open_session(), s.can_open_automation()], (look, fold.viewport.to_bits(), [top.to_bits(), self.room_under(s).to_bits()], crate::scroller::device_scale().to_bits()), find_ver, s.user_status_version(id), &meta, crate::style::content_w().to_bits(), (turn, more, s.assistive()));
                         return rune::memo(self.key.clone(), ver, || {
                             ROW_BUILDS.set(ROW_BUILDS.get() + 1);
                             let run = Place { above: *above, below: *below, top: *top, fold: *fold };
@@ -351,8 +351,9 @@ impl RowSpec {
                     Some(item) => {
                         let cards = crate::user_parts::quotes_on_message(s, p, id, &item.text, true);
                         let label = if cards.is_some() { item.text.clone() } else { s.pending_steer_label(item) };
+                        let origin = model::inbox_origin(id);
                         let run = Place { above: *above, below: *below, top: *top, fold: *fold };
-                        user_bubble(s, p, &t.session, id, &label, None, run, 0.0, Some(pending_key), cards, &prompt_meta(s, t, None))
+                        user_bubble(s, p, &t.session, id, &label, origin.as_ref(), run, 0.0, Some(pending_key), cards, &prompt_meta(s, t, None))
                     }
                     None => col(),
                 }
@@ -379,7 +380,7 @@ impl RowSpec {
             // Held room keeps a line of room over Working, which streaming text draws into (#304).
             RowContent::TurnTail { run, reply, anchor, busy, tail } => col().w_full().pt(crate::line_reveal::room(s)).child(turn_tail(s, p, t, run, *reply, *anchor, *busy, *tail)),
             RowContent::TurnFooter { reply, anchor, interrupted, sources } => settled_tail(s, p, t, *reply, *anchor, *interrupted, *sources, reply.is_some() && latest_copy == *reply),
-            RowContent::UserImages { id, pt } => attachments::view(s, p, id).map_or_else(col, |a| col().w_full().child(a)).pt(*pt),
+            RowContent::UserImages { id, pt, incoming } => attachments::view(s, p, id, *incoming).map_or_else(col, |a| col().w_full().child(a)).pt(*pt),
             RowContent::ToolImages { start, end, tool } => {
                 let files = t.messages[*start..*end].iter().find_map(|m| match m {
                     Message::Assistant(a) => a.parts.iter().find_map(|part| match part {
@@ -685,12 +686,12 @@ pub fn row_keys<S: TimelineHost>(s: &S, t: &Transcript) -> Vec<String> {
 /// its bubble: 4 in a run (`above`), 8 under its pictures or where it starts the session, else
 /// 16 (`rhythm` knows what it stands under). With `older` messages still to land above it
 /// doesn't start the session.
-pub fn prompt_images(out: &mut Vec<RowSpec>, id: &str, older: bool, above: bool) -> f32 {
+pub fn prompt_images(out: &mut Vec<RowSpec>, id: &str, older: bool, above: bool, incoming: bool) -> f32 {
     let start = out.is_empty() && !older;
     let gallery = attachments::any(id);
     if gallery {
         let pt = if start { 8.0 } else { 16.0 };
-        out.push(RowSpec { key: format!("ui-{id}"), content: RowContent::UserImages { id: id.to_owned(), pt }, streaming: false, under: 0.0, divider: None });
+        out.push(RowSpec { key: format!("ui-{id}"), content: RowContent::UserImages { id: id.to_owned(), pt, incoming }, streaming: false, under: 0.0, divider: None });
     }
     if above { 4.0 } else if start || gallery { 8.0 } else { 16.0 }
 }

@@ -520,7 +520,9 @@ fn inbox_hash<S: TimelineHost>(s: &S, session: &str) -> u64 {
     let mut h = hasher();
     if let Some(i) = s.inbox_for(session) {
         for item in &i.items {
-            (&item.id, &item.text, std::mem::discriminant(&item.delivery), item.files.len()).hash(&mut h);
+            let origin = model::inbox_origin(&item.id);
+            let label = origin.as_ref().and_then(|o| super::origin::resolved_label(s, o));
+            (&item.id, &item.text, std::mem::discriminant(&item.delivery), item.files.len(), origin, label).hash(&mut h);
         }
         i.compaction.hash(&mut h);
         for n in i.waiting_notices() {
