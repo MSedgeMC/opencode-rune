@@ -71,10 +71,12 @@ pub fn resolved_label<S: TimelineHost>(s: &S, origin: &Origin) -> Option<String>
 
 fn resolved_incoming_label<S: TimelineHost>(s: &S, origin: IncomingOrigin<'_>) -> Option<String> {
     match origin {
-        IncomingOrigin::Session { session_id } => s
-            .session_title(session_id)
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| s.session_ref(session_id).map(|r| r.label(session_id).to_owned())),
+        IncomingOrigin::Session { session_id } => match s.session_ref(session_id) {
+            Some(r) => Some(r.title).filter(|t| !t.trim().is_empty()),
+            None => s
+                .session_title(session_id)
+                .filter(|t| !t.trim().is_empty() && t != opencode_i18n::t!("rune.session.untitled")),
+        },
         IncomingOrigin::Automation { automation_id, name, .. } => s
             .automation_name(automation_id)
             .filter(|t| !t.trim().is_empty())
@@ -141,7 +143,7 @@ pub fn voice_footer<S: TimelineHost>(
                 tx.keep_on_screen(if opening {
                     row_key.clone()
                 } else {
-                    format!("{row_key}/voice-transcript-toggle")
+                    format!("{row_key}/voice-footer/voice-meta/voice-transcript-toggle")
                 });
             })
             .child(text(toggle_label).font(PROMPT_META).color(p.faint).group_color(p.muted))
@@ -201,11 +203,10 @@ pub fn incoming_card<S: TimelineHost>(
     let fill = p.layer1;
     let mut card = col()
         .key("bubble")
-        .w_full()
         .max_w(BUBBLE_MAX)
+        .shrink()
         .px(12.0)
-        .pt(8.0)
-        .pb(10.0)
+        .py(8.0)
         .corners([10.0; 4])
         .fill(fill)
         .box_shadow(Pal::ring_in(p.border))
@@ -241,7 +242,10 @@ pub fn incoming_card<S: TimelineHost>(
         face = face.child(meta_line(p, meta, pending, open, smooth, true));
     }
 
-    let c = col().w_full().pt(place.top).child(row().w_full().justify_start().child(face));
+    let c = col()
+        .w_full()
+        .pt(place.top)
+        .child(row().w_full().justify_start().child(row().w_frac(0.82).justify_start().child(face)));
     match status {
         Some(status) => c.child(row().key("actions").w_full().h(20.0).mt(8.0).justify_start().child(status)),
         None => c.child(meta_room(p, id, steer, place.below, smooth, true)),
@@ -297,13 +301,13 @@ fn provenance_header<S: TimelineHost>(s: &S, p: &Pal, origin: IncomingOrigin<'_>
     };
     let mut header = row()
         .key("origin-header")
-        .w_full()
+        .min_w(0.0)
         .min_h(18.0)
         .pr(24.0)
         .center_y()
         .child(content);
     if has_body {
-        header = header.mb(4.0);
+        header = header.mb(2.0);
     }
     header
 }

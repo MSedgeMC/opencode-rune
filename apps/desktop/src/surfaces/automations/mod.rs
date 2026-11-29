@@ -54,6 +54,8 @@ pub struct State {
     pub fixture_mode: bool,
     pub query: TextEdit,
     pub selected: Option<String>,
+    /// Deferred deep-link target when `open_by_id` ran before rows finished loading.
+    pub pending_open_id: Option<String>,
     pub show_done: bool,
     /// The long prompts, code and outputs the reader opened in the inspector.
     pub folds: fold::Folds,
@@ -72,6 +74,7 @@ impl Default for State {
             fixture_mode: false,
             query: TextEdit::default(),
             selected: None,
+            pending_open_id: None,
             show_done: false,
             folds: fold::Folds::default(),
             mutate: MutatePhase::Idle,
@@ -130,12 +133,13 @@ pub fn name_of(s: &App, id: &str) -> Option<String> {
 /// Opens /automations and selects automation `id`, pre-seeding the active server key when rows
 /// haven't loaded yet and expanding the Done group if the matched automation is Done.
 pub fn open_by_id(s: &mut App, id: &str, tx: &mut Tx) {
-    let (key, done) = match find_row(s, id) {
-        Some((srv, row)) => (source::entry_key(srv, id), row.status == AutomationStatus::Done),
-        None => (source::entry_key(crate::servers::runtime::active(s), id), false),
+    let (key, done, pending) = match find_row(s, id) {
+        Some((srv, row)) => (source::entry_key(srv, id), row.status == AutomationStatus::Done, None),
+        None => (source::entry_key(crate::servers::runtime::active(s), id), false, Some(id.to_owned())),
     };
     let st = s.kernel.slots.get_mut(&AUTOMATIONS);
     st.selected = Some(key);
+    st.pending_open_id = pending;
     if done {
         st.show_done = true;
     }

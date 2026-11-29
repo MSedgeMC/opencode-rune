@@ -198,7 +198,9 @@ fn list_row(s: &App, p: &Pal, entry: &Entry, selected: bool, context: Vec<String
         .hover(if selected { Color::TRANSPARENT } else { p.hover })
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
-            s.kernel.slots.get_mut(&AUTOMATIONS).selected = Some(key.clone());
+            let st = s.kernel.slots.get_mut(&AUTOMATIONS);
+            st.selected = Some(key.clone());
+            st.pending_open_id = None;
         })
         .child(lines)
         .children(note(s, info).map(|n| chip(p, n)))

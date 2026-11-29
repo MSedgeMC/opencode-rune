@@ -16,7 +16,7 @@ impl Origin {
     /// Parses message provenance from `metadata.origin`, falling back to legacy
     /// `metadata.automation`.
     pub fn parse(metadata: &Value) -> Option<Origin> {
-        if let Some(o) = metadata.get("origin").filter(|v| v.is_object())
+        if let Some(o) = metadata.get("origin")
             && let Some(parsed) = parse_origin(o, metadata)
         {
             return Some(parsed);
