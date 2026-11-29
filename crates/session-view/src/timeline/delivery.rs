@@ -34,9 +34,9 @@ pub(super) fn rows(out: &mut Vec<RowSpec>, messages: &[Message], span: std::ops:
     let mut prev = None;
     while let Some(i) = prompts.next() {
         let m = &messages[i];
-        let Message::User { id, text } = m else { continue };
+        let Message::User { id, text, origin } = m else { continue };
         let above = prev.is_some_and(|p| joins(p, m));
-        let below = prompts.peek().map_or_else(|| at_end && pending.is_some_and(|n| prompts_join(text, n)), |n| joins(m, &messages[*n]));
+        let below = prompts.peek().map_or_else(|| at_end && origin.is_none() && pending.is_some_and(|n| prompts_join(text, n)), |n| joins(m, &messages[*n]));
         let top = prompt_images(out, id, older, above);
         if !text.trim().is_empty() || !model::user_comments(id).is_empty() {
             out.push(RowSpec { key: format!("u-{id}"), content: RowContent::User { message: i, above, below, top, fold: fold(id) }, streaming: false, under: 0.0, divider: None });

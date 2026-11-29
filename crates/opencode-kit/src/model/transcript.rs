@@ -165,8 +165,9 @@ impl Transcript {
                 if !id.is_empty() && !self.messages.iter().any(|m| m.id() == id) {
                     set_user_created(&id, d["time"]["created"].as_i64().unwrap_or(now));
                     let text = s(&d["text"]);
+                    let origin = crate::origin::Origin::parse(&d["metadata"], &text);
                     crate::mention::record(&id, &text, d);
-                    self.messages.push(Message::User { id, text });
+                    self.messages.push(Message::User { id, text, origin });
                 }
             }
             "session.step.started" => {

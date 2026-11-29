@@ -114,6 +114,28 @@ pub fn open(s: &mut App, tx: &mut Tx) {
     tx.instant();
 }
 
+/// Looks up a loaded automation's name by id, checking the active server first.
+pub fn name_of(s: &App, id: &str) -> Option<String> {
+    let st = s.kernel.slots.get(&AUTOMATIONS);
+    let active = crate::servers::runtime::active(s);
+    let from = |srv: &ServerState| srv.rows.iter().find(|r| r.id == id).map(|r| r.name.clone()).filter(|n| !n.trim().is_empty());
+    st.servers.get(active).and_then(from).or_else(|| st.servers.values().find_map(from))
+}
+
+/// Opens /automations and selects automation `id` if loaded.
+pub fn open_by_id(s: &mut App, id: &str, tx: &mut Tx) {
+    let key = {
+        let st = s.kernel.slots.get(&AUTOMATIONS);
+        let active = crate::servers::runtime::active(s);
+        let find = |k: &ServerKey, srv: &ServerState| srv.rows.iter().any(|r| r.id == id).then(|| source::entry_key(k, id));
+        st.servers.get(active).and_then(|srv| find(active, srv)).or_else(|| st.servers.iter().find_map(|(k, srv)| find(k, srv)))
+    };
+    if let Some(key) = key {
+        s.kernel.slots.get_mut(&AUTOMATIONS).selected = Some(key);
+    }
+    open(s, tx);
+}
+
 /// Opens the session referenced by an automation (model.ts:openSession).
 pub fn open_session(s: &mut App, server: &ServerKey, session_id: &str, tx: &mut Tx) {
     if *server != *crate::servers::runtime::active(s) {

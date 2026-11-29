@@ -15,6 +15,7 @@ pub mod attachments;
 mod delivery;
 mod dividers;
 mod group_hash;
+pub mod origin;
 pub mod parts;
 mod projection;
 pub mod rhythm;
@@ -291,7 +292,7 @@ impl RowSpec {
                     });
                 }
                 RowContent::User { message, above, below, top, fold } => {
-                    if let Message::User { id, text, .. } = &t.messages[*message]
+                    if let Message::User { id, text, origin } = &t.messages[*message]
                         && s.user_glow_at(id).is_none()
                         && !s.user_menu_open_on(id)
                         && model::user_comments(id).is_empty()
@@ -299,15 +300,16 @@ impl RowSpec {
                         && !text.contains("ses_")
                     {
                         let open = s.expanded().contains(&crate::fold::key(id));
+                        let tr_open = matches!(origin, Some(model::Origin::Voice { transcript: Some(_), .. })) && s.expanded().contains(&origin::transcript_key(id));
+                        let origin_lbl = origin.as_ref().and_then(|o| origin::resolved_label(s, o));
                         let meta = prompt_meta(s, t, Some(*message));
-                        // A turn's place is only for its heading, which only a reader gets.
                         let (turn, more) = if s.assistive() { (turn_of(t, *message), s.more_above(&t.session)) } else { ((0, 0), false) };
                         let look = (p.theme, p.generation, p.dark, opencode_i18n::locale().id(), crate::style::hover_none());
-                        let ver = (&t.session, id.as_str(), text.as_str(), [*above, *below, fold.past, s.fold_user_messages(), open, self.streaming, s.smooth_timeline()], (look, fold.viewport.to_bits(), [top.to_bits(), self.room_under(s).to_bits()], crate::scroller::device_scale().to_bits()), find_ver, s.user_status_version(id), &meta, crate::style::content_w().to_bits(), turn, more, s.assistive());
+                        let ver = (&t.session, id.as_str(), text.as_str(), (origin, origin_lbl), [*above, *below, fold.past, s.fold_user_messages(), open, tr_open, self.streaming, s.smooth_timeline()], (look, fold.viewport.to_bits(), [top.to_bits(), self.room_under(s).to_bits()], crate::scroller::device_scale().to_bits()), find_ver, s.user_status_version(id), &meta, crate::style::content_w().to_bits(), (turn, more, s.assistive()));
                         return rune::memo(self.key.clone(), ver, || {
                             ROW_BUILDS.set(ROW_BUILDS.get() + 1);
                             let run = Place { above: *above, below: *below, top: *top, fold: *fold };
-                            self.wrap_turn(s, turn, more, text, user_bubble(s, p, &t.session, id, text, run, 0.0, None, None, &meta))
+                            self.wrap_turn(s, turn, more, text, user_bubble(s, p, &t.session, id, text, origin.as_ref(), run, 0.0, None, None, &meta))
                         });
                     }
                 }
@@ -332,10 +334,10 @@ impl RowSpec {
         ROW_BUILDS.set(ROW_BUILDS.get() + 1);
         let el = match &self.content {
             RowContent::User { message, above, below, top, fold } => match &t.messages[*message] {
-                Message::User { id, text, .. } => {
+                Message::User { id, text, origin } => {
                     let glow = s.user_glow_at(id).map_or(0.0, |at| crate::knobs::glow(k, s.clock() - at));
                     let run = Place { above: *above, below: *below, top: *top, fold: *fold };
-                    let bubble = user_bubble(s, p, &t.session, id, text, run, glow, None, crate::user_parts::quotes_on_message(s, p, id, text, false), &prompt_meta(s, t, Some(*message)));
+                    let bubble = user_bubble(s, p, &t.session, id, text, origin.as_ref(), run, glow, None, crate::user_parts::quotes_on_message(s, p, id, text, false), &prompt_meta(s, t, Some(*message)));
                     if !s.assistive() {
                         return self.wrap(s, bubble);
                     }
@@ -350,7 +352,7 @@ impl RowSpec {
                         let cards = crate::user_parts::quotes_on_message(s, p, id, &item.text, true);
                         let label = if cards.is_some() { item.text.clone() } else { s.pending_steer_label(item) };
                         let run = Place { above: *above, below: *below, top: *top, fold: *fold };
-                        user_bubble(s, p, &t.session, id, &label, run, 0.0, Some(pending_key), cards, &prompt_meta(s, t, None))
+                        user_bubble(s, p, &t.session, id, &label, None, run, 0.0, Some(pending_key), cards, &prompt_meta(s, t, None))
                     }
                     None => col(),
                 }

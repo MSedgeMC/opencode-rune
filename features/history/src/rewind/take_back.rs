@@ -21,7 +21,7 @@ pub type TakeBack = opencode_runtime::machines::take_back::TakeBack<SavedDraft>;
 /// prompt each start a run of their own (`session-domain.ts:7-27` `selectUnansweredPrompt`).
 pub fn unanswered(messages: &[Message]) -> Option<(&str, &str)> {
     let at = messages.iter().rposition(|m| matches!(m, Message::User { .. }))?;
-    let Message::User { id, text } = &messages[at] else { return None };
+    let Message::User { id, text, .. } = &messages[at] else { return None };
     let answered = messages[at + 1..].iter().any(|m| match m {
         Message::Note { .. } | Message::Compaction(_) => true,
         // The synthetic messages the transcript keeps: a restart, and a background shell's,

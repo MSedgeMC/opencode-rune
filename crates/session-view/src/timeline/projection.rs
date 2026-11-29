@@ -501,7 +501,7 @@ fn shape(m: &Message, detail: &crate::detail::Detail, script_diffs: bool) -> u64
         }
     };
     match m {
-        Message::User { id, text } => (0u8, id, text.trim().is_empty()).hash(&mut h),
+        Message::User { id, text, origin } => (0u8, id, text.trim().is_empty(), origin).hash(&mut h),
         Message::Assistant(a) => {
             1u8.hash(&mut h);
             step(&mut h, a);

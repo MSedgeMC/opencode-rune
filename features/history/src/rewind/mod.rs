@@ -267,7 +267,7 @@ pub fn rewind_to(host: &mut dyn RewindHost, session: &str, message_id: &str, _tx
     }
     let Some(body) = host.transcript(session).and_then(|t| {
         t.messages.iter().find_map(|m| match m {
-            Message::User { id, text } if id == message_id => Some(text.clone()),
+            Message::User { id, text, .. } if id == message_id => Some(text.clone()),
             _ => None,
         })
     }) else {
@@ -680,7 +680,7 @@ fn message_body(host: &dyn RewindHost, session: &str, mid: &str) -> Option<Strin
     let t = host.transcript(session)?;
     let shown = t.visible_len(revert);
     t.messages[..shown].iter().find_map(|m| match m {
-        Message::User { id, text } if id == mid => Some(text.clone()),
+        Message::User { id, text, .. } if id == mid => Some(text.clone()),
         _ => None,
     })
 }

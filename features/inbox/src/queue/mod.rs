@@ -525,7 +525,7 @@ fn finish_inbox(host: &mut dyn QueueHost, sid: &str, change: InboxChange) -> boo
             if let Some(t) = host.transcripts_mut().get_mut(sid)
                 && !t.messages.iter().any(|m| m.id() == item.id)
             {
-                t.messages.push(Message::User { id: item.id, text: item.text });
+                t.messages.push(Message::User { id: item.id, text: item.text, origin: None });
             }
             true
         }

@@ -333,7 +333,7 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
     // the server delivers it to the end of the transcript: the turn it starts opens its own tail
     // under it, and the tail above seals in place.
     let mut prev = match messages.last() {
-        Some(Message::User { text, .. }) if steps.is_empty() && !inp.runs_off && !waits => Some(text.as_str()),
+        Some(Message::User { text, origin: None, .. }) if steps.is_empty() && !inp.runs_off && !waits => Some(text.as_str()),
         _ => None,
     };
     let pending = &inp.pending;
