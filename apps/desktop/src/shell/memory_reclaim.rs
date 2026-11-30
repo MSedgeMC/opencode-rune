@@ -3,56 +3,54 @@
 //! (such as the Thinking spinner or blinking caret) never block reclamation indefinitely.
 
 use std::collections::HashSet;
-use std::time::Duration;
 
 use opencode_kit::servers::ServerKey;
 
 use crate::{App, Route, files, windows};
 
 /// Periodic quiet sweep cadence while the window is active and `App::on_rest` cannot fire.
-const SWEEP_INTERVAL_MS: i64 = 30_000;
-const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+const SWEEP_INTERVAL_SECS: f64 = 30.0;
 
 /// Explicit state machine for the periodic quiet memory sweep.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum MemorySweep {
     /// Window is idle/rested; no periodic timer is armed until activity resumes.
     #[default]
     Rested,
-    Scheduled { due_ms: i64 },
+    Scheduled { due: f64 },
 }
 
 enum SweepEvent {
-    Poll { now_ms: i64, active: bool },
+    Poll { now: f64, active: bool },
     Rested,
 }
 
 enum SweepEffect {
     None,
-    Schedule(Duration),
-    Run { reschedule: Option<Duration> },
+    Schedule(f64),
+    Run { reschedule: Option<f64> },
 }
 
 fn step_sweep(state: &mut MemorySweep, event: SweepEvent) -> SweepEffect {
     match (*state, event) {
-        (MemorySweep::Rested, SweepEvent::Poll { now_ms, active: true }) => {
-            *state = MemorySweep::Scheduled { due_ms: now_ms.saturating_add(SWEEP_INTERVAL_MS) };
-            SweepEffect::Schedule(SWEEP_INTERVAL)
+        (MemorySweep::Rested, SweepEvent::Poll { now, active: true }) => {
+            let due = now + SWEEP_INTERVAL_SECS;
+            *state = MemorySweep::Scheduled { due };
+            SweepEffect::Schedule(due)
         }
         (MemorySweep::Rested, SweepEvent::Poll { active: false, .. }) => SweepEffect::None,
-        (MemorySweep::Scheduled { due_ms }, SweepEvent::Poll { now_ms, active }) if now_ms >= due_ms => {
+        (MemorySweep::Scheduled { due }, SweepEvent::Poll { now, active }) if now + 1e-6 >= due => {
             if active {
-                *state = MemorySweep::Scheduled { due_ms: now_ms.saturating_add(SWEEP_INTERVAL_MS) };
-                SweepEffect::Run { reschedule: Some(SWEEP_INTERVAL) }
+                let next = now + SWEEP_INTERVAL_SECS;
+                *state = MemorySweep::Scheduled { due: next };
+                SweepEffect::Run { reschedule: Some(next) }
             } else {
                 *state = MemorySweep::Rested;
                 SweepEffect::Run { reschedule: None }
             }
         }
-        (MemorySweep::Scheduled { due_ms }, SweepEvent::Poll { now_ms, .. }) => {
-            let rem = (due_ms - now_ms).clamp(1, SWEEP_INTERVAL_MS) as u64;
-            SweepEffect::Schedule(Duration::from_millis(rem))
-        }
+        // Already armed on Rune's clock; do not re-push a new wake deadline on every poll.
+        (MemorySweep::Scheduled { .. }, SweepEvent::Poll { .. }) => SweepEffect::None,
         (_, SweepEvent::Rested) => {
             *state = MemorySweep::Rested;
             SweepEffect::None
@@ -66,16 +64,21 @@ pub(crate) static SWEEP: opencode_kernel::Slot<MemorySweep> = opencode_kernel::S
 /// image budgets across active and parked servers while active without forcing a redraw or
 /// re-arming periodic wakes once rested.
 pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx, changed: bool) {
-    let now_ms = *s.now_ms;
+    let now = *s.clock;
     let active = changed || !s.running.is_empty();
-    let effect = step_sweep(s.kernel.slots.get_or_default(&SWEEP), SweepEvent::Poll { now_ms, active });
+    let prev = s.kernel.slots.try_untracked(&SWEEP).copied().unwrap_or_default();
+    let mut next = prev;
+    let effect = step_sweep(&mut next, SweepEvent::Poll { now, active });
+    if next != prev {
+        *s.kernel.slots.get_or_default(&SWEEP) = next;
+    }
     match effect {
         SweepEffect::None => {}
-        SweepEffect::Schedule(d) => tx.wake_after(d),
+        SweepEffect::Schedule(due) => tx.wake_at(due),
         SweepEffect::Run { reschedule } => {
             sweep_all(s, false);
-            if let Some(d) = reschedule {
-                tx.wake_after(d);
+            if let Some(due) = reschedule {
+                tx.wake_at(due);
             }
         }
     }
@@ -84,7 +87,12 @@ pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx, changed: bool) {
 /// `App::on_rest`: full rest across the active server and every parked server, plus registered
 /// rest hooks and `mimalloc` purging. Disarms the periodic sweep until activity resumes.
 pub(crate) fn rest_all(s: &mut App, _: &mut rune::Tx) -> bool {
-    let _ = step_sweep(s.kernel.slots.get_or_default(&SWEEP), SweepEvent::Rested);
+    let prev = s.kernel.slots.try_untracked(&SWEEP).copied().unwrap_or_default();
+    let mut next = prev;
+    let _ = step_sweep(&mut next, SweepEvent::Rested);
+    if next != prev {
+        *s.kernel.slots.get_or_default(&SWEEP) = next;
+    }
     sweep_all(s, true);
     false
 }
@@ -129,11 +137,11 @@ pub(crate) fn on_tab_closed(s: &mut App, server: &ServerKey, id: &str, was_shown
             .cloned()
             .collect();
         for sid in std::iter::once(id.clone()).chain(subagents) {
-            s.pages.forget(&sid);
             if !other_unreported {
+                s.pages.forget(&sid);
                 s.transcripts.remove(&sid);
+                s.context_windows.forget(active_server.as_str(), &sid);
             }
-            s.context_windows.forget(active_server.as_str(), &sid);
             dropped_ids.push(sid);
         }
         if !was_shown {
@@ -284,7 +292,12 @@ fn sweep_current_server(s: &mut App, other_unreported: bool, full_rest: bool, is
         .collect();
     let removed = !gone.is_empty();
     if full_rest || removed {
-        let keep_id = |id: &str| kept_ids.contains(id);
+        let keep_pages: HashSet<String> = kept_ids
+            .iter()
+            .cloned()
+            .chain(s.transcripts.keys().filter(|id| other_unreported || kept(id)).cloned())
+            .collect();
+        let keep_id = |id: &str| keep_pages.contains(id);
         s.pages.rest(&keep_id);
         s.context_windows.retain(active_server.as_str(), &keep_id);
     }
@@ -336,4 +349,27 @@ fn retain_global_user_messages(s: &App) {
         .chain(inbox_ids)
         .collect();
     opencode_kit::model::retain_user_messages(&|id| messages.contains(id));
+}
+
+/// Bounds glibc's per-thread C-library arenas at startup on Linux/glibc before worker threads
+/// spawn, unless the caller explicitly configured `MALLOC_ARENA_MAX` or `GLIBC_TUNABLES`.
+/// Four arenas accommodate concurrent Mesa/Vulkan shader-compile, GLib/GIO, and fontconfig
+/// threads without letting 30+ app threads allocate unbounded 64 MiB glibc arenas.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+pub(crate) fn bound_glibc_arenas() {
+    const MAX_ARENAS: libc::c_int = 4;
+    if std::env::var_os("MALLOC_ARENA_MAX").is_some() {
+        return;
+    }
+    if std::env::var_os("GLIBC_TUNABLES")
+        .is_some_and(|v| v.to_string_lossy().contains("glibc.malloc.arena_max"))
+    {
+        return;
+    }
+    // SAFETY: `mallopt(M_ARENA_MAX, 4)` is a standard glibc tuning call invoked once at startup
+    // before worker threads spawn; failure is harmless and ignored.
+    unsafe {
+        let _ = libc::mallopt(libc::M_ARENA_MAX, MAX_ARENAS);
+    }
 }

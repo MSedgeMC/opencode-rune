@@ -55,6 +55,10 @@ enum SessionRead {
 enum ReadEvent {
     /// Request a session's pending permissions and forms immediately.
     ReadNow(String),
+    /// Re-fetch a session's pending permissions and forms even when already read on this
+    /// connection (e.g. after execution ends, since server interrupt drops pending permissions
+    /// without emitting `permission.replied`).
+    Reread(String),
     /// Reconcile inactive busy tabs and advance scheduled/retry timers at `now`.
     SyncTabs { tabs: Vec<(usize, String)>, now: f64 },
     /// A `Request::Pending` reply arrived for `session` at `epoch`.
@@ -129,6 +133,15 @@ impl RequestReads {
                     Some(SessionRead::Read | SessionRead::InFlight { .. }) => return Vec::new(),
                     Some(SessionRead::Retry { attempts, .. }) => *attempts,
                     Some(SessionRead::Scheduled { .. }) | None => 0,
+                };
+                let epoch = self.next_epoch();
+                self.sessions.insert(id.clone(), SessionRead::InFlight { epoch, attempts });
+                vec![ReadEffect::Fetch { session: id, epoch }]
+            }
+            ReadEvent::Reread(id) => {
+                let attempts = match self.sessions.get(&id) {
+                    Some(SessionRead::Retry { attempts, .. }) => *attempts,
+                    _ => 0,
                 };
                 let epoch = self.next_epoch();
                 self.sessions.insert(id.clone(), SessionRead::InFlight { epoch, attempts });
@@ -235,6 +248,15 @@ impl App {
         self.running.iter().any(|id| self.root_of(id) == root)
     }
 
+    /// Whether any direct child session of `session_id` is currently running (`hasRunningChild` in
+    /// `packages/app/src/shell/notifications/notification.tsx:33-43`): only direct children count
+    /// (a grandchild reports to its own parent, and running shells do not count).
+    pub(crate) fn has_running_child(&self, session_id: &str) -> bool {
+        self.running
+            .iter()
+            .any(|c| c != session_id && self.session(c).and_then(|s| s.parent.as_deref()) == Some(session_id))
+    }
+
     /// The permission and the form waiting on a person anywhere in `root`'s family, by request
     /// id (`sessionPermissionRequest`, `sessionFormRequest`). A permission with a reply on its way,
     /// or one auto-accept answers, doesn't wait (`needsUser`).
@@ -317,6 +339,16 @@ impl App {
             return;
         }
         let effects = self.request_reads.step(ReadEvent::ReadNow(id.to_owned()));
+        apply_effects(self, effects, None);
+    }
+
+    /// Re-reads `id`'s open permissions and forms from the server even if already read on this
+    /// connection, pruning stale requests that the server dropped without a settled SSE event.
+    pub(crate) fn reread_requests(&mut self, id: &str) {
+        if !matches!(&*self.source, Source::Live { requests: Some(_), .. }) {
+            return;
+        }
+        let effects = self.request_reads.step(ReadEvent::Reread(id.to_owned()));
         apply_effects(self, effects, None);
     }
 

@@ -138,7 +138,16 @@ impl App {
     /// Stops only the open session, as Desktop does. The server cancels its blocking work;
     /// detached background helpers keep running and can be stopped from their own pages.
     pub fn stop(&mut self) {
+        self.stop_tx(&mut rune::Tx::default());
+    }
+
+    /// Like [`Self::stop`], carrying the frame transaction so cancelling a pending session start
+    /// settles back to the draft tab cleanly.
+    pub fn stop_tx(&mut self, tx: &mut rune::Tx) {
         let Route::Session { id: sid, .. } = (*self.route).clone() else { return };
+        if self.cancel_start(&sid, tx) {
+            return;
+        }
         if !self.busy(&sid) || self.stops.has(&sid) {
             return;
         }
@@ -156,6 +165,8 @@ impl App {
             };
             if asked {
                 self.running.remove(&sid);
+                // Working goes and the turn's actions turn back to Send: glide them.
+                self.tail_moves(&sid);
                 // A stop that comes before the model has answered takes the prompt back.
                 crate::rewind::take_back::stopped(self, &sid);
             } else {
@@ -192,20 +203,33 @@ impl App {
 }
 
 /// Whether Escape stops the open session's run: it is one of `prompt.stop`'s keys, and the composer
-/// has focus while it runs or its stop settles (the escape stack's `Run` layer).
+/// has focus while it runs or its stop settles (the escape stack's `Run` layer). Disabled while a
+/// permission or question dock stands in the composer's place (`packages/app/src/composer/model.ts:639-650`,
+/// where `prompt.stop` targets the unmounted `editorElement`).
 pub fn escape_stops(s: &App) -> bool {
     let Route::Session { id, .. } = &*s.route else { return false };
+    if s.dock_shown() {
+        return false;
+    }
     if !session_view::composer::is_stop_shortcut(&rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() }) {
         return false;
     }
-    s.composer.focused && (s.busy(id) || s.stopping(id))
+    (s.composer.focused && (s.busy(id) || s.stopping(id))) || s.queue.starts.has(id)
 }
 
-/// Esc or ⌃G in the composer while the open session runs, as Desktop's: stops it. Again while
-/// that stop settles, it does nothing more (Esc doesn't fall through and leave the composer).
+/// Esc or ⌃G in the composer while the open session runs, as Desktop's: stops it. Also cancels a
+/// pending session start back to the draft tab. Again while a running stop settles, it does nothing
+/// more (Esc doesn't fall through and leave the composer).
 pub fn key(s: &mut App, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     let Route::Session { id, .. } = (*s.route).clone() else { return false };
-    if !session_view::composer::is_stop_shortcut(ev) || !s.composer.focused {
+    if s.dock_shown() || !session_view::composer::is_stop_shortcut(ev) {
+        return false;
+    }
+    if s.queue.starts.has(&id) {
+        press(s, tx);
+        return true;
+    }
+    if !s.composer.focused {
         return false;
     }
     if s.busy(&id) {
@@ -217,8 +241,8 @@ pub fn key(s: &mut App, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
 
 /// A press of Stop: everything it changes starts in this frame. Stop's square shrinks into
 /// Send's arrow, Working goes, and Interrupted rises into its place ([`interrupted`]).
-pub fn press(s: &mut App, _tx: &mut rune::Tx) {
-    s.stop();
+pub fn press(s: &mut App, tx: &mut rune::Tx) {
+    s.stop_tx(tx);
 }
 
 /// The server ended `sid`'s run.
@@ -232,6 +256,7 @@ pub fn failed(s: &mut App, sid: &str, attempt: u32, e: &opencode_kit::wire_error
     for effect in s.stops.step(sid, Event::Failed { attempt: Attempt(attempt) }) {
         if effect == (Effect::Resume { failed: true }) {
             s.running.insert(sid.to_owned());
+            s.tail_moves(sid);
             crate::rewind::take_back::forget(s, sid);
             crate::windows::peer::touch(s);
             crate::status_toast::failed_wire(s, opencode_i18n::t!("rune.stop.failed"), e);
@@ -253,6 +278,7 @@ pub fn poll(s: &mut App, _clock: f64, tx: &mut rune::Tx) -> bool {
             if effect == (Effect::Resume { failed: false }) {
                 late = true;
                 s.running.insert(sid.clone());
+                s.tail_moves(&sid);
                 let why = if crate::reconnect::down(s) { opencode_i18n::t!("rune.stop.unreachable") } else { opencode_i18n::t!("rune.stop.unconfirmed") };
                 crate::status_toast::fail(s, why, "");
             }

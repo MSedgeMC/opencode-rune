@@ -8,6 +8,7 @@ pub mod code_paths;
 pub mod content;
 pub mod data;
 pub mod delimited;
+mod frontmatter;
 pub mod host;
 pub mod html;
 pub mod image;
@@ -43,7 +44,7 @@ pub use host::{
     FilesHost, FilesJob, FilesKeyMatch, FilesReply, MenuPick, OpenInCurrent, OpenInMenuOption,
     ResolvedCodeLink,
 };
-pub use links::{Link, link_directory, open_link, open_reply_link};
+pub use links::{Link, ReplyFileClick, click_reply_link, link_directory, open_link, open_reply_link};
 pub use markdown::{
     MdView, PreviewMode, PreviewModeEvent, READ_ICON, READ_W, WRAP_STORAGE_KEY, WRAP_STORAGE_NS,
     WrapPrefs, file_find_step, scroll_to_heading, set_file_wrap, sync_rendered_find,
@@ -52,7 +53,8 @@ pub use markdown::{
 pub use ops::{
     apply_reply, ensure_file_loaded, ensure_workspace_files, execute_job, filtered_files,
     filtered_sidebar_files, open_workspace_file, open_workspace_file_at,
-    open_workspace_file_for_session, open_workspace_file_source, read_file, relist_workspace_dir, request_file_search,
+    open_workspace_file_for_session, open_workspace_file_source, open_workspace_file_viewer, prepare_preview_reload,
+    read_file, relist_workspace_dir, request_file_search,
     request_sidebar_file_search, start_read, submit_files_filter, toggle_workspace_dir,
 };
 pub use poll::{key_files, poll_files, poll_reply_links};
@@ -434,6 +436,52 @@ impl FilesPane {
 
     pub fn retain_reply_links(&self, keep: impl Fn(&str) -> bool) {
         self.replies.retain(keep);
+    }
+
+    pub fn video_loading(&self, sid: &str, path: &str) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.auth_videos.is_loading(sid, path)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (sid, path);
+            false
+        }
+    }
+
+    pub(crate) fn video_auth_failed(&self, sid: &str, path: &str) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.auth_videos.has_failed(sid, path)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (sid, path);
+            false
+        }
+    }
+
+    pub fn forget_video_auth(&mut self, sid: &str, path: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.auth_videos.clear(sid, path);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (sid, path);
+        }
+    }
+
+    pub(crate) fn forget_video_auth_session(&mut self, sid: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.auth_videos.forget_session(sid);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = sid;
+        }
     }
 
     pub fn set_waker(&mut self, waker: Waker) {

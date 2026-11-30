@@ -315,7 +315,7 @@ impl FilesHost for App {
     }
 
     fn opens_as_page(&self, path: &str) -> bool {
-        App::opens_as_page(self, path)
+        App::opens_as_page_for_session(self, self.active_session_id(), path)
     }
 
     fn open_workspace_preview(&mut self, sid: &str, rel_path: &str, tx: &mut Tx) {
@@ -417,6 +417,18 @@ impl App {
         tx: &mut Tx,
     ) {
         open_workspace_file_for_session(self, sid, path, preview, lines, steal_focus, tx);
+    }
+
+    pub fn open_workspace_file_viewer(
+        &mut self,
+        sid: &str,
+        path: &str,
+        preview: bool,
+        lines: Option<(u32, u32)>,
+        steal_focus: bool,
+        tx: &mut Tx,
+    ) {
+        open_workspace_file_viewer(self, sid, path, preview, lines, steal_focus, tx);
     }
 
     pub fn open_workspace_file_source(

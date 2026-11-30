@@ -258,10 +258,15 @@ fn open(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
             let url = if spec.url.trim().is_empty() { "about:blank" } else { spec.url.as_str() };
             let candidate = browser_pane::with_scheme(url);
             let driver = scope.driver(s);
-            // The person opens a blank tab from the browser's own chrome (the Browser launcher, New
-            // tab): opening the browser here takes it back from another window that holds the
-            // session (`packages/gui-plugins/src/browser/model.ts` `open`).
-            if driver.is_none() && url == "about:blank" && let Some(sid) = &sid {
+            let target_pane = match spec.pane.as_deref() {
+                Some("side") => Some(crate::panels::SessionPane::Side),
+                Some("split") => Some(crate::panels::SessionPane::Split),
+                Some("bottom") => Some(crate::panels::SessionPane::Bottom),
+                _ => None,
+            };
+            // Opening a page from the browser's own chrome (New tab bar, Recent pages, shortcut)
+            // takes the session's browser back from another window (`model.ts:868`, opencode#66818).
+            if driver.is_none() && scope.is_builtin_browser && let Some(sid) = &sid {
                 crate::surfaces::browser::rpc::person_came(s, sid);
             }
             // Third-party plugins may never mint preview/artifact grants (`notes/review-rd281.md` §9).
@@ -274,7 +279,7 @@ fn open(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
                 let refused_id = s.open_refused_browser_tab(
                     sid.as_deref(),
                     "browser.address.web",
-                    None,
+                    target_pane,
                     spec.background != Some(true),
                 );
                 if let Some(driver) = driver {
@@ -285,12 +290,12 @@ fn open(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
                 s.open_new_controlled_browser_tab_for_session(
                     sid.as_deref(),
                     url,
-                    None,
+                    target_pane,
                     spec.background != Some(true),
                     driver,
                 )
             } else {
-                s.open_new_browser_tab_for_session(sid.as_deref(), url, None, spec.background != Some(true))
+                s.open_new_browser_tab_for_session(sid.as_deref(), url, target_pane, spec.background != Some(true))
             };
             done.complete(Data::String(id.to_string()));
         }));
@@ -428,10 +433,14 @@ fn tab_methods(lua: &Lua) -> mlua::Result<Table> {
         lua.create_function(|lua, this: Table| {
             read_tab(lua, &this, "BrowserTab:Refusal", |app, id| {
                 // The engine and the address check know no workspace roots (files open as previews),
-                // so a session that offers its workspace gets the workspace wording here.
+                // so translate refusal codes to match what this session's folder actually allows.
                 Ok(app.workspace_panes.browser.host.tab(id).and_then(|t| t.refusal.clone()).map(|code| {
-                    if code == "browser.address.web" && app.browser_offers_workspace(app.browser_tab_session(id)) {
+                    let sid = app.browser_tab_session(id);
+                    let offers = app.browser_offers_workspace(sid);
+                    if code == "browser.address.web" && offers {
                         "browser.address.workspace".to_owned()
+                    } else if code == "browser.address.workspace" && !offers {
+                        app.broad_workspace_refusal(sid).map_or("browser.address.web", browser_pane::policy::Refusal::code).to_owned()
                     } else {
                         code
                     }
@@ -483,6 +492,14 @@ fn tab_methods(lua: &Lua) -> mlua::Result<Table> {
             lua.create_function(move |lua, this: Table| {
                 later(lua, &this, "BrowserTab", move |s, id, _| {
                     if name != "Stop" { s.workspace_panes.browser.host.clear_refusal(id); }
+                    if name == "Reload" {
+                        s.workspace_panes.browser.proxy_wake_tried.remove(&id);
+                        if s.workspace_panes.browser.host.tab(id).is_some_and(|t| t.residency().is_hibernated()) {
+                            s.wake_browser_tab(id, s.active_browser_tab_id() == Some(id));
+                            return;
+                        }
+                        s.ensure_preview_binding(id);
+                    }
                     let host = &mut s.workspace_panes.browser.host;
                     match name {
                         "Back" => host.back(id),
@@ -683,6 +700,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         let answer = match app.workspace_panes.browser.host.take_cdp_response(request) {
             Some(Ok(v)) => map([("result", json_to_data(&v))]),
             Some(Err(e)) => map([("error", Data::String(e["message"].as_str().map(str::to_owned).unwrap_or_else(|| e.to_string())))]),
+            None if !app.workspace_panes.browser.host.has_live_sidecar() => map([("error", Data::String(not_running(&app.workspace_panes.browser.host.status())))]),
             None if app.workspace_panes.browser.devtools.get(&request).is_some_and(|p| p.deadline <= now) => map([("error", Data::String("Browser command timed out".into()))]),
             None => continue,
         };
@@ -695,6 +713,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     if let Some(next) = app.workspace_panes.browser.devtools.values().map(|p| p.deadline).min() { tx.wake_after(next.saturating_duration_since(now).max(Duration::from_millis(25))); }
     // A cookie import or Clear browsing data fails at its deadline even when nothing else wakes the app.
     if let Some(next) = app.cookie_jobs_deadline() { tx.wake_after(next.saturating_duration_since(now).max(Duration::from_millis(25))); }
+    if let Some(next) = app.browser_visibility_wake() { tx.wake_after(next.saturating_duration_since(now).max(Duration::from_millis(25))); }
     let picks: Vec<_> = if app.workspace_panes.browser.host.has_picked() { app.workspace_panes.browser.host.drain_picked_elements().collect() } else { Vec::new() };
     for pick in picks {
         app.open_browser_element_comment(pick.clone());

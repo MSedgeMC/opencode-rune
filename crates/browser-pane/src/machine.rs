@@ -122,9 +122,9 @@ pub(crate) enum EngineEvent {
     LinkStatus { generation: u64, status: EngineStatus },
     #[cfg(feature = "engine")]
     InstallStatus(EngineStatus),
-    /// The start-up index read found no engine published for this platform.
+    /// The start-up index read found no compatible engine published for this build.
     #[cfg(feature = "engine")]
-    ProbeNotPublished,
+    ProbeUnavailable(crate::installer::Fault),
     /// A later index read found an engine for this platform.
     #[cfg(feature = "engine")]
     ProbePublished,
@@ -449,20 +449,21 @@ impl SharedEngine {
                 self.phase = EnginePhase::Disconnected(status);
                 EngineEffect::Wake
             }
-            // Only before anything else looked for the engine: a page that started a connect or
-            // download meanwhile keeps its own outcome.
+            // Only before anything else started connecting or downloading: an idle host (including
+            // one that `prepare()` left at `NotInstalled`) learns that the index has no compatible
+            // engine, while a page that started a connect or download keeps its own outcome.
             #[cfg(feature = "engine")]
-            EngineEvent::ProbeNotPublished => {
-                if !matches!(self.phase, EnginePhase::Disconnected(EngineStatus::Unchecked)) {
+            EngineEvent::ProbeUnavailable(fault) => {
+                if !matches!(self.phase, EnginePhase::Disconnected(EngineStatus::Unchecked | EngineStatus::NotInstalled)) {
                     return EngineEffect::None;
                 }
-                self.phase = EnginePhase::Disconnected(EngineStatus::Failed(crate::installer::Fault::NotPublished.into()));
+                self.phase = EnginePhase::Disconnected(EngineStatus::Failed(fault.into()));
                 EngineEffect::Wake
             }
             // Back to unknown, so the next page downloads the engine the index now lists.
             #[cfg(feature = "engine")]
             EngineEvent::ProbePublished => {
-                if !matches!(&self.phase, EnginePhase::Disconnected(s) if s.is_not_published()) {
+                if !matches!(&self.phase, EnginePhase::Disconnected(s) if s.is_source_unavailable()) {
                     return EngineEffect::None;
                 }
                 self.phase = EnginePhase::Disconnected(EngineStatus::Unchecked);
@@ -520,7 +521,7 @@ impl SharedEngine {
                     // (`EMPTY_GRACE`, `Unprepare`, or `shutdown_sidecar`) and closed before
                     // sending `Ready`. Spawn one fresh engine instead of flashing `Fault::Stopped`.
                     EnginePhase::Connected { stage: LiveStage::Connecting, origin: ConnectOrigin::Reused, .. }
-                        if fault == crate::installer::Fault::Stopped =>
+                        if matches!(fault, crate::installer::Fault::Stopped { .. }) =>
                     {
                         self.generation = self.generation.wrapping_add(1);
                         self.idle_ready = false;
@@ -533,7 +534,7 @@ impl SharedEngine {
                     // stale crash banner.
                     EnginePhase::Connected { stage: LiveStage::Ready, .. }
                         if !self.has_tabs
-                            || (self.idle_ready && fault == crate::installer::Fault::Stopped) =>
+                            || (self.idle_ready && matches!(fault, crate::installer::Fault::Stopped { .. })) =>
                     {
                         self.generation = self.generation.wrapping_add(1);
                         self.idle_ready = false;
@@ -545,8 +546,14 @@ impl SharedEngine {
                         self.phase = EnginePhase::Disconnected(EngineStatus::Failed(fault.into()));
                         EngineEffect::LostFirst
                     }
+                    // The process's end arrives after the socket's: it names the cause (a lack of
+                    // memory) or how the engine ended.
                     EnginePhase::Disconnected(EngineStatus::Failed(f))
-                        if f.fault == crate::installer::Fault::Stopped && fault == crate::installer::Fault::OutOfMemory =>
+                        if matches!(f.fault, crate::installer::Fault::Stopped { ended: None, .. })
+                            && matches!(
+                                fault,
+                                crate::installer::Fault::OutOfMemory | crate::installer::Fault::Stopped { ended: Some(_), .. }
+                            ) =>
                     {
                         self.phase = EnginePhase::Disconnected(EngineStatus::Failed(fault.into()));
                         EngineEffect::Wake
@@ -565,7 +572,7 @@ impl SharedEngine {
                         EnginePhase::Disconnected(EngineStatus::Failed(f))
                             if matches!(
                                 f.fault,
-                                crate::installer::Fault::Stopped
+                                crate::installer::Fault::Stopped { .. }
                                     | crate::installer::Fault::OutOfMemory
                                     | crate::installer::Fault::Hung
                                     | crate::installer::Fault::Exited(_)
@@ -592,7 +599,7 @@ impl SharedEngine {
                     EnginePhase::Disconnected(EngineStatus::Failed(f))
                         if matches!(
                             f.fault,
-                            crate::installer::Fault::Stopped
+                            crate::installer::Fault::Stopped { .. }
                                 | crate::installer::Fault::OutOfMemory
                                 | crate::installer::Fault::Hung
                                 | crate::installer::Fault::Exited(_)
@@ -651,6 +658,10 @@ pub(crate) enum EngineCaps {
         passkeys: bool,
         trace_isolation: bool,
         menu_extras: bool,
+        tab_lifecycle: bool,
+        tab_hibernation: bool,
+        host_clipboard: bool,
+        x11_clipboard: bool,
     },
 }
 
@@ -722,6 +733,23 @@ impl EngineCaps {
 
     pub(crate) fn menu_extras(self) -> bool {
         matches!(self, Self::Known { menu_extras: true, .. })
+    }
+
+    pub(crate) fn tab_lifecycle(self) -> bool {
+        matches!(self, Self::Known { tab_lifecycle: true, .. })
+    }
+
+    pub(crate) fn tab_hibernation(self) -> bool {
+        matches!(self, Self::Known { tab_hibernation: true, .. })
+    }
+
+    pub(crate) fn host_clipboard(self) -> bool {
+        matches!(self, Self::Known { host_clipboard: true, .. })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn x11_clipboard(self) -> bool {
+        matches!(self, Self::Known { x11_clipboard: true, .. })
     }
 }
 

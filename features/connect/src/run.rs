@@ -42,6 +42,7 @@ pub enum ConnectRequest {
     PickerRead {
         generation: Attempt,
         list: PickerList,
+        dir: Option<String>,
         read: PickerRead,
     },
     LoadIntegration {
@@ -125,6 +126,7 @@ pub enum ConnectReply {
     PickerRead {
         generation: Attempt,
         list: PickerList,
+        dir: Option<String>,
         read: PickerRead,
         value: Option<Value>,
         client_error: bool,
@@ -178,7 +180,7 @@ pub fn execute_request(srv: &Server, request: ConnectRequest) -> ConnectReply {
             let read = catalog::fetch_read(srv, dir.as_deref());
             ConnectReply::CatalogsSynced { dir, read, after }
         }
-        ConnectRequest::PickerRead { generation, list, read } => picker_reads::execute(srv, generation, list, read),
+        ConnectRequest::PickerRead { generation, list, dir, read } => picker_reads::execute(srv, generation, list, dir, read),
         ConnectRequest::LoadIntegration { session, provider, dir, attempt } => {
             let catalog = match srv.integration(&provider, dir.as_deref()) {
                 Ok(i) => Catalog { methods: i.connect_methods(), integration: Some(i) },
@@ -280,16 +282,20 @@ pub fn apply_reply(host: &mut dyn ConnectHost, reply: ConnectReply, tx: &mut Tx)
                 }
                 SyncAfter::ClaudeConfirm { session, check } => {
                     let problem = crate::accounts_of(host, CLAUDE).problem;
-                    let first = crate::first_model(host, CLAUDE);
-                    crate::connect_event(host, Event::ClaudeConfirmed { session, check, problem, first }, tx);
+                    let has_models = crate::has_models(host, CLAUDE);
+                    crate::connect_event(host, Event::ClaudeConfirmed { session, check, problem, has_models }, tx);
                 }
                 SyncAfter::RefreshConnection { dir, provider, session, attempt, tries } => {
                     finish_refresh_connection(host, dir, provider, session, attempt, tries, ok, tx);
                 }
             }
         }
-        ConnectReply::PickerRead { generation, list, read, value, client_error } => {
-            picker_reads::apply(host, generation, list, read, value, client_error, tx);
+        ConnectReply::PickerRead { generation, list, dir, read, value, client_error } => {
+            picker_reads::apply(
+                host,
+                picker_reads::PickerReadReply { generation, list, dir, read, value, client_error },
+                tx,
+            );
         }
         ConnectReply::DialogResult { session, provider, event, catalog } => {
             crate::connect_event(host, Event::Result { session, provider, event, catalog }, tx);
@@ -560,7 +566,7 @@ fn finish_refresh_connection(
         });
         return;
     }
-    let catalog = Snapshot { pending: tries == Some(0) && !console_loaded(host), first: crate::first_model(host, &provider) };
+    let catalog = Snapshot { pending: tries == Some(0) && !console_loaded(host), has_models: crate::has_models(host, &provider) };
     crate::connect_event(
         host,
         Event::Result { session, provider, event: Answer::RefreshSucceeded { attempt }, catalog: Some(catalog) },

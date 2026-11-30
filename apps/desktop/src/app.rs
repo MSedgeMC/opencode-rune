@@ -48,6 +48,13 @@ pub(crate) struct ViewRuns(pub(crate) std::cell::Cell<u64>);
 
 pub(crate) static VIEW_RUNS: opencode_kernel::Slot<ViewRuns> = opencode_kernel::Slot::new();
 
+/// Last reported display refresh rate in Hz (`FrameEncoded::refresh_hz`), read by
+/// `TimelineHost::display_hz` to pace streaming text bursts with the display cadence.
+#[derive(Default)]
+pub(crate) struct DisplayHz(pub(crate) std::cell::Cell<Option<f64>>);
+
+pub(crate) static DISPLAY_HZ: opencode_kernel::Slot<DisplayHz> = opencode_kernel::Slot::new();
+
 /// Per-code-block soft-wrap overrides keyed by `"{row_key}:{block_index}"` (the timeline's Wrap button).
 pub(crate) static CODE_WRAP: opencode_kernel::Slot<std::collections::HashMap<String, bool>> = opencode_kernel::Slot::new();
 /// This window's display math: its wake when an equation finishes, and its say in when cached
@@ -375,7 +382,7 @@ impl App {
                 Err(_) if fallback_fixture => return false,
                 // No answer before the first frame: the launch tries again from `poll`.
                 Err(_) => {
-                    self.launch.set_phase(ServerKey::SIDECAR, launch::Phase::Offline { retries: 0, retry_at: 0.0 });
+                    self.launch.set_phase(ServerKey::SIDECAR, launch::Phase::Offline { retries: 0, retry_at: 0.0, health_version: 0 });
                     None
                 }
             }
@@ -404,6 +411,7 @@ impl App {
             *self.zoom = z.clamp(shortcuts::ZOOM_MIN, shortcuts::ZOOM_MAX);
         }
         *self.settings = settings::load();
+        crate::background_notice::sync_keep_running(self.settings.keep_service_running);
         *self.layout = layout_state::Shell::at_rest(self.settings.effective_tab_layout());
         tabs::pins::restore(self);
         tabs::navigation_switch::restore(self);
@@ -434,6 +442,8 @@ impl App {
             launch::saved_catalog::restore(self);
             launch::saved_gutters::restore(self);
         }
+        // After the saved list: a restored session's folder is its info's.
+        crate::location_missing::restore(self);
         *self.diag.status = self.live_status();
         self.resume_settings_page();
         true
@@ -515,6 +525,7 @@ impl App {
     /// reader's cache, and the images only those held. A session opened again is read again,
     /// as one opened for the first time is. Nothing on screen changes.
     pub(crate) fn rest(s: &mut App, tx: &mut rune::Tx) -> bool {
+        s.hibernate_orphaned_browser_tabs();
         crate::shell::memory_reclaim::rest_all(s, tx)
     }
 
@@ -619,6 +630,15 @@ impl App {
         matches!(&*self.route, Route::Session { id, .. } if self.busy(id))
     }
 
+    /// Records the window's latest reported display refresh rate (`FrameEncoded::refresh_hz`)
+    /// without invalidating tracked view regions.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn set_display_hz(&self, hz: f64) {
+        if hz.is_finite() && hz > 0.0 {
+            self.kernel.slots.untracked(&DISPLAY_HZ).0.set(Some(hz));
+        }
+    }
+
     /// `+`, ⌘T and New session: a new "New session" draft tab, as Desktop's `openDraft`, where
     /// Settings › New sessions start in says (`start_location`): the server's default directory,
     /// or the open session's or draft's project. On Home and in Settings that's Home's project,
@@ -634,7 +654,7 @@ impl App {
             match &*self.route {
                 Route::Session { id, .. } => self.session(id).map(|s| s.directory.clone()),
                 Route::Draft(_) => Some(self.draft_dir().to_owned()),
-                Route::Home => None,
+                Route::Home | Route::Automations => None,
             }
         };
         let dir = start_location::resolve(self, here);

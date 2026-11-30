@@ -5,7 +5,10 @@
 
 #[cfg(feature = "engine")]
 use std::path::{Path, PathBuf};
+
 use rune::time::Instant;
+
+pub use crate::ended::Ended;
 
 #[cfg(feature = "engine")]
 use sha2::{Digest, Sha256};
@@ -14,7 +17,7 @@ use sha2::{Digest, Sha256};
 /// revision (`156.0.26.1`). Bump it when the app needs an engine built from newer engine code (a
 /// protocol change); a release of a newer CEF with the same revision is an update for every app
 /// that accepts it.
-pub const ENGINE_REVISION: u32 = 24;
+pub const ENGINE_REVISION: u32 = 30;
 #[cfg(not(any(windows, target_os = "linux")))]
 pub const ENGINE_BUNDLE_NAME: &str = "OpenCode Browser Engine.app";
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -63,6 +66,8 @@ pub(crate) fn dev_override(name: &str) -> Option<std::ffi::OsString> {
 pub enum Fault {
     /// This build has no engine download for its platform, or its source lists none.
     NotPublished,
+    /// The source's manifest serves an engine revision this build does not accept.
+    Incompatible { expected: u32, served: Version },
     /// The download's server couldn't be reached.
     Unreachable { host: String, why: Net },
     /// The server, a proxy or a filter refused the download (HTTP 401, 403, 407, 451).
@@ -102,8 +107,9 @@ pub enum Fault {
     Damaged(u32),
     /// The engine ended before it was ready, with this exit code.
     Exited(Option<u32>),
-    /// The engine stopped after it ran (it crashed or was ended).
-    Stopped,
+    /// The engine stopped after it ran (it crashed or was ended): how it ended, once the OS has
+    /// said, and the last lines it wrote to stderr.
+    Stopped { ended: Option<Ended>, stderr: Option<String> },
     /// The engine ended because the computer had no memory left to give it.
     OutOfMemory,
     /// The engine runs but doesn't answer (Retry ends it and starts a new one).
@@ -155,6 +161,7 @@ impl std::fmt::Display for Fault {
         let mb = |b: &u64| b.div_ceil(1_000_000);
         match self {
             Self::NotPublished => write!(f, "this build has no browser engine download for its platform"),
+            Self::Incompatible { expected, served } => write!(f, "no compatible browser engine is published (expected revision {expected}, manifest served {served})"),
             Self::Unreachable { host, why } => write!(f, "couldn't reach {host} ({why:?})"),
             Self::Blocked { host, status } | Self::Server { host, status } => write!(f, "{host} answered HTTP {status}"),
             Self::Unexpected { host } => write!(f, "{host} answered with a page that isn't the engine's index"),
@@ -174,7 +181,10 @@ impl std::fmt::Display for Fault {
             Self::Damaged(code) => write!(f, "the installed engine is damaged (exit code {code:#010x})"),
             Self::Exited(Some(code)) => write!(f, "the engine ended while starting (exit code {code:#010x})"),
             Self::Exited(None) => write!(f, "the engine ended while starting"),
-            Self::Stopped => write!(f, "the engine stopped unexpectedly"),
+            Self::Stopped { ended, stderr } => {
+                let ended = ended.map(|e| format!(" ({e})")).unwrap_or_default();
+                write!(f, "the engine stopped unexpectedly{ended}{}", stderr.as_ref().map(|s| format!(": {s}")).unwrap_or_default())
+            }
             Self::OutOfMemory => write!(f, "the engine ran out of memory"),
             Self::Hung => write!(f, "the engine isn't responding"),
         }
@@ -237,6 +247,11 @@ impl EngineStatus {
     /// The source publishes no engine this build accepts for this platform.
     pub fn is_not_published(&self) -> bool {
         matches!(self, Self::Failed(f) if f.fault == Fault::NotPublished)
+    }
+
+    /// The source publishes no engine or only an incompatible revision for this build.
+    pub fn is_source_unavailable(&self) -> bool {
+        matches!(self, Self::Failed(f) if matches!(f.fault, Fault::NotPublished | Fault::Incompatible { .. }))
     }
 }
 

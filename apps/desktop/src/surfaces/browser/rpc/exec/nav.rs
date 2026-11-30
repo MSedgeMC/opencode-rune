@@ -17,7 +17,7 @@ use super::super::session::SessionAttachment;
 use super::same_doc::SameDocProbe;
 use super::settle;
 use super::target_url::parse_agent_url;
-use super::{ExecPhase, StepOutcome, check_page_guards};
+use super::{ExecPhase, StepOutcome, check_page_guards, engine_failure_outcome};
 use crate::App;
 
 const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
@@ -107,6 +107,9 @@ fn start_tabs_open(
     cmd: &Command,
     now: Instant,
 ) -> StepOutcome {
+    if let Some(fail) = engine_failure_outcome(app) {
+        return StepOutcome::Done(fail);
+    }
     if let Err(o) = require_remote_proxy_if_remote(att, app) {
         return StepOutcome::Done(o);
     }
@@ -133,8 +136,18 @@ fn start_tabs_open(
     };
 
     let sid = att.session_id.clone();
-    let open = |app: &mut App| match app.resolve_preview_target(Some(&sid), &target_url, true) {
-        crate::browser::preview::PreviewTarget::Preview { display_url, spec } => Some(app.open_resolved_preview_tab(
+    let preview = match app.resolve_preview_target(Some(&sid), &target_url, true) {
+        crate::browser::preview::PreviewTarget::Preview { display_url, spec } => Some((display_url, spec)),
+        crate::browser::preview::PreviewTarget::Refused(code) => {
+            return StepOutcome::Done(Outcome::fail(
+                failure_code::NAVIGATION_FAILED,
+                preview_refusal_message(code),
+            ));
+        }
+        crate::browser::preview::PreviewTarget::NotPreview => None,
+    };
+    let open = |app: &mut App| match preview {
+        Some((display_url, spec)) => Some(app.open_resolved_preview_tab(
             Some(&sid),
             &display_url,
             spec,
@@ -142,10 +155,7 @@ fn start_tabs_open(
             focus,
             Some(browser_pane::TabDriver::Agent),
         )),
-        crate::browser::preview::PreviewTarget::Refused(_) => None,
-        crate::browser::preview::PreviewTarget::NotPreview => {
-            Some(app.open_new_agent_browser_tab_for_session(Some(&sid), &target_url, None, focus))
-        }
+        None => Some(app.open_new_agent_browser_tab_for_session(Some(&sid), &target_url, None, focus)),
     };
     let opened = if !focus {
         open_in_background(app, &sid, open)
@@ -157,9 +167,10 @@ fn start_tabs_open(
     let Some(host_id) = opened else {
         return StepOutcome::Done(Outcome::fail(
             failure_code::NAVIGATION_FAILED,
-            "The workspace file is outside this session's workspace or cannot be read.",
+            preview_refusal_message("browser.address.workspace"),
         ));
     };
+    super::super::hold::acquire_now(att, app, host_id);
     att.ensure_tab_cdp(app, host_id);
     let _ = att.sync_tabs(app);
     let Some(wire_tab_id) = att.host_to_wire.get(&host_id).cloned() else {
@@ -299,16 +310,16 @@ fn start_navigate(
     };
     app.workspace_panes.browser.host.set_agent_driven(host_id, true);
     app.mark_browser_tab_unseen(host_id);
-    let commit_base = commit_baseline(att, app, host_id, false);
+    let commit_base = commit_baseline(att, app, host_id, super::wake::is_fresh_residency(app, host_id));
     let prev_rejected = app.workspace_panes.browser.host.tab(host_id).map_or(0, |t| t.rejected);
     match app.resolve_preview_target(Some(&att.session_id), &candidate, true) {
         crate::browser::preview::PreviewTarget::Preview { display_url, spec } => {
             app.reopen_resolved_preview_tab(host_id, Some(&att.session_id), &display_url, spec);
         }
-        crate::browser::preview::PreviewTarget::Refused(_) => {
+        crate::browser::preview::PreviewTarget::Refused(code) => {
             return StepOutcome::Done(Outcome::fail(
                 failure_code::NAVIGATION_FAILED,
-                "The workspace file is outside this session's workspace or cannot be read.",
+                preview_refusal_message(code),
             ));
         }
         crate::browser::preview::PreviewTarget::NotPreview => {
@@ -346,6 +357,12 @@ fn start_history(
     };
     if let Err(outcome) = check_page_guards(app, host_id, action_name) {
         return StepOutcome::Done(outcome);
+    }
+    if app.workspace_panes.browser.host.tab(host_id).is_some_and(|t| t.residency().is_hibernated()) {
+        return StepOutcome::Done(Outcome::fail(
+            failure_code::NAVIGATION_FAILED,
+            "Navigation history is unavailable after tab hibernation.",
+        ));
     }
     app.workspace_panes.browser.host.set_agent_driven(host_id, true);
     app.mark_browser_tab_unseen(host_id);
@@ -407,12 +424,10 @@ fn start_reload(
     }
     app.workspace_panes.browser.host.set_agent_driven(host_id, true);
     app.mark_browser_tab_unseen(host_id);
-    let commit_base = commit_baseline(att, app, host_id, false);
+    let commit_base = commit_baseline(att, app, host_id, super::wake::is_fresh_residency(app, host_id));
     let prev_rejected = app.workspace_panes.browser.host.tab(host_id).map_or(0, |t| t.rejected);
-    if ignore_cache {
-        app.workspace_panes.browser.host.reload_ignore_cache(host_id);
-    } else {
-        app.workspace_panes.browser.host.reload(host_id);
+    if let Err(o) = super::wake::reload_or_wake(app, host_id, ignore_cache) {
+        return StepOutcome::Done(o);
     }
     if app.use_mock_browser() {
         let _ = att.sync_tabs(app);
@@ -423,7 +438,8 @@ fn start_reload(
     }
     StepOutcome::Pending(ExecPhase::WaitLoad(WaitLoadState {
         host_id, wire_tab_id: wire_id.to_owned(), preview_path: None, close_on_fail: false,
-        saw_loading: false, commit_base, history_from: None, same_doc: None, prev_rejected,
+        saw_loading: app.workspace_panes.browser.host.tab(host_id).is_some_and(|t| t.loading),
+        commit_base, history_from: None, same_doc: None, prev_rejected,
         started_at: now, deadline: now + LOAD_TIMEOUT,
     }))
 }
@@ -455,11 +471,8 @@ fn start_preview(
     let Some(path) = cmd.action.get("path").and_then(Value::as_str) else {
         return StepOutcome::Done(Outcome::fail(failure_code::PREVIEW_UNAVAILABLE, "Missing path."));
     };
-    if !is_html_path(path) {
-        if app.active_session_id() == Some(att.session_id.as_str()) {
-            app.open_workspace_file(path, false, None, tx);
-        }
-        return StepOutcome::Done(Outcome::ok(json!({ "path": path }), Vec::new()));
+    if !super::super::pending_previews::is_html_preview_request(att, app, path) {
+        return StepOutcome::Done(super::super::pending_previews::request(att, app, path, tx));
     }
     let (display_url, spec) = match resolve_workspace_preview(att, app, path) {
         Ok(v) => v,
@@ -471,22 +484,38 @@ fn start_preview(
         let same = t.url.split(['?', '#']).next() == Some(display_url.as_str());
         same.then(|| (hid, wid.clone()))
     });
-    let (host_id, wire_tab_id, close_on_fail) = if let Some((hid, wid)) = existing {
+    let (host_id, wire_tab_id, close_on_fail, is_fresh) = if let Some((hid, wid)) = existing {
         if let Err(o) = check_page_guards(app, hid, "navigate") {
             return StepOutcome::Done(o);
         }
+        let fresh = super::wake::is_fresh_residency(app, hid);
+        super::super::hold::acquire_now(att, app, hid);
         app.workspace_panes.browser.host.set_agent_driven(hid, true);
         app.reopen_resolved_preview_tab(hid, Some(&att.session_id), &display_url, spec);
-        (hid, wid, false)
+        (hid, wid, false, fresh)
     } else {
-        let hid = app.open_resolved_preview_tab(
-            Some(&att.session_id),
-            &display_url,
-            spec,
-            None,
-            true,
-            Some(browser_pane::TabDriver::Agent),
-        );
+        let sid = att.session_id.clone();
+        let open = |app: &mut App| {
+            Some(app.open_resolved_preview_tab(
+                Some(&sid),
+                &display_url,
+                spec,
+                None,
+                false,
+                Some(browser_pane::TabDriver::Agent),
+            ))
+        };
+        let Some(hid) = (if shows_on_request(app, &sid) {
+            open(app)
+        } else {
+            open_in_background(app, &sid, open)
+        }) else {
+            return StepOutcome::Done(Outcome::fail(
+                failure_code::PREVIEW_UNAVAILABLE,
+                "Preview tab could not be opened.",
+            ));
+        };
+        super::super::hold::acquire_now(att, app, hid);
         att.ensure_tab_cdp(app, hid);
         let _ = att.sync_tabs(app);
         let Some(wid) = att.host_to_wire.get(&hid).cloned() else {
@@ -495,7 +524,7 @@ fn start_preview(
                 "Preview tab could not be opened.",
             ));
         };
-        (hid, wid, true)
+        (hid, wid, true, true)
     };
     app.workspace_panes.browser.host.set_agent_driven(host_id, true);
     att.agent_tab_id = Some(wire_tab_id.clone());
@@ -511,8 +540,9 @@ fn start_preview(
     }
     let prev_rejected = app.workspace_panes.browser.host.tab(host_id).map_or(0, |t| t.rejected);
     StepOutcome::Pending(ExecPhase::WaitLoad(WaitLoadState {
-        host_id, wire_tab_id, preview_path: Some(path.to_owned()), close_on_fail, saw_loading: false,
-        commit_base: commit_baseline(att, app, host_id, close_on_fail),
+        host_id, wire_tab_id, preview_path: Some(path.to_owned()), close_on_fail,
+        saw_loading: app.workspace_panes.browser.host.tab(host_id).is_some_and(|t| t.loading),
+        commit_base: commit_baseline(att, app, host_id, is_fresh),
         history_from: None, same_doc: None, prev_rejected, started_at: now, deadline: now + LOAD_TIMEOUT,
     }))
 }
@@ -541,7 +571,7 @@ fn start_navigate_path(
         Err(msg) => return StepOutcome::Done(Outcome::fail(failure_code::PREVIEW_UNAVAILABLE, msg)),
     };
     app.workspace_panes.browser.host.set_agent_driven(host_id, true);
-    let commit_base = commit_baseline(att, app, host_id, false);
+    let commit_base = commit_baseline(att, app, host_id, super::wake::is_fresh_residency(app, host_id));
     let prev_rejected = app.workspace_panes.browser.host.tab(host_id).map_or(0, |t| t.rejected);
     app.reopen_resolved_preview_tab(host_id, Some(&att.session_id), &display_url, spec);
     att.agent_tab_id = Some(wire_id.to_owned());
@@ -557,7 +587,8 @@ fn start_navigate_path(
     }
     StepOutcome::Pending(ExecPhase::WaitLoad(WaitLoadState {
         host_id, wire_tab_id: wire_id.to_owned(), preview_path: Some(path.to_owned()), close_on_fail: false,
-        saw_loading: false, commit_base, history_from: None, same_doc: None, prev_rejected,
+        saw_loading: app.workspace_panes.browser.host.tab(host_id).is_some_and(|t| t.loading),
+        commit_base, history_from: None, same_doc: None, prev_rejected,
         started_at: now, deadline: now + LOAD_TIMEOUT,
     }))
 }
@@ -569,34 +600,19 @@ pub(super) fn step_wait_load(
     now: Instant,
     tx: &mut Tx,
 ) -> Option<Outcome> {
+    if let Some(fail) = engine_failure_outcome(app) {
+        if st.close_on_fail {
+            eprintln!(
+                "browser tab closed: its open failed (session={}, tab={}, reason=engine_failed)",
+                att.session_id, st.host_id
+            );
+            let sid = att.session_id.clone();
+            app.close_browser_tab_for_session(&sid, st.host_id, tx);
+        }
+        return Some(fail);
+    }
     match app.workspace_panes.browser.host.status() {
         browser_pane::EngineStatus::Ready => {}
-        browser_pane::EngineStatus::Failed(why) => {
-            if st.close_on_fail {
-                eprintln!(
-                    "browser tab closed: its open failed (session={}, tab={}, reason=engine_failed)",
-                    att.session_id, st.host_id
-                );
-                let sid = att.session_id.clone();
-                app.close_browser_tab_for_session(&sid, st.host_id, tx);
-            }
-            if matches!(why.fault, browser_pane::Fault::NotPublished) {
-                return Some(Outcome::fail(
-                    failure_code::UNSUPPORTED,
-                    "Embedded browser engine is unavailable in this build.",
-                ));
-            }
-            return Some(Outcome::fail(
-                failure_code::NAVIGATION_FAILED,
-                format!("Browser engine failed to start: {}", why.fault),
-            ));
-        }
-        browser_pane::EngineStatus::Unsupported => {
-            return Some(Outcome::fail(
-                failure_code::UNSUPPORTED,
-                "Embedded browser engine is unavailable in this build.",
-            ));
-        }
         _ => {
             if now >= st.deadline {
                 return Some(Outcome::fail(
@@ -725,10 +741,13 @@ pub(super) fn step_wait_load(
     }
 }
 
-fn is_html_path(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+fn preview_refusal_message(code: &str) -> String {
+    match code {
+        "browser.address.home" => browser_pane::policy::Refusal::HomeWorkspace.agent_message(false).to_owned(),
+        "browser.address.broad_workspace" => browser_pane::policy::Refusal::BroadWorkspace.agent_message(false).to_owned(),
+        "browser.address.credentials" => browser_pane::policy::Refusal::Credentials.agent_message(false).to_owned(),
+        _ => "The workspace file is outside this session's workspace or cannot be read.".to_owned(),
+    }
 }
 
 fn resolve_workspace_preview(
@@ -739,42 +758,39 @@ fn resolve_workspace_preview(
     if !app.browser_preview_supported() {
         return Err("Previews require an updated browser engine.".into());
     }
-    let rel = if raw_path.trim().get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
-        let local = local_file_path(raw_path)
-            .ok_or_else(|| "Invalid workspace file URL.".to_owned())?;
-        let roots = app.browser_file_roots(Some(&att.session_id));
-        roots
-            .iter()
-            .find_map(|r| relative_to_root(&local, r))
-            .ok_or_else(|| {
-                "The workspace file is outside this session's workspace or cannot be read."
-                    .to_owned()
-            })?
-    } else if Path::new(raw_path).is_absolute() {
-        let roots = app.browser_file_roots(Some(&att.session_id));
-        let norm = raw_path.replace('\\', "/");
-        roots
-            .iter()
-            .find_map(|r| relative_to_root(&norm, r))
-            .ok_or_else(|| {
-                "The workspace file is outside this session's workspace or cannot be read."
-                    .to_owned()
-            })?
+    let sid = att.session_id.as_str();
+    let trimmed = raw_path.trim();
+    let rel = if trimmed.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
+        let local = local_file_path(trimmed).ok_or_else(|| "Invalid workspace file URL.".to_owned())?;
+        let roots = app.browser_file_roots(Some(sid));
+        roots.iter().find_map(|r| relative_to_root(&local, r)).ok_or_else(|| {
+            app.broad_workspace_refusal_for_path(Some(sid), &local)
+                .map_or_else(|| preview_refusal_message("browser.address.workspace"), |r| r.agent_message(false).to_owned())
+        })?
     } else {
-        raw_path.to_owned()
+        let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        if opencode_kit::path::is_absolute(clean) {
+            let roots = app.browser_file_roots(Some(sid));
+            let norm = clean.replace('\\', "/");
+            roots.iter().find_map(|r| relative_to_root(&norm, r)).ok_or_else(|| {
+                app.broad_workspace_refusal_for_path(Some(sid), &norm)
+                    .map_or_else(|| preview_refusal_message("browser.address.workspace"), |r| r.agent_message(false).to_owned())
+            })?
+        } else {
+            clean.to_owned()
+        }
     };
     // Agent previews strictly refuse hidden/dotfile and secret entry documents (`agent = true`).
-    match app.resolve_workspace_file_target(&att.session_id, &rel, true) {
+    match app.resolve_workspace_file_target(sid, &rel, true) {
         crate::browser::preview::PreviewTarget::Preview { display_url, spec } => {
             if let PreviewSpec::Local { ref root, ref document } = spec
                 && !Path::new(root).join(document).is_file()
             {
-                return Err(
-                    "The workspace file no longer exists or cannot be read by this session.".into(),
-                );
+                return Err("The workspace file no longer exists or cannot be read by this session.".into());
             }
             Ok((display_url, spec))
         }
-        _ => Err("The workspace file is outside this session's workspace or cannot be read.".into()),
+        crate::browser::preview::PreviewTarget::Refused(code) => Err(preview_refusal_message(code)),
+        crate::browser::preview::PreviewTarget::NotPreview => Err(preview_refusal_message("browser.address.workspace")),
     }
 }

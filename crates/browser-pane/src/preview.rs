@@ -287,11 +287,13 @@ impl BrowserHost {
             prompts.agent_driven = true;
             prompts.driver = Some(crate::prompts::TabDriver::Agent);
         }
+        let residency = self.initial_residency(id);
         self.tabs.push(BrowserTab {
             id,
             url: initial_url,
             title: String::new(),
             loading,
+            audible: false,
             can_go_back: false,
             can_go_forward: false,
             zoom: 1.0,
@@ -319,6 +321,7 @@ impl BrowserHost {
             sent_resize: can_send.then_some((width_pt, height_pt, scale)),
             has_engine_tab: send_open || !can_send,
             engine_confirmed: false,
+            residency,
         });
         self.sync_has_tabs();
         self.focused_tab = Some(id);
@@ -381,6 +384,21 @@ impl BrowserHost {
                 t.refusal = None;
                 t.has_engine_tab = true;
             }
+            if t.residency.is_hibernated() {
+                if t.has_engine_tab {
+                    crate::residency::step(&mut t.residency, crate::residency::ResidencyEvent::BeginWake);
+                }
+            } else {
+                let awake = self.visible_tabs.contains(&tab_id) || self.unthrottled_tabs.contains(&tab_id);
+                crate::residency::step(
+                    &mut t.residency,
+                    crate::residency::ResidencyEvent::ContextReopened {
+                        has_engine_tab: t.has_engine_tab,
+                        awake,
+                        now: rune::time::Instant::now(),
+                    },
+                );
+            }
             (t.viewport_pt, t.scale, had, t.prompts.agent_driven)
         };
         if refused.is_none() && !had_engine_tab && self.tabs.iter().filter(|t| t.has_engine_tab).count() == 1 {
@@ -415,6 +433,7 @@ impl BrowserHost {
                 None,
                 agent_driven,
             );
+            self.replay_tab_lifecycle(tab_id);
         } else {
             if connected && had_live_engine {
                 *self.reopening_tabs.entry(tab_id).or_default() += 1;
@@ -451,6 +470,21 @@ impl BrowserHost {
             t.engine_confirmed = false;
             t.prompts.reset_for_context_switch();
             t.has_engine_tab = !(connected && ready && !engine_preview);
+            if t.residency.is_hibernated() {
+                if t.has_engine_tab {
+                    crate::residency::step(&mut t.residency, crate::residency::ResidencyEvent::BeginWake);
+                }
+            } else {
+                let awake = self.visible_tabs.contains(&tab_id) || self.unthrottled_tabs.contains(&tab_id);
+                crate::residency::step(
+                    &mut t.residency,
+                    crate::residency::ResidencyEvent::ContextReopened {
+                        has_engine_tab: t.has_engine_tab,
+                        awake,
+                        now: rune::time::Instant::now(),
+                    },
+                );
+            }
             (t.viewport_pt, t.scale, had, t.prompts.agent_driven)
         };
         self.sync_has_tabs();
@@ -474,6 +508,7 @@ impl BrowserHost {
                     Some(spec),
                     agent_driven,
                 );
+                self.replay_tab_lifecycle(tab_id);
             } else {
                 if had_live_engine {
                     *self.reopening_tabs.entry(tab_id).or_default() += 1;
@@ -529,6 +564,7 @@ impl BrowserHost {
             url: "about:blank".into(),
             title: String::new(),
             loading: false,
+            audible: false,
             can_go_back: false,
             can_go_forward: false,
             zoom: 1.0,
@@ -556,6 +592,7 @@ impl BrowserHost {
             sent_resize: None,
             has_engine_tab: false,
             engine_confirmed: false,
+            residency: crate::residency::TabResidency::Active,
         });
         self.focused_tab = Some(id);
         id
@@ -634,6 +671,7 @@ impl BrowserHost {
             url: url.to_owned(),
             title: title.to_owned(),
             loading: false,
+            audible: false,
             can_go_back: true,
             can_go_forward: false,
             zoom: 1.0,
@@ -661,6 +699,7 @@ impl BrowserHost {
             sent_resize: None,
             has_engine_tab: false,
             engine_confirmed: false,
+            residency: crate::residency::TabResidency::Active,
         });
         self.focused_tab = Some(id);
         self.last_polled_status = status.clone();
