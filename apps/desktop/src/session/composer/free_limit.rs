@@ -129,10 +129,10 @@ pub(crate) fn on_step_failed(s: &mut App, data: &Value) -> bool {
     changed
 }
 
-/// Whether the free-tier limit currently holds (unexpired and no paid provider connected).
+/// Whether the free-tier limit currently holds (catalog loaded, unexpired, and no paid provider).
 pub(crate) fn active(s: &App) -> bool {
     let State::Active { reset_at } = s.kernel.slots.get(&FREE_LIMIT).state else { return false };
-    if s.composer_ext.pickers.has_paid_provider() {
+    if !s.composer_ext.pickers.catalog_loaded() || s.composer_ext.pickers.has_paid_provider() {
         return false;
     }
     reset_at.is_none_or(|at| at > *s.now_ms)
@@ -175,7 +175,7 @@ fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
 
 fn arm_expiry(s: &App, tx: &mut Tx) {
     let State::Active { reset_at: Some(at) } = s.kernel.slots.get(&FREE_LIMIT).state else { return };
-    if s.composer_ext.pickers.has_paid_provider() {
+    if !s.composer_ext.pickers.catalog_loaded() || s.composer_ext.pickers.has_paid_provider() {
         return;
     }
     let remaining_ms = (at - *s.now_ms).max(0) as u64;

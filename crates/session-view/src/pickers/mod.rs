@@ -360,6 +360,12 @@ impl Pickers {
         });
     }
 
+    /// Whether both the provider and model catalogs have loaded for the active server.
+    /// Callers must not treat an unloaded catalog as "no paid provider connected".
+    pub fn catalog_loaded(&self) -> bool {
+        !self.provider_order.is_empty() && !self.models.is_empty()
+    }
+
     /// Whether any connected provider beyond keyless free OpenCode Zen models is available
     /// (`providers/catalog/providers.ts:96-109`).
     pub fn has_paid_provider(&self) -> bool {
