@@ -147,8 +147,10 @@ impl App {
         }
         *self.sidebar_open = !*self.sidebar_open;
         let event = if *self.sidebar_open { crate::layout_state::PeekEvent::DockOpened } else { crate::layout_state::PeekEvent::DockClosed };
-        self.layout.peek_event(event, *self.clock);
-        tx.wake_after(std::time::Duration::from_secs_f64(crate::layout_state::PEEK_HANDOFF_TIMEOUT));
+        self.peek_event(event, *self.clock);
+        if self.peek_state().due().is_some() {
+            tx.wake_after(std::time::Duration::from_secs_f64(crate::layout_state::PEEK_HANDOFF_TIMEOUT));
+        }
         true
     }
 
@@ -237,8 +239,13 @@ impl App {
     /// `prepareSession`). The draft's id, or None when no draft is open.
     pub(crate) fn promote_draft(&mut self, id: &str, directory: &str) -> Option<String> {
         let Route::Draft(draft) = (*self.route).clone() else { return None };
-        let tab = self.tabs.iter_mut().find(|t| t.id == draft)?;
-        *tab = Tab::session(id, "", directory);
+        let idx = self.tabs.iter().position(|t| t.id == draft)?;
+        if self.tab_layout() == crate::layout_state::TabLayout::Inbox {
+            // Inbox keeps no session tabs; drop the draft slot once its session starts (`opencode#66496`).
+            self.tabs.remove(idx);
+        } else {
+            self.tabs[idx] = Tab::session(id, "", directory);
+        }
         self.forget_draft_history(&draft);
         self.save_tabs();
         Some(draft)
@@ -263,7 +270,12 @@ impl App {
         crate::tabs::groups::remember_auto(self);
         let uid = self.tabs[i].uid();
         let shown = self.current_tab().as_deref() == Some(uid.as_str());
-        let next_visible = if shown { crate::tabs::groups::next_visible_after_closing(self, &uid) } else { None };
+        let next_visible = if shown {
+            crate::tabs::groups::next_visible_after_closing(self, &uid)
+                .or_else(|| crate::tabs::sections::next_visible_after_closing(self, &uid))
+        } else {
+            None
+        };
         let tab = self.tabs.remove(i);
         let (id, server, closed_session) = (tab.id.clone(), tab.server.clone(), tab.kind == TabKind::Session);
         match tab.kind {
@@ -313,6 +325,11 @@ impl App {
         }
         if closed_session {
             crate::shell::memory_reclaim::on_tab_closed(self, &server, &id, shown);
+            let still_open = self.tabs.iter().any(|t| !t.is_draft() && t.id == id)
+                || matches!(&*self.route, Route::Session { id: rid, .. } if rid == &id);
+            if !still_open {
+                self.hibernate_browser_tabs_for_session(&id);
+            }
         }
         self.save_tabs();
     }
@@ -323,6 +340,9 @@ impl App {
         // `use-session-commands.tsx:129-136`), wherever focus is.
         let side = self.panel_session_id().and_then(|sid| self.kernel.slots.get(&crate::panels::SIDE).sessions.get(sid)).and_then(|s| s.closed.first()).map(|c| c.closed_ms);
         if side.is_some_and(|side| self.gestures.tab_closed_ms.is_none_or(|tab| side >= tab)) && self.reopen_closed_side_tab(None, tx) {
+            return;
+        }
+        if self.tab_layout() == crate::layout_state::TabLayout::Inbox {
             return;
         }
         self.reopen_closed(None, false, tx);
@@ -378,7 +398,7 @@ impl App {
                 let root = self.root_of(id);
                 self.tabs.iter().find(|t| t.id == root && !t.is_draft() && t.server == *server).map(Tab::uid)
             }
-            Route::Home => None,
+            Route::Home | Route::Automations => None,
         }
     }
 
@@ -402,11 +422,13 @@ impl App {
             } else {
                 // Under Settings › Group tabs, the groups' shown tabs in the groups' order: a
                 // collapsed group's hidden tabs take no key (`tab-strip.tsx:715-719`, `:916-917`).
-                let shown: Vec<usize> = match crate::tabs::auto_groups::groups(self) {
-                    Some(groups) => groups.iter().flat_map(|g| g.tabs.iter().copied()).collect(),
-                    None => (0..self.tabs.len()).filter(|&i| !crate::tabs::pins::holds(self, &self.tabs[i])).collect(),
+                let shown_uids: Vec<String> = match crate::tabs::auto_groups::groups(self) {
+                    Some(groups) => groups.iter().flat_map(|g| g.tabs.iter().copied()).map(|i| self.tabs[i].uid()).collect(),
+                    None => crate::tabs::sections::visible_uids(self).unwrap_or_else(|| {
+                        (0..self.tabs.len()).filter(|&i| !crate::tabs::pins::holds(self, &self.tabs[i])).map(|i| self.tabs[i].uid()).collect()
+                    }),
                 };
-                for uid in shown.into_iter().map(|i| self.tabs[i].uid()) {
+                for uid in shown_uids {
                     if !order.contains(&uid) {
                         order.push(uid);
                     }
@@ -424,7 +446,7 @@ impl App {
     }
 
     /// The tab, or inbox row, the open page belongs to.
-    fn nav_current(&self) -> Option<String> {
+    pub(crate) fn nav_current(&self) -> Option<String> {
         match (&*self.route, self.tab_layout()) {
             (Route::Session { id, server }, crate::layout_state::TabLayout::Inbox) if !self.settings_open() => Some(tabs::session_uid(server, self.root_of(id))),
             (Route::Session { id, server }, _) if self.settings.navigation_prototype() && !self.settings_open() => {

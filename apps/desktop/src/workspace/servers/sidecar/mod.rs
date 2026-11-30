@@ -19,7 +19,7 @@ mod pty_handoff;
 mod service;
 mod shell_env;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock, mpsc};
@@ -35,6 +35,7 @@ struct Inner {
     waiters: HashMap<ReplyId, mpsc::Sender<Result<HttpBase, String>>>,
     published: Option<HttpBase>,
     published_version: u64,
+    retry_notice: Option<String>,
     wakers: Vec<rune::Waker>,
 }
 
@@ -77,6 +78,23 @@ pub fn reconnect() -> Result<Server, String> {
     request(true)
 }
 
+/// Resolves the OpenCode CLI command and service environment identically to [`ensure_service`]:
+/// bundled/staged `opencode-cli` first, then login-shell `PATH`, standard install locations, and
+/// official Desktop's CLI (mirroring official Desktop's `ctx.cli` in
+/// `packages/gui-plugins/src/pairing/main.ts:76-81`).
+pub fn resolve_cli_command() -> (Option<Vec<String>>, BTreeMap<String, String>) {
+    let (_, isolated) = server_flags();
+    let env = shell_env::service_env(isolated);
+    let command = cli::resolve(&env, isolated).ok().map(|c| c.command).filter(|c| !c.is_empty());
+    (command, env)
+}
+
+/// Full user environment merged with the cached Unix login-shell environment, or `None` on
+/// Windows or when the login shell probe is unavailable.
+pub fn login_env() -> Option<BTreeMap<String, String>> {
+    shell_env::login_env()
+}
+
 /// Latest published local background service, if any (non-blocking).
 pub fn current() -> Option<Server> {
     let m = MANAGER.get()?;
@@ -88,6 +106,33 @@ pub fn current() -> Option<Server> {
 pub fn published_version() -> u64 {
     let Some(m) = MANAGER.get() else { return 0 };
     m.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).published_version
+}
+
+/// Surfaces any pending sidecar spawn/replace retry notice to the desktop status bar and toast.
+pub fn poll_notice(s: &mut crate::App) {
+    let Some(m) = MANAGER.get() else { return };
+    let notice = m
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retry_notice
+        .take();
+    if let Some(msg) = notice {
+        *s.diag.status = msg.clone();
+        crate::status_toast::say(s, "Restarting background service", &msg);
+    }
+}
+
+fn report_retry_notice(message: String) {
+    let Some(m) = MANAGER.get() else { return };
+    let wake_list = {
+        let mut inner = m.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.retry_notice = Some(message);
+        inner.wakers.clone()
+    };
+    for w in wake_list {
+        w();
+    }
 }
 
 /// Registers a window waker so background Publish events (e.g. Verify replacing an older
@@ -107,6 +152,26 @@ pub fn dispose() {
     let Some(m) = MANAGER.get() else { return };
     m.disposed.store(true, Ordering::Relaxed);
     dispatch(m, Event::Disposed);
+}
+
+/// Disposes waiters on app quit and stops the local background service when the user
+/// turned off "Keep running in the background" (`packages/desktop/src/main/service/background-service.ts:48-57`,
+/// `opencode#66499`). Never stops a reused development server.
+pub fn shutdown_on_quit(stop_service: bool) {
+    dispose();
+    if !stop_service || !managed() {
+        return;
+    }
+    let (reuse, isolated) = server_flags();
+    // A reused development server belongs to whoever started it (`background-service.ts:123`).
+    if reuse {
+        return;
+    }
+    let env = shell_env::cached_service_env(isolated);
+    let Some(file) = registration_file(false, isolated, Some(&env)) else { return };
+    if let Err(err) = service::stop(&file, service::PtyMode::Clear, service::DEFAULT_TIMING) {
+        eprintln!("opencode-rune: failed to stop local background service on quit: {err}");
+    }
 }
 
 fn server_from_http(http: &HttpBase) -> Server {
@@ -133,6 +198,7 @@ fn manager() -> &'static Manager {
                 waiters: HashMap::new(),
                 published: None,
                 published_version: 0,
+                retry_notice: None,
                 wakers: Vec::new(),
             }),
             disposed: AtomicBool::new(false),
@@ -184,6 +250,7 @@ fn dispatch(m: &Manager, event: Event) {
                 Effect::Publish(data) => {
                     inner.published = Some(data);
                     inner.published_version = inner.published_version.wrapping_add(1);
+                    inner.retry_notice = None;
                     wake_list = inner.wakers.clone();
                 }
                 Effect::Resolve { replies, data } => {
@@ -245,7 +312,10 @@ fn spawn_verify(attempt: Attempt) {
         let Some(m) = MANAGER.get() else { return };
         match ensure_service(ConnectMode::Initial, &m.disposed) {
             Ok(data) => dispatch(m, Event::VerifySucceeded { attempt, data }),
-            Err(error) => dispatch(m, Event::VerifyFailed { attempt, error }),
+            Err(error) => {
+                eprintln!("opencode-rune: local background service verification failed: {error}");
+                dispatch(m, Event::VerifyFailed { attempt, error });
+            }
         }
     });
 }
@@ -254,7 +324,7 @@ fn spawn_verify(attempt: Attempt) {
 /// background-service.ts:44-50).
 fn probe_initial() -> Option<HttpBase> {
     let (reuse, isolated) = server_flags();
-    let file = registration_file(reuse, isolated)?;
+    let file = registration_file(reuse, isolated, None)?;
     let required = if reuse || isolated { None } else { cli::bundled_probe_version() };
     let endpoint = service::discover(&file, required.as_deref())?;
     let password = endpoint.password.filter(|p| !p.is_empty())?;
@@ -270,15 +340,31 @@ fn server_flags() -> (bool, bool) {
     (reuse, isolated)
 }
 
-fn registration_file(reuse: bool, isolated: bool) -> Option<PathBuf> {
+fn lookup_env(env: Option<&BTreeMap<String, String>>, key: &str) -> Option<std::ffi::OsString> {
+    let Some(map) = env else {
+        return std::env::var_os(key);
+    };
+    map.get(key)
+        .or_else(|| {
+            if cfg!(windows) {
+                map.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v)
+            } else {
+                None
+            }
+        })
+        .map(std::ffi::OsString::from)
+}
+
+fn registration_file(reuse: bool, isolated: bool, env: Option<&BTreeMap<String, String>>) -> Option<PathBuf> {
+    let var = |k: &str| lookup_env(env, k);
     if reuse {
-        if let Some(custom) = std::env::var_os("OPENCODE_DESKTOP_REUSE_SERVICE_FILE").filter(|v| !v.is_empty()) {
+        if let Some(custom) = var("OPENCODE_DESKTOP_REUSE_SERVICE_FILE").filter(|v| !v.is_empty()) {
             return Some(PathBuf::from(custom));
         }
-        return service::fallback_file();
+        return service::state_dir_with(var).map(|d| d.join("opencode").join("service.json"));
     }
-    let state = if isolated { crate::dirs::data()? } else { service::state_dir()? };
-    let local = std::env::var_os("OPENCODE_DESKTOP_SERVER_CHANNEL").is_some_and(|v| v == "local");
+    let state = if isolated { crate::dirs::data()? } else { service::state_dir_with(var)? };
+    let local = var("OPENCODE_DESKTOP_SERVER_CHANNEL").is_some_and(|v| v == "local");
     let name = if local { "service-local.json" } else { "service.json" };
     Some(state.join("opencode").join(name))
 }
@@ -288,7 +374,8 @@ fn ensure_service(mode: ConnectMode, disposed: &AtomicBool) -> Result<HttpBase, 
     let (reuse, isolated) = server_flags();
     let env = shell_env::service_env(isolated);
     let resolved = cli::resolve(&env, isolated)?;
-    let file = registration_file(reuse, isolated).ok_or_else(|| "Could not resolve service registration path".to_owned())?;
+    let file =
+        registration_file(reuse, isolated, Some(&env)).ok_or_else(|| "Could not resolve service registration path".to_owned())?;
 
     let version = if reuse || !resolved.bundled {
         None
@@ -316,6 +403,7 @@ fn ensure_service(mode: ConnectMode, disposed: &AtomicBool) -> Result<HttpBase, 
                 command: &command,
                 env: &env,
                 timing: service::DEFAULT_TIMING,
+                on_retry: &report_retry_notice,
             },
             disposed,
         )

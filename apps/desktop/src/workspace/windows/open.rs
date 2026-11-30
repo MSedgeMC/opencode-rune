@@ -279,7 +279,10 @@ fn window(mut w: Window, frame: Option<Frame>, diagnostics: &crate::diagnostics:
             crate::files::trace::frame(f);
         })
         .on_frame_drawn(move |rt| {
-            if let Some(hz) = display_hz.get() { rt.state.workspace_panes.browser.host.set_display_hz(hz); }
+            if let Some(hz) = display_hz.get() {
+                rt.state.set_display_hz(hz);
+                rt.state.workspace_panes.browser.host.set_display_hz(hz);
+            }
             drawn.drawn(rt);
             if let Some((sid, msgs)) = rt.state.painted_session()
                 && msgs > 0
@@ -300,14 +303,24 @@ fn window(mut w: Window, frame: Option<Frame>, diagnostics: &crate::diagnostics:
         .on_focus(|s, focused, _| {
             s.window.hidden &= !focused;
             s.window.focused = focused;
+            super::set_focused(&s.window.id, focused);
             if focused {
-                super::focused(&s.window.id);
                 s.taskbar_focused();
             }
+        })
+        // On non-macOS, closing the last window quits the app: hold the first quit once to tell
+        // the user that the background service keeps running (`opencode#66499`).
+        .on_close_request(|s, tx| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if !cfg!(target_os = "macos") && !s.other_windows() && crate::background_notice::holds_quit(s, tx) {
+                return rune::CloseResponse::Defer;
+            }
+            rune::CloseResponse::Close
         })
         // Quitting (File > Quit, the Quit command) installs a ready update on the way out too, as
         // closing the last window does; the second call of the two does nothing.
         .on_quit(|s, _| {
+            crate::background_notice::on_quit(s);
             // Before the state is saved: the engine's download has that long to leave its write.
             #[cfg(not(target_arch = "wasm32"))]
             browser_pane::installer::quit();

@@ -130,7 +130,7 @@ impl ProjectsHost for App {
 
     fn current_route(&self) -> KitRoute {
         match &*self.route {
-            Route::Home => KitRoute::Home,
+            Route::Home | Route::Automations => KitRoute::Home,
             Route::Draft(id) => KitRoute::Draft(id.clone()),
             Route::Session { server, id } => KitRoute::Session { server: server.clone(), session_id: id.clone() },
         }
@@ -364,6 +364,10 @@ impl ProjectsHost for App {
         self.open_draft_tab();
     }
 
+    fn session_location_picked(&mut self, attempt: rune::machine::Attempt, directory: Option<String>, tx: &mut Tx) {
+        crate::location_missing::picker_settled(self, attempt, directory, tx);
+    }
+
     fn open_session(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
         crate::servers::runtime::with_server(self, server, |s| s.open(id, tx));
     }
@@ -434,6 +438,10 @@ impl App {
 
     pub fn project_for_session(&self, s: &SessionInfo) -> Option<&Project> {
         project_for_session(self, s)
+    }
+
+    pub fn project_for_session_in(&self, s: &SessionInfo, dir: &str) -> Option<&Project> {
+        opencode_feature_projects::project_for_session_in(self, s, dir)
     }
 
     pub fn open_project_dialog(&mut self, tx: &mut Tx) {

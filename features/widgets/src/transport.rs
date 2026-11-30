@@ -50,7 +50,7 @@ impl Transport for Ureq {
         {
             return Err(FetchError::new(FetchErrorKind::CapabilityDenied, format!("{host} resolves to a private address ({})", a.ip())));
         }
-        let config = ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).max_redirects(0).save_redirect_history(false).build();
+        let config = net_trust::agent_config().timeout_global(Some(timeout)).http_status_as_error(false).max_redirects(0).save_redirect_history(false).build();
         let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), Pinned(addrs));
         let mut builder = ureq::http::Request::builder().method(request.method.as_str()).uri(request.url.as_str());
         for (k, v) in &request.headers {

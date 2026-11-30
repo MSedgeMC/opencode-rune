@@ -20,6 +20,7 @@ use serde_json::Value;
 use crate::model::{self, Delivery, Pending, SessionInfo};
 use crate::wire_error::{WireError, WireKind};
 
+mod automations;
 pub mod browser_rpc;
 mod downloads;
 mod http;
@@ -44,12 +45,13 @@ mod streams;
 pub mod rewrite;
 pub mod spaces;
 mod upload;
-mod widgets;
+pub mod widgets;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 mod wire;
 mod worker;
 
+pub use automations::{AutomationEndpoint, is_automation_endpoint_unsupported};
 pub use downloads::{export_filename, save_download, set_download_dir};
 pub use hub::{EventHub, HUB_AT, connect_workers, heard_at};
 pub use ids::{message_id, session_id};
@@ -80,7 +82,6 @@ impl Server {
 }
 pub use spaces::Space;
 pub use upload::UploadError;
-pub use widgets::{WidgetError, WidgetProgram};
 pub use wire::{Incoming, Request, Ticket, TicketKind, Write};
 pub use worker::{connect, connect_with_idle};
 
@@ -156,8 +157,9 @@ pub struct Server {
     /// Its files aren't this machine's even on a loopback address (a WSL distro's server, an SSH
     /// tunnel), as Desktop treats a contributed server.
     pub(crate) remote_files: bool,
-    /// Every request's connections, kept alive between them ([`http::agent_for`]).
-    pub(crate) agent: ureq::Agent,
+    /// Every request's connections, kept alive between them ([`http::agent_for`]), made on the
+    /// first request ([`Server::agent`]).
+    pub(crate) agent: std::sync::OnceLock<ureq::Agent>,
 }
 
 impl std::fmt::Debug for Server {
@@ -194,13 +196,13 @@ impl Server {
             .map(|p| p.trim().to_owned())
             .filter(|p| !p.is_empty())
             .map(|p| format!("Basic {}", base64(format!("opencode:{p}").as_bytes())));
-        Server { agent: http::agent_for(&clean), base: clean, auth, media_refs: false, remote_files: false }
+        Server { agent: std::sync::OnceLock::new(), base: clean, auth, media_refs: false, remote_files: false }
     }
 
     /// `base` with no password (not even the environment's), for a caller that brings its own.
     pub fn anonymous(base: &str) -> Server {
         let clean = base.trim_end_matches('/').to_owned();
-        Server { agent: http::agent_for(&clean), base: clean, auth: None, media_refs: false, remote_files: false }
+        Server { agent: std::sync::OnceLock::new(), base: clean, auth: None, media_refs: false, remote_files: false }
     }
 
     /// Uses `password` (a token from a connect link, say) in place of the one `new` found.
@@ -543,7 +545,7 @@ impl Server {
             Err(e) => {
                 // A lost reply may be the only missing part of a successful first turn.
                 // Deleting the session then destroys both the message and its receipt.
-                if created.is_ok() && matches!(e.kind, WireKind::Status { status, .. } if (400..500).contains(&status) && ![408, 409, 425, 429].contains(&status)) {
+                if created.is_ok() && (e.is_skill_load_error() || matches!(e.kind, WireKind::Status { status, .. } if (400..500).contains(&status) && ![408, 409, 425, 429].contains(&status))) {
                     self.delete_session(id).ok();
                 }
                 Err(e)
@@ -597,8 +599,6 @@ impl Server {
     pub fn projects(&self) -> Result<Vec<model::Project>, WireError> {
         self.get("/api/project").map(|v| model::parse_projects(&v))
     }
-
-
 
     /// Every direct subagent session of `session`, newest first, in pages of 200 (Desktop's
     /// `listChildren`).
@@ -690,18 +690,19 @@ impl Server {
         out
     }
 
-    /// Reads `stream` as `epoch` until it ends or goes silent for `stream.idle`; drives `state`
-    /// through its `server.connected` handshake and frames. Only once `server.connected` arrives
-    /// does it enter `Open`, so a stream a captive portal answers (a redirect, a web page) is a
-    /// failure, not a reconnect. A stream replaced after a network change or a wake
-    /// (`streams::verify`) ends quietly, sending nothing more; `stream.heard()` is told of every
-    /// line, heartbeats included.
+    /// Reads `stream` as `epoch` (`packages/client/src/solid/connection.ts`): 2 s connect/header
+    /// timeout, `stream.idle` (45 s) read timeout, gated on `server.connected`.
     #[cfg(not(target_arch = "wasm32"))]
     fn events(&self, stream: &streams::Stream, epoch: u64, state: &mut worker::StreamState) -> Result<(), WireError> {
         use crate::wire_error::{read_failure, transport};
         use worker::{Handshake, StreamEffect, StreamEvent, stream_step};
         let down = |kind: WireKind| WireError::new("GET", "/api/event", kind);
-        let config = ureq::Agent::config_builder().timeout_per_read(Some(stream.idle)).http_status_as_error(false).max_redirects(0);
+        let config = net_trust::agent_config_for(&self.base)
+            .timeout_resolve(Some(worker::CONNECT_TIMEOUT))
+            .timeout_connect(Some(worker::CONNECT_TIMEOUT))
+            .timeout_recv_response(Some(worker::CONNECT_TIMEOUT))
+            .timeout_per_read(Some(stream.idle))
+            .http_status_as_error(false).max_redirects(0);
         let agent: ureq::Agent = if http::loopback(&self.base) { config.proxy(None) } else { config }.build().into();
         let mut req = agent.get(format!("{}/api/event", self.base)).header("Accept", "text/event-stream");
         if let Some(a) = &self.auth {
@@ -739,7 +740,7 @@ impl Server {
             let connected = matches!(&event, Incoming::Event { ty, .. } if ty == "server.connected");
             let mut pending_frame = Some(event);
             let mut delivered = false;
-            for effect in stream_step(state, StreamEvent::Frame { connected }) {
+            for effect in stream_step(state, StreamEvent::Frame { connected, now: Instant::now() }) {
                 match effect {
                     StreamEffect::DeliverHandshake(h) => {
                         let msg = match h {
@@ -783,14 +784,13 @@ fn event_line(line: &str) -> Option<Incoming> {
         return None;
     }
     let mut data = v["data"].take();
-    // Compaction messages, notices and a run's idle marker (`session.execution.*`) take the id of the event that started them.
-    if (ty.starts_with("session.compaction.") || ty.starts_with("session.execution.") || crate::model::is_notice_event(&ty))
-        && let Some(id) = v["id"].as_str()
-    {
-        data["eventID"] = id.into();
+    // Compaction and notice events keep `eventID`; execution events use `executionEventID` for sound dedup.
+    if let Some(id) = v["id"].as_str() {
+        if ty.starts_with("session.compaction.") || crate::model::is_notice_event(&ty) { data["eventID"] = id.into(); }
+        else if ty.starts_with("session.execution.") { data["executionEventID"] = id.into(); }
     }
     // When a request was asked, for the inbox's waiting age; and a branch change's folder.
-    if ty.starts_with("session.execution.") || matches!(ty.as_str(), "permission.asked" | "form.created" | "session.archived") {
+    if ty.starts_with("session.execution.") || matches!(ty.as_str(), "session.created" | "permission.asked" | "form.created" | "session.archived") {
         data["eventCreated"] = v["created"].clone();
     }
     if matches!(ty.as_str(), "vcs.branch.updated" | "filesystem.changed" | "plugin.updated" | "config.updated") {

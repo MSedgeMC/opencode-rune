@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use rune::{El, Image, ImageCache, SurfaceFit, TextStyle, Waker, col, el, row, text};
+use rune::{Color, El, Image, ImageCache, SurfaceFit, TextStyle, Waker, col, el, row, text};
 
 use opencode_kit::model::{Attachment, Message, Transcript};
 
@@ -118,12 +118,12 @@ pub fn prepare_images(messages: &[Message], cache: &ImageCache) -> Vec<PreparedI
     let mut prepared = Vec::new();
     let mut weight = 0usize;
     let mut add = |f: &Attachment| {
-        if !decodable(&f.mime) || f.media.is_some() || prepared.len() >= 6 {
+        if !decodable(&f.mime) || f.media.is_some() || f.bytes.is_empty() || prepared.len() >= cache::PREPARE_MAX_IMAGES {
             return;
         }
         let size = dimensions(&f.bytes);
         let w = scaled_weight(size, max_px);
-        if weight + w > 12 << 20 {
+        if weight + w > cache::PREPARE_PIXEL_BUDGET {
             return;
         }
         weight += w;
@@ -264,32 +264,33 @@ impl MediaStore {
         }
     }
 
-    /// Start uncached/ref reads in the newest message window too. Older history stays
-    /// demand-loaded; preparing a page is not the same as finishing its image decodes.
+    /// Start uncached/ref reads in the newest visible window, matching `prepare_images`'s
+    /// newest-first cap and pixel budget so excess screenshots stay demand-loaded on mount
+    /// instead of hashing on the UI thread or self-evicting `PIXEL_BUDGET` while opening.
     pub fn transcript_ready(&self, t: &Transcript) -> bool {
         use opencode_kit::model::{Part, user_files};
-        let mut ready = true;
+        let max_px = target_px(THUMB_MAX_PT, display_scale());
+        let (mut ready, mut checked, mut weight) = (true, 0usize, 0usize);
         let mut check = |f: &Attachment| {
-            if !decodable(&f.mime) {
+            if !decodable(&f.mime) || (f.media.is_none() && f.bytes.is_empty()) || checked >= cache::PREPARE_MAX_IMAGES {
                 return;
             }
-            let loaded = self.image(f).is_some_and(|i| i.is_ready())
+            let w = scaled_weight(self.natural_size(f), max_px);
+            if weight + w > cache::PREPARE_PIXEL_BUDGET {
+                return;
+            }
+            checked += 1;
+            weight += w;
+            ready &= self.image(f).is_some_and(|i| i.is_ready())
                 || matches!(self.fetched(f), Some(Fetched::Failed(_)));
-            ready &= loaded;
         };
         for message in t.messages.iter().rev().take(LATEST) {
             match message {
-                Message::User { id, .. } => {
-                    for file in user_files(id).iter() {
-                        check(file);
-                    }
-                }
+                Message::User { id, .. } => user_files(id).iter().rev().for_each(&mut check),
                 Message::Assistant(a) => {
-                    for part in &a.parts {
+                    for part in a.parts.iter().rev() {
                         if let Part::Tool { files, .. } = part {
-                            for file in files {
-                                check(file);
-                            }
+                            files.iter().rev().for_each(&mut check);
                         }
                     }
                 }
@@ -487,6 +488,9 @@ impl MediaStore {
             return Some(img);
         }
 
+        if a.bytes.is_empty() {
+            return None;
+        }
         let key = (a.bytes.as_ptr() as usize, a.bytes.len());
         if let Some(entry) = self.images.borrow_mut().get_mut(&key)
             && entry.prepared.max_px >= wanted_px
@@ -708,28 +712,43 @@ pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment],
         .collect();
     let ((bw, bh), tiles) = bento::tiles(&sizes, crate::genui::width(s) - inset);
     let mut block = el().key(key).size(bw, bh);
+    // Inset shadows paint beneath `pixels_fit`, so mirror official's `&::after` hairline overlay
+    // (`packages/session-ui/src/components/message-part.css:801-815`): 0.5 pt `border-base` at rest,
+    // fading to `border-strong` on hover (`transition: box-shadow 0.15s ease`).
+    let ring = |name: &'static str, color: Color| {
+        el().key(name).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(bento::RADIUS).box_shadow(Pal::ring_in(color)).inert().a11y_hidden()
+    };
+    let bordered = |e: El, interactive: bool| {
+        if interactive {
+            e.hover_group()
+                .hover_motion(crate::style::HOVER_FADE, crate::style::HOVER_FADE)
+                .child(ring("border", p.border).group_opacity(1.0, 0.0))
+                .child(ring("hover-border", p.q.border_strong).group_opacity(0.0, 1.0))
+        } else {
+            e.child(ring("border", p.border))
+        }
+    };
     for ((i, k, f, st), [x, y, w, h]) in shown.into_iter().zip(tiles) {
         let tile = el().key(k.clone()).label(f.name.clone()).size(w, h).radius(bento::RADIUS).fill(p.layer2);
         block = block.child(match st {
             TileState::Ready(img) => {
                 let held = el().key(format!("{k}-held")).size(w, h).absolute(x, y);
                 // The tile crops to its slot rather than letterboxing inside it.
-                let thumb = tile.box_shadow(Pal::ring_in(p.border_muted)).pixels_fit(img.pixels(), SurfaceFit::Fill).absolute(x, y);
+                let thumb = bordered(tile.pixels_fit(img.pixels(), SurfaceFit::Fill).absolute(x, y), true);
                 // `[data-slot="tool-result-image"] { cursor: zoom-in }` (`message-part.css:772,799`).
                 opens(s, thumb, held, Strip::new(key, strip.clone(), i), img, message).cursor(rune::Cursor::ZoomIn)
             }
-            TileState::Loading => tile.box_shadow(Pal::ring_in(p.border_muted)).absolute(x, y),
+            TileState::Loading => bordered(tile.absolute(x, y), false),
             TileState::Failed => {
                 let err_label = opencode_i18n::t!("ui.fileMedia.state.error", kind = opencode_i18n::t!("ui.fileMedia.kind.image"));
                 let failed = tile
-                    .box_shadow(Pal::ring_in(p.border_muted))
                     .center()
                     .absolute(x, y)
                     .child(rune::icon(&OUTLINE_PHOTO, 20.0).color(p.icon_faint));
                 if f.media.is_some() {
                     let retry = f.clone();
                     // `[data-slot="tool-result-image"][data-retry] { cursor: pointer }` (`message-part.css:821`).
-                    failed
+                    bordered(failed, true)
                         .role("button")
                         .label(err_label)
                         .cursor(rune::Cursor::Pointer)
@@ -738,7 +757,7 @@ pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment],
                             s.media_store().retry(&retry);
                         })
                 } else {
-                    failed.role("img").label(err_label)
+                    bordered(failed, false).role("img").label(err_label)
                 }
             }
         });

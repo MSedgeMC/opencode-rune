@@ -143,6 +143,10 @@ function mcp.add(ctx: WindowContext, Browser: BrowserService, Layout: LayoutServ
     local function waitLoad(tab: BrowserTab, before: string, beforeRejected: number)
         local loaded = tab:Loading()
         for _ = 1, 100 do
+            local st = Browser:Engine().state
+            if st == "failed" or st == "unsupported" then
+                break
+            end
             if tab:Rejected() > beforeRejected or tab:LoadError() ~= nil or ((loaded or tab:Url() ~= before) and not tab:Loading()) then
                 break
             end
@@ -154,6 +158,12 @@ function mcp.add(ctx: WindowContext, Browser: BrowserService, Layout: LayoutServ
     local function refusalMessage(code: string): string
         if code == "browser.address.credentials" then
             return "URLs with a user name or password are not supported. Remove them from the URL."
+        end
+        if code == "browser.address.home" then
+            return "Local file previews are disabled when the session folder is your home directory. Open a project folder instead."
+        end
+        if code == "browser.address.broad_workspace" then
+            return "Local file previews are disabled because this session's folder is too broad. Open a project folder instead."
         end
         if code == "browser.address.workspace" then
             return "Only HTTP, HTTPS, about:blank, and file URLs inside the workspace are supported."

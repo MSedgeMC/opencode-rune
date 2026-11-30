@@ -263,6 +263,25 @@ impl Log {
         self.sent.iter().any(|s| s.journaled && matches!(s.phase, Phase::Sending { .. } | Phase::Waiting { .. } | Phase::Unconfirmed { .. }))
     }
 
+    /// True while the storage thread is still loading this server's persisted outbox rows.
+    pub fn is_reading(&self) -> bool {
+        matches!(self.store, store::Store::Reading { .. })
+    }
+
+    /// Most recent outbox entry ID recorded for `session`, if any.
+    pub fn latest_for_session(&self, session: &str) -> Option<&str> {
+        self.sent.iter().rev().find(|s| s.session == session).map(|s| s.id.as_str())
+    }
+
+    /// True while the outbox holds a live create write (`Start` or `Worktree`) for `session`.
+    pub fn has_pending_start(&self, session: &str) -> bool {
+        self.sent.iter().any(|s| {
+            s.session == session
+                && s.operation.creates()
+                && matches!(s.phase, Phase::Preparing | Phase::Waiting { .. } | Phase::Sending { .. } | Phase::Unconfirmed { .. })
+        })
+    }
+
     pub fn note(&mut self, s: Sent) {
         self.sent.retain(|x| x.id != s.id);
         self.sent.push(s);
@@ -440,6 +459,11 @@ impl Sent {
         }
     }
 
+    /// Whether this entry's operation creates a new session (`Start` or `Worktree`).
+    pub fn creates(&self) -> bool {
+        self.operation.creates()
+    }
+
     /// The Edit or Delete waiting on the server's answer.
     pub fn then(&self) -> Option<AfterCheck> {
         match self.phase {
@@ -526,6 +550,11 @@ pub fn send_failed(host: &mut dyn SendFailedHost, id: &str, error: &WireError) -
             return true;
         }
         eprintln!("opencode-rune: prompt send failed: {error}");
+        let why = if error.is_skill_load_error() {
+            error.message().map(str::to_owned).unwrap_or_else(|| reason::words(error).to_owned())
+        } else {
+            reason::words(error).to_owned()
+        };
         if sent.journaled {
             let code = error.status();
             opencode_platform::telemetry::send_receipt(&sent.session, id, "write failed", code.unwrap_or(0));
@@ -534,16 +563,16 @@ pub fn send_failed(host: &mut dyn SendFailedHost, id: &str, error: &WireError) -
                 outbox::Operation::Worktree { .. } | outbox::Operation::Revert => false,
                 _ => true,
             };
-            let verdict = if code.is_some_and(|n| (400..500).contains(&n) && !matches!(n, 408 | 425 | 429)) {
+            let verdict = if error.is_skill_load_error() || code.is_some_and(|n| (400..500).contains(&n) && !matches!(n, 408 | 425 | 429)) {
                 Verdict::Rejected
             } else if code.is_none() && error.failed_for_sure() && not_started {
                 Verdict::Unsent
             } else {
                 Verdict::Lost
             };
-            (reason::words(error).to_owned(), verdict)
+            (why, verdict)
         } else {
-            (reason::words(error).to_owned(), if error.failed_for_sure() { Verdict::Unsent } else { Verdict::Lost })
+            (why, if error.failed_for_sure() { Verdict::Unsent } else { Verdict::Lost })
         }
     };
     step_send(host, id, Event::WriteFailed { why, verdict });

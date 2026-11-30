@@ -47,7 +47,10 @@ pub struct Retry {
 impl Retry {
     pub fn parse(v: &Value) -> Option<Retry> {
         let attempt = v["attempt"].as_u64()? as u32;
-        Some(Retry { attempt, at: v["at"].as_i64().unwrap_or(0), message: s(&v["error"]["message"]) })
+        // JSON numbers from a JavaScript clock can carry a fraction (`Date.now() + delay` in
+        // floating point): read either, or the countdown never ticks.
+        let at = v["at"].as_i64().or_else(|| v["at"].as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64)).unwrap_or(0);
+        Some(Retry { attempt, at, message: s(&v["error"]["message"]) })
     }
 }
 
@@ -322,7 +325,7 @@ impl Transcript {
 
     /// The run ended (`session.execution.*`): its idle marker, under the id its message takes.
     pub(super) fn apply_idle(&mut self, d: &Value) -> bool {
-        let Some(id) = d["eventID"].as_str().map(|e| e.replacen("evt_", "msg_", 1)) else { return false };
+        let Some(id) = d["executionEventID"].as_str().map(|e| e.replacen("evt_", "msg_", 1)) else { return false };
         if self.messages.iter().any(|m| m.id() == id) {
             return false;
         }

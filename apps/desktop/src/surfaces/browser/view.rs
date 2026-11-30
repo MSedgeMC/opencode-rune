@@ -114,6 +114,7 @@ pub fn surface(s: &App, p: &Pal, tab_id: u64, scale: f32) -> Option<El> {
         }
         EngineStatus::Unchecked | EngineStatus::Installed | EngineStatus::Connecting | EngineStatus::Ready => {
             let tab = s.workspace_panes.browser.host.tab(tab_id)?;
+            super::poll::note_surface_drawn(tab.id);
             let bars = super::prompts::view_bars(s, p, tab.id);
             let modal = super::prompts::view_modal(s, p, tab.id);
             let ext_popup = s
@@ -183,6 +184,7 @@ pub fn fault_text(fault: &Fault) -> String {
     let mb = |b: &u64| b.div_ceil(1_000_000);
     match fault {
         Fault::NotPublished => t!("rune.browser.engine.fault.notPublished").to_owned(),
+        Fault::Incompatible { expected, served } => t!("rune.browser.engine.fault.incompatible", expected = expected, served = served),
         Fault::Unreachable { host, why: Net::NotFound } => t!("rune.browser.engine.fault.offline", host = host),
         Fault::Unreachable { host, why: Net::Secure } => t!("rune.browser.engine.fault.secure", host = host),
         Fault::Unreachable { host, why: Net::Proxy } => t!("rune.browser.engine.fault.proxy", host = host),
@@ -205,7 +207,7 @@ pub fn fault_text(fault: &Fault) -> String {
         Fault::Prevented(error) => t!("rune.browser.engine.fault.prevented", error = error),
         Fault::Damaged(code) => t!("rune.browser.engine.fault.damaged", code = format!("{code:#x}")),
         Fault::Exited(Some(code)) => t!("rune.browser.engine.fault.exited", code = format!("{code:#x}")),
-        Fault::Exited(None) | Fault::Stopped => t!("rune.browser.engine.fault.stopped").to_owned(),
+        Fault::Exited(None) | Fault::Stopped { .. } => t!("rune.browser.engine.fault.stopped").to_owned(),
         Fault::Hung => t!("rune.browser.engine.fault.hung").to_owned(),
         Fault::OutOfMemory => t!("rune.browser.engine.fault.outOfMemory").to_owned(),
     }

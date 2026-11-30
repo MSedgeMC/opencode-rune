@@ -118,9 +118,9 @@ pub fn official() -> Vec<PathBuf> {
     ["ai.opencode.desktop", "ai.opencode.desktop.beta", "ai.opencode.desktop.dev"].iter().map(|n| app.sibling(n).config().to_owned()).collect()
 }
 
-/// The browser engine's folders (its installed versions, browser profiles and sockets), shared
-/// with every app that shows a browser pane: beside this app's, so `RUNE_DIRS_ROOT` moves them too.
-#[cfg(any(target_os = "macos", windows))]
+/// The browser and office engines' folders (installed versions, profiles, sockets), shared
+/// with every Rune app: beside this app's, so `RUNE_DIRS_ROOT` moves them too.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn engine() -> Option<AppDirs> {
     Some(app()?.sibling("co.anomaly.opencode"))
 }
@@ -131,9 +131,18 @@ pub fn hex_support() -> Option<PathBuf> {
     Some(app()?.sibling("hex").data().to_owned())
 }
 
-/// Where Export saves a session.
+/// Where Export saves a session or debug logs.
+/// On Windows, honors the user's Downloads known folder (including OneDrive or custom drive
+/// redirection) unless `RUNE_DIRS_ROOT` roots all folders under a scratch directory.
 pub fn downloads() -> Option<PathBuf> {
-    Some(app()?.downloads()?.to_owned())
+    let app = app()?;
+    #[cfg(target_os = "windows")]
+    if !app.is_rooted()
+        && let Some(dir) = win_install::downloads()
+    {
+        return Some(dir);
+    }
+    Some(app.downloads()?.to_owned())
 }
 
 /// The user's home folder as text (`USERPROFILE` on Windows), or empty when there is none.

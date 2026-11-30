@@ -8,7 +8,7 @@ pub use opencode_feature_widgets::*;
 use std::sync::Arc;
 
 use opencode_kernel::{Feature, KernelBuilder, Slot};
-use opencode_kit::client::WidgetError;
+use opencode_kit::client::widgets::WidgetError;
 use opencode_kit::model::{WidgetCall, widget_calls, widget_key};
 use rune::Tx;
 use serde_json::Value;
