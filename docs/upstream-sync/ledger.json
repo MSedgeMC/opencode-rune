@@ -5,7 +5,7 @@
   "upstream_head": "fa7bcadfaeb4d9984f4fbf241420bb8635971f96",
   "upstream_pre_window_base": "3751be8138ebcf33343eb3f3d011b32fc814103c",
   "rune_desktop_repo": "anomalyco/opencode-rune",
-  "rune_desktop_head": "8eb0921490",
+  "rune_desktop_head": "d1e4faca28",
   "post_1114_commit_count": 968,
   "post_1114_in_ledger": 357,
   "post_1114_skipped": 611,
@@ -9591,10 +9591,11 @@
         "apps/desktop/src/surfaces/automations/",
         "crates/opencode-i18n/locales/official/en.json"
       ],
-      "status_evidence": "Not yet ported: apps/desktop/src/surfaces/automations does not yet have the polished tab layout, inspector code block, updated i18n keys, or new-session prefill actions from opencode#67373.",
+      "status_evidence": "Open PR #1879 ports the polished two-column layout, sidebar header/search/grouped list, failure alert card with Fix in session, stacked Action/Arguments/Last output code surface cards, CopyPathButton, updated official en.json strings, and draft prefill selection from opencode#67373; awaiting CI and merge.",
       "depends_on": "UP-285",
       "risks": "none",
-      "workstream": "UPSTREAM"
+      "workstream": "UPSTREAM",
+      "open_pr_note": "open PR #1879"
     }
   ],
   "browser_security_review": {
