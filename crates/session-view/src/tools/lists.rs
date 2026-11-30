@@ -229,20 +229,29 @@ pub fn websearch<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
 }
 
 /// Skills in a row of the group: "Loaded release-notes skill", or "Loaded a, b skills" for named
-/// skills one after another, each name shimmering while it loads; "Skill" until its name is known.
+/// skills one after another, each name shimmering while it loads and clicking through to its
+/// `SKILL.md` in the Files side panel once its directory is known; "Skill" until its name is known.
 pub fn skill_group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -> El {
     let Some(first) = calls.first() else { return col() };
-    let names: Vec<(String, bool)> = calls.iter().filter_map(|c| skill_name(c).map(|n| (n.to_owned(), busy(c.status, cx.live)))).collect();
-    if names.is_empty() {
+    let items: Vec<(String, bool, Option<String>)> = calls
+        .iter()
+        .filter_map(|c| {
+            let name = skill_name(c)?;
+            let loading = busy(c.status, cx.live);
+            let target = (!loading).then(|| skill_target(c)).flatten();
+            Some((name.to_owned(), loading, target))
+        })
+        .collect();
+    if items.is_empty() {
         let d = Display::of(s, cx, first, false);
         let title = if d.busy() { crate::working::shimmer(s, p, opencode_i18n::t!("ui.tool.skill"), UI, 0.0) } else { text(opencode_i18n::t!("ui.tool.skill")).font(UI).color(p.muted) };
         return row().key(format!("tool-{}", first.id)).w_full().h(28.0).center_y().child(title.key("title"));
     }
     // `ui.tool.loadedSkills` around its name: "Loaded" before it and "skill" or "skills" after.
-    let template = opencode_i18n::plural_text(opencode_i18n::plural_key!("ui.tool.loadedSkills"), names.len() as u64);
+    let template = opencode_i18n::plural_text(opencode_i18n::plural_key!("ui.tool.loadedSkills"), items.len() as u64);
     let (before, after) = template.split_once("{{name}}").unwrap_or((opencode_i18n::t!("ui.tool.loaded"), ""));
-    let after = after.replace("{{count}}", &names.len().to_string());
-    let item = loaded_item(s, p, before.trim(), &names, Some(after.trim()).filter(|a| !a.is_empty()));
+    let after = after.replace("{{count}}", &items.len().to_string());
+    let item = loaded_item_links(s, p, before.trim(), &items, Some(after.trim()).filter(|a| !a.is_empty()));
     let repeat = (calls.len() == 1).then(|| crate::turns::codemode::repeat_count_of(first.metadata)).flatten();
     match super::codemode::repeat_badge(p, repeat) {
         Some(badge) => row().key(format!("tool-{}", first.id)).w_full().min_h(28.0).gap(6.0).center_y().child(item.shrink().min_w(0.0)).child(badge),
@@ -255,20 +264,65 @@ pub fn skill_name<'a>(c: &Call<'a>) -> Option<&'a str> {
     field(c.metadata, "name").or_else(|| field(c.input, "id")).or_else(|| field(c.input, "name"))
 }
 
+/// Path or `skill://` URI to the skill's `SKILL.md` file, from its tool metadata.
+fn skill_target(c: &Call) -> Option<String> {
+    let dir = field(c.metadata, "directory").or_else(|| field(c.metadata, "dir"))?.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let trimmed = dir.trim_end_matches(['/', '\\']);
+    if trimmed.rsplit(['/', '\\']).next().is_some_and(|file| file.eq_ignore_ascii_case("skill.md")) {
+        Some(trimmed.to_owned())
+    } else {
+        Some(format!("{trimmed}/SKILL.md"))
+    }
+}
+
+/// A clickable loaded item name (e.g. a skill name opening `SKILL.md` in the Files panel).
+fn loaded_link<S: TimelineHost>(p: &Pal, idx: usize, label: &str, target: String) -> El {
+    el().key(format!("link-{idx}"))
+        .shrink()
+        .min_w(0.0)
+        .radius(4.0)
+        .role("link")
+        .label(label.to_owned())
+        .help(target.clone())
+        .focus_default(p)
+        .hover_group_focus()
+        .hover_motion(INSTANT, INSTANT)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            s.open_link(&target, tx);
+        })
+        .child(text(label.to_owned()).font(UI).color(p.text).truncate_fade())
+        .child(el().key("underline").pin(Some(0.0), None, Some(0.0), Some(1.0)).h(1.0).fill(p.text).group_opacity(0.0, 0.7))
+}
+
 /// "Loaded {values} {kind}": Desktop's `tool-loaded-item`, a value that is still loading
 /// shimmering.
 pub(super) fn loaded_item<S: TimelineHost>(s: &S, p: &Pal, label: &str, values: &[(String, bool)], kind: Option<&str>) -> El {
-    let value = if values.iter().any(|v| v.1) {
+    let items: Vec<(String, bool, Option<String>)> = values.iter().map(|(v, loading)| (v.clone(), *loading, None)).collect();
+    loaded_item_links(s, p, label, &items, kind)
+}
+
+fn loaded_item_links<S: TimelineHost>(s: &S, p: &Pal, label: &str, values: &[(String, bool, Option<String>)], kind: Option<&str>) -> El {
+    let value = if values.iter().any(|v| v.1 || v.2.is_some()) {
         let mut r = row().key("value").shrink().min_w(0.0).center_y();
-        for (i, (v, loading)) in values.iter().enumerate() {
-            r = r.child(if *loading { crate::working::shimmer(s, p, v, UI, 0.0) } else { text(v.clone()).font(UI).color(p.text) });
+        for (i, (v, loading, target)) in values.iter().enumerate() {
+            let item = if *loading {
+                crate::working::shimmer(s, p, v, UI, 0.0)
+            } else if let Some(to) = target {
+                loaded_link::<S>(p, i, v, to.clone())
+            } else {
+                text(v.clone()).font(UI).color(p.text)
+            };
+            r = r.child(item);
             if i + 1 < values.len() {
                 r = r.child(text(", ").font(UI).color(p.text));
             }
         }
         r
     } else {
-        let joined = values.iter().map(|(v, _)| v.as_str()).collect::<Vec<_>>().join(", ");
+        let joined = values.iter().map(|(v, _, _)| v.as_str()).collect::<Vec<_>>().join(", ");
         readable(p, text(joined).key("value").font(UI).color(p.text).truncate_fade()).shrink().min_w(0.0)
     };
     row()

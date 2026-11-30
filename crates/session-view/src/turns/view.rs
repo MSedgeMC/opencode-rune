@@ -254,15 +254,29 @@ fn activity_words<S: TimelineHost>(s: &S, p: &Pal, key: &str, a: &activity::Acti
 }
 
 /// A group's count, as an odometer (`odometer::odometer`) keyed by the group's `key` and
-/// `slot`, so "Ran 2 commands" rolls to "Ran 3 commands" instead of snapping: `words` when they
-/// start with a number and Smooth timeline is on (`smooth_timeline` is false under reduced motion,
-/// falling back to plain tabular text).
+/// `slot`, so "Ran 1 command" rolls to "Ran 2 commands" by rolling only the leading numeral while
+/// the unit words stay static (preventing singular/plural length changes from bouncing the whole
+/// phrase). Falls back to plain text when `smooth_timeline` is off (including reduced motion).
 fn rolling_count<S: TimelineHost>(s: &S, p: &Pal, key: &str, slot: &str, words: &str) -> Option<El> {
     if !s.smooth_timeline() {
         return None;
     }
-    let n = words.split_whitespace().next()?.parse::<f64>().ok()?;
-    Some(crate::odometer::odometer_staggered(format!("odo-{key}-{slot}"), words.to_owned(), n, UI, p.text))
+    let (num, rest) = match words.find(char::is_whitespace) {
+        Some(i) => (&words[..i], &words[i..]),
+        None => (words, ""),
+    };
+    let n = num.parse::<f64>().ok().filter(|n| n.is_finite())?;
+    let digits = crate::odometer::odometer_staggered(format!("odo-{key}-{slot}"), num.to_owned(), n, UI, p.text);
+    if rest.is_empty() {
+        return Some(digits);
+    }
+    Some(
+        row()
+            .key(format!("odo-wrap-{key}-{slot}"))
+            .center_y()
+            .child(digits)
+            .child(text(rest.to_owned()).key("unit").font(UI).color(p.text)),
+    )
 }
 
 /// "Used 2 Thoughts" or "Updates" (`UsedTitle`).
