@@ -4127,6 +4127,7 @@ dependencies = [
  "base64 0.22.1",
  "psychoscript",
  "psychoscript-gpu",
+ "rune-staging",
  "ryu-js",
  "serde",
  "serde_json",

@@ -19,27 +19,9 @@ pub use psychoscript_gpu::{Arg, ErrorKind, clamp_size, device_limits, preferred_
 pub use shorthand::{Ask, Shorthands};
 pub use widget_wire::shorthand::Uniforms;
 
-/// `f`, which polls a device: `None` if it found the device lost. wgpu 30 panics in
-/// `Device::poll` once a fence read fails ("Error in Device::poll: Parent device is lost"), which is
-/// how a lost device shows; only that panic is caught (wgpu holds no lock when it panics there),
-/// as Rune's `rune_gpu::health::poll` and `psychoscript-gpu`'s own polls do. The device's loss callback
-/// has run by then.
-fn unless_lost<R>(f: impl FnOnce() -> R) -> Option<R> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(r) => Some(r),
-        Err(panic) => {
-            let message = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied()).unwrap_or("");
-            if message.starts_with("Error in Device::poll") {
-                return None;
-            }
-            std::panic::resume_unwind(panic)
-        }
-    }
-}
-
-/// Polls `device`, without waiting or with; nothing if it's lost (`unless_lost`).
+/// Polls `device`, without waiting or with; nothing if it's lost (`rune_staging::health::poll`).
 pub(crate) fn poll(device: &wgpu::Device, kind: wgpu::PollType) {
-    unless_lost(|| device.poll(kind).ok());
+    rune_staging::health::poll(device, kind).ok();
 }
 
 /// A device for GPU canvases, as the window provides it.

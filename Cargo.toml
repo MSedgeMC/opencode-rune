@@ -86,6 +86,7 @@ rune-mermaid = { git = "https://github.com/anomalyco/rune", rev = "42b15002be922
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "42b15002be922b64a73d64648e06ab38d6c9031a" }
 rune-fx = { git = "https://github.com/anomalyco/rune", rev = "42b15002be922b64a73d64648e06ab38d6c9031a" }
 rune-gpu = { git = "https://github.com/anomalyco/rune", rev = "42b15002be922b64a73d64648e06ab38d6c9031a" }
+rune-staging = { git = "https://github.com/anomalyco/rune", rev = "42b15002be922b64a73d64648e06ab38d6c9031a" }
 rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "42b15002be922b64a73d64648e06ab38d6c9031a" }
 procwatch = { git = "https://github.com/anomalyco/rune", rev = "42b15002be922b64a73d64648e06ab38d6c9031a" }
 rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "42b15002be922b64a73d64648e06ab38d6c9031a" }

@@ -13,7 +13,7 @@ default = ["runner"]
 runner = ["gpu", "dep:psychoscript", "dep:url", "dep:base64"]
 # GPU canvases as a window shows them (`gpu`): the device live runs replay on and what their replay
 # publishes for the compositor. Renderers enable it without the runner.
-gpu = ["dep:wgpu", "dep:psychoscript-gpu", "dep:widget-wire"]
+gpu = ["dep:wgpu", "dep:psychoscript-gpu", "dep:widget-wire", "dep:rune-staging"]
 
 [dependencies]
 base64 = { workspace = true, optional = true }
@@ -33,6 +33,8 @@ psychoscript-gpu = { version = "0.1", optional = true }
 # The `wgsl` shorthand (`widget_wire::shorthand`): opencode `widgets` d8b0f68f's `packages/widgets-rs`.
 widget-wire = { git = "https://github.com/anomalyco/opencode", rev = "d8b0f68fcb1bfbafd4f55f8c656321930267aa59", optional = true }
 wgpu = { version = "30", default-features = false, optional = true }
+# `Device::poll` that returns a lost device as an error (`health::poll`): Rune's wait on the GPU.
+rune-staging = { workspace = true, optional = true }
 
 [lints]
 workspace = true
