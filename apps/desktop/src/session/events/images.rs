@@ -1,7 +1,8 @@
 //! Invalidates cached local markdown images in `MdStore` when server events indicate a file on
-//! disk changed: exact path invalidation on `filesystem.changed`, `file.edited`, `session.step.ended`
-//! file lists, and file-targeted tool calls; conditional `ETag` revalidation on arbitrary mutating
-//! commands (`bash`, `execute`, etc.) and reverts.
+//! disk changed: exact path invalidation on `filesystem.changed`, `session.step.ended` file lists,
+//! and file-targeted tool calls; conditional `ETag` revalidation on `read` hints, arbitrary
+//! mutating commands (`bash`, `execute`, etc.), user `!cmd` shell runs (`session.shell.ended`),
+//! background shells (`shell.exited`), and reverts.
 
 use opencode_kit::model::{Message, Part};
 use serde_json::Value;
@@ -10,17 +11,18 @@ use crate::App;
 
 impl App {
     /// Marks affected local markdown images stale in response to stream event `ty`.
-    /// Returns `true` when at least one cached slot changed state.
+    /// Returns `true` when a visible redraw is needed now.
     pub(crate) fn note_markdown_images_event(&self, ty: &str, data: &Value, sid: &str) -> bool {
         let md = &self.composer_ext.attach.markdown;
         let dir = data["eventLocation"]["directory"]
             .as_str()
             .filter(|d| !d.is_empty())
+            .or_else(|| data["location"]["directory"].as_str().filter(|d| !d.is_empty()))
             .or_else(|| (!sid.is_empty()).then(|| self.session(sid).map(|i| i.directory.as_str())).flatten())
             .filter(|d| !d.is_empty());
 
         match ty {
-            "filesystem.changed" | "file.edited" => {
+            "filesystem.changed" => {
                 if let Some(file) = data["file"].as_str().filter(|f| !f.is_empty()) {
                     md.invalidate_file(dir, file)
                 } else if let Some(dir) = dir {
@@ -39,8 +41,10 @@ impl App {
                 }
                 changed
             }
-            "session.revert.committed" => {
-                if self.shows_transcript(sid) {
+            // User `!cmd` runs emit `session.shell.ended` (not `session.execution.succeeded`,
+            // `packages/core/src/session/session.ts:232-240`); background shells emit `shell.exited`.
+            "session.shell.ended" | "shell.exited" | "session.revert.committed" => {
+                if self.shows_transcript(sid) || ty == "shell.exited" {
                     md.invalidate_all_files()
                 } else if let Some(dir) = dir {
                     md.invalidate_directory(dir)
@@ -71,8 +75,9 @@ impl App {
             collect_input_paths(input, &mut paths);
         }
 
+        // Read-only hint: keep cached ETag so unchanged images answer 304 Not Modified.
         if lower == "read" {
-            return invalidate_paths(md, dir, &paths);
+            return paths.iter().fold(false, |acc, p| acc | md.revalidate_file(dir, p));
         }
 
         let exact_writer = matches!(
@@ -80,7 +85,7 @@ impl App {
             "write" | "edit" | "apply_patch" | "patch" | "image_generate" | "image_edit" | "opencode_image_generate" | "opencode_image_edit"
         );
         if exact_writer && !paths.is_empty() {
-            return invalidate_paths(md, dir, &paths);
+            return paths.iter().fold(false, |acc, p| acc | md.invalidate_file(dir, p));
         }
 
         // Arbitrary commands (`bash`, `execute`, MCP tools, etc.) may overwrite any file on disk;
@@ -122,14 +127,6 @@ impl App {
         }
         (None, None)
     }
-}
-
-fn invalidate_paths(md: &session_view::images::markdown::MdStore, dir: Option<&str>, paths: &[&str]) -> bool {
-    let mut changed = false;
-    for path in paths {
-        changed |= md.invalidate_file(dir, path);
-    }
-    changed
 }
 
 fn collect_metadata_paths<'a>(meta: &'a Value, out: &mut Vec<&'a str>) {

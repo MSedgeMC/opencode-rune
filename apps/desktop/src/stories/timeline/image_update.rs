@@ -1,8 +1,7 @@
 //! Storybook stage for `Timeline/Inline image update`: shows a reply with two inline local
-//! markdown images (`reset-timeline.png` and `unchanged.png`), then overwrites
-//! `reset-timeline.png` with new pixels of the same dimensions and delivers the server signal
-//! (file change, mutating tool completion, or reopening the session) alongside a second reply
-//! whose tool-result thumbnail carries the new pixels.
+//! markdown images (`reset-timeline.png` and `unchanged.png`), then exercises file changes,
+//! mutating tools, session reopen, `Held`-slot `304` revalidation after `rest()`, and an
+//! off-screen reload landing while the row is scrolled out of view.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -21,7 +20,9 @@ const UNCHANGED_PATH: &str = "unchanged.png";
 const OTHER_SESSION: &str = "ses_fx0002aaaaaaaaaaaaaaaaaa";
 
 static UPDATED: AtomicBool = AtomicBool::new(false);
+static SLOW_V2: AtomicBool = AtomicBool::new(false);
 static CHART_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
+static CHART_304: AtomicUsize = AtomicUsize::new(0);
 static UNCHANGED_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
 static UNCHANGED_304: AtomicUsize = AtomicUsize::new(0);
 
@@ -35,6 +36,8 @@ const VARIANTS: &[(&str, usize)] = &[
     ("File changed", 0),
     ("Bash tool", 1),
     ("Reopen session", 2),
+    ("Held 304", 3),
+    ("Off-screen reload", 4),
 ];
 
 /// V1 (coral-red 5-bar chart) and V2 (emerald-green 6-bar chart), identical 520×170 dimensions,
@@ -89,15 +92,21 @@ fn tool_v2_attachments() -> Vec<Attachment> {
 
 fn install_fetch(s: &App) {
     UPDATED.store(false, Ordering::SeqCst);
+    SLOW_V2.store(*s.fixture_run.variant == 4, Ordering::SeqCst);
     CHART_DOWNLOADS.store(0, Ordering::SeqCst);
+    CHART_304.store(0, Ordering::SeqCst);
     UNCHANGED_DOWNLOADS.store(0, Ordering::SeqCst);
     UNCHANGED_304.store(0, Ordering::SeqCst);
     s.composer_ext.attach.markdown.set_conditional_fetch(
         Arc::new(|_dir: &str, path: &str, if_none_match: Option<&str>| match path {
             CHART_PATH => {
                 let updated = UPDATED.load(Ordering::SeqCst);
+                if updated && SLOW_V2.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
                 let etag = if updated { "W/\"chart-v2\"" } else { "W/\"chart-v1\"" };
                 if if_none_match == Some(etag) {
+                    CHART_304.fetch_add(1, Ordering::SeqCst);
                     return Ok(FileFetchResult::NotModified { etag: Some(etag.to_owned()) });
                 }
                 CHART_DOWNLOADS.fetch_add(1, Ordering::SeqCst);
@@ -145,11 +154,66 @@ fn setup(s: &mut App) {
 }
 
 fn apply_update(s: &mut App, tx: &mut Play<App>) {
-    UPDATED.store(true, Ordering::SeqCst);
     let session = sid(s);
     let dir = s.session(&session).map(|i| i.directory.clone()).unwrap_or_default();
     let variant = *s.fixture_run.variant;
 
+    // Variant 3 ("Held 304"): demote decoded pixels to Held via rest(), then invalidate via a
+    // user `!cmd` shell event without changing bytes; both images must revalidate with 304 and
+    // keep showing their pixels with zero blank frames.
+    if variant == 3 {
+        s.composer_ext.attach.markdown.rest();
+        emit(
+            s,
+            "session.shell.ended",
+            json!({
+                "sessionID": session,
+                "shell": { "id": "sh_zzzzimg", "status": "exited" },
+                "output": "ok",
+                "eventLocation": { "directory": dir },
+            }),
+            tx,
+        );
+        return;
+    }
+
+    // Variant 4 ("Off-screen reload"): overwrite V1 -> V2 and trigger reload while visible, then
+    // immediately push filler replies below so V1 scrolls off-screen before the slow V2 fetch
+    // lands; `Promoting` must still settle back to one decoded picture per slot off-screen.
+    if variant == 4 {
+        UPDATED.store(true, Ordering::SeqCst);
+        emit(
+            s,
+            "filesystem.changed",
+            json!({
+                "file": format!("{dir}/{CHART_PATH}"),
+                "event": "change",
+                "eventLocation": { "directory": dir },
+            }),
+            tx,
+        );
+        tx.after(0.03, |s, tx| {
+            let session = sid(s);
+            if let Some(t) = s.transcripts.get_mut(&session) {
+                for i in 0..16 {
+                    t.messages.push(Message::Assistant(Assistant {
+                        id: format!("msg_zzzzimg_pad_{i:02}"),
+                        completed: Some(10 + i),
+                        parts: vec![Part::Text {
+                            text: format!("Filler reply {i} pushing the initial inline image off-screen while its V2 reload completes.
+
+Second paragraph to ensure the scrollport leaves the first message far above the viewport."),
+                        }],
+                        ..Default::default()
+                    }));
+                }
+            }
+            tx.scroll_to_bottom(format!("scroll-{session}"));
+        });
+        return;
+    }
+
+    UPDATED.store(true, Ordering::SeqCst);
     if let Some(t) = s.transcripts.get_mut(&session)
         && !t.messages.iter().any(|m| m.id() == "msg_zzzzimg_v2")
     {
@@ -250,10 +314,12 @@ fn open(s: &mut App, tx: &mut Play<App>) {
 fn view(s: &App, p: &Pal) -> El {
     let rev = if UPDATED.load(Ordering::SeqCst) { "v2" } else { "v1" };
     let stats = format!(
-        "rev={rev} chart_200={} unchanged_200={} unchanged_304={}",
+        "rev={rev} chart_200={} chart_304={} unchanged_200={} unchanged_304={} decoded_pics={}",
         CHART_DOWNLOADS.load(Ordering::SeqCst),
+        CHART_304.load(Ordering::SeqCst),
         UNCHANGED_DOWNLOADS.load(Ordering::SeqCst),
         UNCHANGED_304.load(Ordering::SeqCst),
+        s.composer_ext.attach.markdown.decoded_pictures(),
     );
     let bar = row()
         .key("fetch-stats")
