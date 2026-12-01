@@ -125,7 +125,7 @@ pub fn take(host: &mut dyn WidgetsHost, id: &str, input: Input<'_>, tx: &mut Tx)
             }
             let key = Key {
                 kind: if up { "up" } else { "down" }.into(),
-                key: dom_key(&event.key),
+                key: rune::dom_key(&event.key).map_or_else(|| format!("{:?}", event.key), std::borrow::Cow::into_owned),
                 code: tx.physical_key().map(|c| format!("{c:?}")).unwrap_or_default(),
                 repeat: tx.key_repeat(),
                 shift: event.mods.shift,
@@ -241,30 +241,5 @@ pub(crate) fn poll(host: &mut dyn WidgetsHost, tx: &mut Tx) {
 pub fn window_focus(host: &mut dyn WidgetsHost, focused: bool) {
     if !focused {
         release(host);
-    }
-}
-
-/// The DOM `KeyboardEvent.key` for Rune's key.
-fn dom_key(key: &rune::Key) -> String {
-    use rune::Key as K;
-    match key {
-        K::Text(t) => t.clone(),
-        K::Command(c) => c.to_string(),
-        K::Enter => "Enter".into(),
-        K::Backspace => "Backspace".into(),
-        K::Delete => "Delete".into(),
-        K::Left => "ArrowLeft".into(),
-        K::Right => "ArrowRight".into(),
-        K::Up => "ArrowUp".into(),
-        K::Down => "ArrowDown".into(),
-        K::Home => "Home".into(),
-        K::End => "End".into(),
-        K::PageUp => "PageUp".into(),
-        K::PageDown => "PageDown".into(),
-        K::Insert => "Insert".into(),
-        K::Escape => "Escape".into(),
-        K::Tab => "Tab".into(),
-        K::Function(n) => format!("F{n}"),
-        other => format!("{other:?}"),
     }
 }

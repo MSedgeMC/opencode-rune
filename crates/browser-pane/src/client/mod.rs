@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::address::resolve_address;
 use crate::frame::{self, TabSurface};
 use crate::installer::EngineStatus;
-use crate::keys::{is_shell_shortcut, named_key_str, page_zoom_dir};
+use crate::keys::{is_shell_shortcut, page_zoom_dir};
 #[cfg(all(feature = "engine", target_os = "macos"))]
 use crate::mach_pipe::MachReceiver;
 #[cfg(feature = "engine")]
@@ -1227,7 +1227,9 @@ impl BrowserHost {
             Key::Text(s) => (Some(s.clone()), None),
             Key::Command(c) => (Some(c.to_string()), None),
             Key::Function(n @ 1..=12) if !ev.mods.alt => (None, Some(format!("F{n}"))),
-            other => (None, named_key_str(other).map(str::to_owned)),
+            // The named keys the engine types (`named_codes`).
+            k @ (Key::Enter | Key::Backspace | Key::Delete | Key::Tab | Key::Escape | Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End | Key::PageUp | Key::PageDown) => (None, rune::dom_key(k).map(std::borrow::Cow::into_owned)),
+            _ => (None, None),
         };
         if text.is_none() && named.is_none() {
             return KeyForward::Ignored;
