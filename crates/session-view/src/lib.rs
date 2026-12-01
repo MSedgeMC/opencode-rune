@@ -482,6 +482,19 @@ pub trait TimelineHost: Sized + 'static {
     fn turn_tail_extra(&self, _p: &palette::Pal, _session: &str, _lane: bool) -> Option<El> {
         None
     }
+    /// Extra elements rendered beneath an assistant turn's footer (`session.message.footer`).
+    fn message_footer(&self, _p: &palette::Pal, _info: &timeline::MessageFooterInfo<'_>) -> Vec<El> {
+        Vec::new()
+    }
+    /// Memo invalidation stamp for [`Self::message_footer`]. Returning `0` when no plugin registers
+    /// `session.message.footer` keeps finished turn footers cached without extra rebuilds.
+    fn message_footer_version(&self) -> u64 {
+        0
+    }
+    /// Row key briefly pulse-highlighted on `session` after a programmatic timeline jump.
+    fn timeline_highlighted_row(&self, _session: &str) -> Option<&str> {
+        None
+    }
 
     /// Settings › Preferences › Timeline detail: what of a turn's work shows, and how.
     fn timeline_detail(&self) -> detail::Detail {
@@ -494,6 +507,11 @@ pub trait TimelineHost: Sized + 'static {
     /// The server's `full_codemode` flag (`GET /api/experimental/flag`, `opencode#66509`):
     /// gates script file diffs/counts and enables the flat execute layout.
     fn full_codemode(&self, _session: &str) -> bool {
+        false
+    }
+    /// Settings › Experimental › New Code Mode timeline (`opencode#67515`): flatten Code Mode
+    /// `execute` scripts into native timeline rows even when `full_codemode` is enabled.
+    fn flatten_code_mode(&self) -> bool {
         false
     }
     /// Settings › Preferences › Wrap code blocks (`general.wrapCodeBlocks`, anomalyco/opencode#64545).

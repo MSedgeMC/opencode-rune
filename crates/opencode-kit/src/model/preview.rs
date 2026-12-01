@@ -18,7 +18,7 @@ use crate::prompt::PathAttachment;
 use crate::quote::PromptComment;
 
 /// Bumped with every change to the layout.
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 /// An inline file larger than this keeps its name and kind but not its bytes (the server's
 /// copy fills it in once it answers): a preview stays a few pages of the database.
 const INLINE_MAX: usize = 32 * 1024;
@@ -564,9 +564,14 @@ fn notice(w: &mut W, n: &Notice) {
             model(w, Some(m));
             model(w, previous.as_ref());
         }
-        NoticeKind::Moved { directory } => {
+        NoticeKind::Moved { directory, previous: None } => {
             w.0.push(2);
             w.s(directory);
+        }
+        NoticeKind::Moved { directory, previous: Some(prev) } => {
+            w.0.push(11);
+            w.s(directory);
+            w.s(prev);
         }
         NoticeKind::Instructions { sources } => {
             w.0.push(3);
@@ -591,7 +596,7 @@ fn notice(w: &mut W, n: &Notice) {
             w.os(f.child.as_deref());
         }
         NoticeKind::Widget { message, call, note, label } => {
-            w.0.push(11);
+            w.0.push(13);
             w.s(message);
             w.s(call);
             w.0.push(match note {
@@ -639,7 +644,8 @@ fn read_notice(r: &mut R<'_>) -> Option<Notice> {
     let kind = match r.u8()? {
         0 => NoticeKind::Agent { agent: r.s()?, previous: r.os()? },
         1 => NoticeKind::Model { model: read_model(r)??, previous: read_model(r)? },
-        2 => NoticeKind::Moved { directory: r.s()? },
+        2 => NoticeKind::Moved { directory: r.s()?, previous: None },
+        11 => NoticeKind::Moved { directory: r.s()?, previous: Some(r.s()?) },
         3 => NoticeKind::Instructions { sources: (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()? },
         4 => NoticeKind::Restart,
         5 => NoticeKind::Finished(Finished {
@@ -670,7 +676,7 @@ fn read_notice(r: &mut R<'_>) -> Option<Notice> {
             NoticeKind::Job { id, description, script: Some(outcome), required: outcome == Outcome::Error }
         }
         10 => NoticeKind::Job { id: r.s()?, description: r.s()?, script: None, required: true },
-        11 => NoticeKind::Widget {
+        13 => NoticeKind::Widget {
             message: r.s()?,
             call: r.s()?,
             note: match r.u8()? {

@@ -271,11 +271,15 @@ pub fn build() -> Kernel<App> {
         .register_slot(&crate::events::STREAM_GAPS)
         .register_slot(&crate::speech::SPEECH)
         .register_slot(&crate::crash_notice::CRASH_NOTICE)
+        .register_slot(&crate::deep_links::LOOKUPS)
         .register_slot(&crate::export_logs::EXPORT_LOGS)
         .register_slot(&crate::key_sequence::SEQUENCE)
         .register_slot(&crate::servers::dialog::DIALOG)
         .register_slot(&crate::shell::memory_reclaim::SWEEP)
-        .register_slot(&crate::servers::health::HEALTH_WAKE);
+        .register_slot(&crate::servers::health::HEALTH_WAKE)
+        .register_slot(&crate::plugin_host::native::embeds::EMBEDS)
+        .register_slot(&crate::plugin_host::aux_windows::AUX_MANAGER)
+        .register_slot(&crate::plugin_host::aux_windows::AUX_HOST);
     let kernel = b.build();
     crate::shortcuts::validate(&kernel.commands);
     kernel
@@ -405,8 +409,8 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     b.schedule(stage::INGEST_SESSION_PRE, "turn_errors.poll", |s, _, tx| {
         crate::turn_errors::poll(s, tx)
     });
-    b.schedule(stage::INGEST_SESSION_PRE, "flags.poll", |s, _, _| {
-        crate::session::meta::flags::poll(s)
+    b.schedule(stage::INGEST_SESSION_PRE, "flags.poll", |s, _, tx| {
+        crate::session::meta::flags::poll(s, tx)
     });
 
     b.schedule(stage::INGEST_PAGES, "session_pages.poll", |s, _, tx| {

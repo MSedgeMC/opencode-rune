@@ -38,11 +38,20 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
         s.expanded_mut().retain(|k| !k.starts_with("execute-details:"));
     };
     let lines = |t: &str| t.split('\n').count();
+    // Gate JSON parsing/formatting and the code-vs-console renderer on the raw output size so
+    // oversized outputs never allocate a full JSON tree and indentation never drops line numbers.
+    let large_out = d.output.len() > 4096;
+    let (formatted_out, out_is_json) = if d.error.is_none() && !d.output.is_empty() && !large_out {
+        format_execute_output(&d.output)
+    } else {
+        (String::new(), false)
+    };
+    let shown_out = if formatted_out.is_empty() { d.output.as_str() } else { formatted_out.as_str() };
     // Code and output or error share one number gutter, sized to the longer block, so their
     // content starts on the same column (`numberDigits`, opencode#66295).
     let under = match &d.error {
         Some(e) => lines(e),
-        None if !d.output.is_empty() => lines(&d.output),
+        None if !shown_out.is_empty() && !large_out => lines(shown_out),
         None => 0,
     };
     let digits = lines(&d.code).max(under).to_string().len();
@@ -55,14 +64,13 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
             let view = super::diff::code(p, e, None, digits, Some(p.danger));
             sections = sections.child(section(s, p, &d.id, "error", opencode_i18n::t!("ui.tool.execute.error"), e, opencode_i18n::t!("ui.toolErrorCard.copyError"), view));
         }
-        None if !d.output.is_empty() => {
-            let view = if d.output.len() > 4096 {
-                super::console::output_view::<S>(p,session,id,&d.output,true)
+        None if !shown_out.is_empty() => {
+            let view = if large_out {
+                super::console::output_view::<S>(p, session, id, shown_out, true)
             } else {
-                let json = serde_json::from_str::<serde_json::Value>(&d.output).is_ok();
-                super::diff::code(p, &d.output, json.then_some("json"), digits, None)
+                super::diff::code(p, shown_out, out_is_json.then_some("json"), digits, None)
             };
-            sections = sections.child(section(s, p, &d.id, "output", opencode_i18n::t!("ui.tool.execute.output"), &d.output, opencode_i18n::t!("ui.tool.execute.copyOutput"), view));
+            sections = sections.child(section(s, p, &d.id, "output", opencode_i18n::t!("ui.tool.execute.output"), shown_out, opencode_i18n::t!("ui.tool.execute.copyOutput"), view));
         }
         None => {}
     }
@@ -118,6 +126,45 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
     vec![scrim, modal]
 }
 
+/// Pretty-prints compact JSON results from Code Mode `execute` output while preserving any
+/// trailing `Warnings:` / `Logs:` section (`packages/util/src/execute-output.ts`).
+fn format_execute_output(output: &str) -> (String, bool) {
+    let split_at = output
+        .find("\n\nWarnings:\n")
+        .into_iter()
+        .chain(output.find("\n\nLogs:\n"))
+        .min();
+    let (result, rest) = match split_at {
+        Some(at) => (&output[..at], Some(output[at..].trim())),
+        None => (output, None),
+    };
+    let pretty = (result.starts_with('{') || result.starts_with('['))
+        .then(|| serde_json::from_str::<serde_json::Value>(result).ok())
+        .flatten()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok());
+    let is_bare_json = pretty.is_some() && rest.is_none();
+    let head = pretty.as_deref().unwrap_or(result);
+    let text = match rest {
+        Some(r) => format!("{head}\n\n{r}"),
+        None => head.to_owned(),
+    };
+    (text, is_bare_json)
+}
+
+/// Whether parent `execute` call `id` has finished streaming non-empty code (`canViewExecuteCode`,
+/// `packages/session-ui/src/timeline-next/tools/script.tsx:52-56`, `opencode#67515`).
+pub(super) fn can_view_code(t: &opencode_kit::model::Transcript, id: &str) -> bool {
+    t.messages.iter().any(|m| match m {
+        Message::Assistant(a) => a.parts.iter().any(|part| match part {
+            Part::Tool { id: i, name, status, input, .. } if i == id && name == "execute" => {
+                *status != ToolStatus::Pending && !input["code"].as_str().unwrap_or("").trim_end().is_empty()
+            }
+            _ => false,
+        }),
+        _ => false,
+    })
+}
+
 /// Call `id` of the transcript, as the dialog shows it.
 fn find(t: &opencode_kit::model::Transcript, id: &str) -> Option<Details> {
     t.messages.iter().find_map(|m| match m {
@@ -125,7 +172,12 @@ fn find(t: &opencode_kit::model::Transcript, id: &str) -> Option<Details> {
             Part::Tool { id: i, name, status, input, metadata, .. } if i == id => {
                 let c = Call { id, name, status, input, metadata };
                 let error = super::execute::error(&c);
-                let output = if error.is_some() { String::new() } else { super::plain::clean(super::output(&c)).trim().to_owned() };
+                let output = if *status != ToolStatus::Completed || error.is_some() {
+                    String::new()
+                } else {
+                    let t = super::plain::clean(super::output(&c)).trim_end().to_owned();
+                    if t.is_empty() || t == "undefined" { String::new() } else { t }
+                };
                 let code = input["code"].as_str().unwrap_or("").trim_end().to_owned();
                 Some(Details { id: id.to_owned(), code, output, error, status: status.clone() })
             }

@@ -58,12 +58,13 @@ local DASH = "\u{2014}"
 local STAT = table.freeze({ gap = 4, w = 0, grow = 1, minW = 0 } :: UiBoxProps)
 -- `packages/gui-plugins/src/context/tab.tsx:34-35` (`4d4a95a3239c`), `utilities.css:21-37`,
 -- `theme.css:8,12-13,16,19`: `.text-12-regular` & `.text-12-medium` are both `13px`, `line-height: 150%` (`19.5px`).
-local STAT_NAME = table.freeze({ size = 13, weight = "regular" :: FontWeight, lineHeight = 19.5, color = "text-weak" } :: UiTextProps)
+local STAT_NAME = table.freeze({ size = 13, weight = "regular" :: FontWeight, lineHeight = 19.5, color = "text-weak", wrap = true } :: UiTextProps)
 local STAT_VALUE = table.freeze({
     size = 13,
     weight = "medium" :: FontWeight,
     lineHeight = 19.5,
     color = "text-strong",
+    wrap = true,
     selectable = true,
 } :: UiTextProps)
 local STAT_LINE = table.freeze({ w = "full", gap = 16 } :: UiBoxProps)
@@ -111,6 +112,20 @@ local RAW_ROW = table.freeze({
     gap = 8,
     align = "center",
     border = "border-base",
+    fill = "bg-base",
+    hover = "surface-hover",
+    hoverTransition = "instant",
+} :: UiBoxProps)
+-- Subsequent rows omit the top border (`h = 31`) so adjacent 1 pt seams stay single without a negative virtualList gap.
+local RAW_ROW_NEXT = table.freeze({
+    role = "button",
+    w = "full",
+    h = 31,
+    px = 13,
+    gap = 8,
+    align = "center",
+    border = "border-base",
+    borderSides = { 0, 1, 1, 1 },
     fill = "bg-base",
     hover = "surface-hover",
     hoverTransition = "instant",
@@ -380,7 +395,7 @@ local function rawMessages(
         local id, kind, isOpen = m.id, m.kind, opened[i]
         local last = i == #raws
         local created = m.created
-        local header = ui.row(RAW_ROW, {
+        local header = ui.row(if i == 1 then RAW_ROW else RAW_ROW_NEXT, {
             key = `raw-{id}`,
             label = `{kind} {id}`,
             corners = RAW_CORNERS[if i == 1 then 1 else 0][if last and not isOpen then 1 else 0],
@@ -411,7 +426,6 @@ local function rawMessages(
         ui.virtualList({
             key = "context-raw",
             scrollY = false,
-            gap = -1,
             w = "full",
             count = #raws,
             estimatedRowHeight = 32,

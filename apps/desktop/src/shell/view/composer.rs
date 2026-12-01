@@ -20,7 +20,8 @@ pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
         ),
         _ => (None, false),
     };
-    let touch = session_view::style::touch_controls();
+    // Native desktop never uses the touch composer dock (`packages/app/src/composer/editor/editor.tsx:121-124`).
+    let touch = cfg!(target_arch = "wasm32") && session_view::style::touch_controls();
     let touch_server_ver = touch.then(|| (crate::servers::runtime::version(), crate::servers::health::version()));
     let inputs = (
         (p.theme, p.generation, p.dark),
@@ -32,6 +33,10 @@ pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
         crate::keymap::overrides::version(),
         crate::speech::listening(s),
         crate::plugin_host::surfaces_version(s),
+        (
+            crate::plugin_host::ui::tooltip::slot_version_any(s, &["pill:"]),
+            crate::plugin_host::services::composer_state::ghost_version(s),
+        ),
         (session_ver, is_child),
         rune::Tracked::untracked(&s.composer),
     );
@@ -223,6 +228,9 @@ impl ComposerHost for App {
             t!("ui.promptInput.placeholder.normal", slash = "/", at = "@")
         }
     }
+    fn composer_ghost_text(&self) -> Option<(&str, &str)> {
+        crate::plugin_host::services::composer_state::active_ghost_text(self)
+    }
     fn composer_shell_mode(&self) -> bool {
         self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell()
     }
@@ -262,6 +270,7 @@ impl ComposerHost for App {
         self.kernel.slots.get(&crate::suggestions::SUGGEST).state.held_height()
     }
     fn composer_on_change(&mut self, tx: &mut Tx) {
+        crate::plugin_host::services::composer_state::on_composer_edit(self);
         crate::tab_hints::cancel(self, tx);
         if self.composer_typed() {
             // The + button and the pickers fade out over 200 ms (`editor.tsx:178-182`).
@@ -378,7 +387,9 @@ fn toolbar_items(s: &App, p: &Pal, scope: &str, queues: bool) -> Vec<El> {
     // The speed's button, after the effort's and folded with it; none at the standard speed
     // (`editor.tsx`, opencode#65749).
     let speed = s.speed_shown().then(|| model::capitalize(&s.picker_current(Kind::Speed)));
-    let fold_with = |effort: Option<&str>| folds(s, scope, agent.as_deref(), &model_label, [effort, speed.as_deref()], mic.is_some(), dictating);
+    let badge = session_view::pickers::view::model_trigger_badge(s, &model.key());
+    let badge_text = badge.as_ref().map(|(l, _)| l.as_str());
+    let fold_with = |effort: Option<&str>| folds(s, scope, agent.as_deref(), &model_label, badge_text, [effort, speed.as_deref()], mic.is_some(), dictating);
     let fold = fold_with(s.has_effort().then_some(effort.as_str()).filter(|_| !default_effort));
     let effort_shows = s.has_effort() && fold.effort && (!default_effort || fold_with(Some(effort.as_str())) == fold);
     let agent = agent.and_then(|name| match fold.agent {
@@ -389,7 +400,7 @@ fn toolbar_items(s: &App, p: &Pal, scope: &str, queues: bool) -> Vec<El> {
     let hidden = |el: El| crate::add_menu::shell_hidden(s, el);
     let mut out = vec![crate::add_menu::trigger(s, p)];
     out.extend(agent.map(hidden));
-    out.push(hidden(session_view::pickers::view::model_trigger(s, p, provider.as_deref(), &model_name, fold.chevrons).shrink().min_w(0.0)));
+    out.push(hidden(session_view::pickers::view::model_trigger(s, p, provider.as_deref(), &model_name, badge.as_ref().map(|(l, d)| (l.as_str(), *d)), fold.chevrons).shrink().min_w(0.0)));
     if effort_shows {
         out.push(hidden(session_view::pickers::view::effort_trigger(s, p, &model.variant, fold.chevrons)));
     }
@@ -422,11 +433,13 @@ fn toolbar_items(s: &App, p: &Pal, scope: &str, queues: bool) -> Vec<El> {
 }
 
 /// How far the toolbar folds to fit the width the composer had at the last layout.
+#[allow(clippy::too_many_arguments)]
 fn folds(
     s: &App,
     scope: &str,
     agent: Option<&str>,
     model: &str,
+    badge: Option<&str>,
     // The effort's and the speed's labels, which fold together.
     after: [Option<&str>; 2],
     mic: bool,
@@ -453,7 +466,8 @@ fn folds(
             _ => {}
         }
         // The slash takes its 6 pt either side, a little more than the spaces measured.
-        let whole = label(model, t.chevrons) + if model.contains(" / ") { 4.0 } else { 0.0 };
+        let badge_w = badge.map_or(0.0, |b| 4.0 + 8.0 + narrow::text_w(b, session_view::pickers::view::TRIGGER_BADGE));
+        let whole = label(model, t.chevrons) + if model.contains(" / ") { 4.0 } else { 0.0 } + badge_w;
         items.push(if t.model_whole { whole } else { whole.min(narrow::MODEL_FLOOR) });
         if t.effort {
             items.extend(after.iter().flatten().map(|name| label(name, t.chevrons)));
@@ -485,4 +499,40 @@ pub(super) fn status_bar(s: &App, p: &Pal, info: Option<&SessionInfo>) -> El {
         .child(spacer())
         .child(el().size(6.0, 6.0).radius(3.0).fill(if live { p.success } else { p.icon_faint }))
         .child(text((*s.diag.status).clone()).font(UI_SMALL).color(p.faint))
+}
+
+mod badge_scenes {
+    use std::collections::HashMap;
+    use serde_json::json;
+    use crate::App;
+    use crate::pickers::PickerHost as _;
+
+    fn seed(s: &mut App, free: bool, left: Option<f64>) {
+        crate::scenes::open_scene(s);
+        s.finish_stream();
+        let cost = if free { 0.0 } else { 5.0 };
+        let id = if free { "big-pickle" } else { "claude-opus-5" };
+        let name = if free { "Big Pickle" } else { "Claude Opus 5" };
+        let key = format!("opencode:{id}");
+        s.composer_ext.pickers.load_providers(&json!([{ "id": "opencode", "name": "OpenCode" }]));
+        s.composer_ext.pickers.load_models(&json!([
+            { "id": id, "providerID": "opencode", "name": name, "cost": [{ "input": cost }], "limit": { "context": 200000 } }
+        ]));
+        s.open_picker(crate::pickers::Kind::Model);
+        s.choose_picker(&key);
+        if let Some(left) = left {
+            let label = opencode_i18n::t!("usage.budget.left", amount = opencode_i18n::usd(left, 2));
+            let mut badges = HashMap::new();
+            badges.insert(key, (label, left <= 0.0, Some(left)));
+            s.plugins.set_model_badges("scene", 0, badges);
+        } else {
+            s.plugins.clear_model_badges("scene", None);
+        }
+    }
+
+    rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
+        ("composer-badge-free", |s| seed(s, true, None)),
+        ("composer-badge-low", |s| seed(s, false, Some(2.5))),
+        ("composer-badge-out", |s| seed(s, false, Some(0.5))),
+    ]);
 }

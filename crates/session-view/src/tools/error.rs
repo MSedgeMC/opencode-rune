@@ -41,7 +41,11 @@ pub fn card_with<S: TimelineHost>(s: &S, p: &Pal, session: &str, c: &Call, defau
     let mut words = row().key("words").gap(6.0).center_y().shrink().min_w(0.0).child(text(title.clone()).key("title").font(UI).color(p.muted));
     if let Some(t) = sub.as_deref().filter(|_| !(open && clipped)) {
         let first = t.lines().next().unwrap_or("").to_owned();
-        words = words.child(readable(p, text(first).key("subtitle").font(sub_font).color(p.text).truncate_fade()).shrink().min_w(0.0));
+        let sub_el = readable(p, text(first).key("subtitle").font(sub_font).color(p.text).truncate_fade()).shrink().min_w(0.0);
+        words = words.child(if shell { crate::style::align_baseline(sub_el, UI, sub_font) } else { sub_el });
+    }
+    if let Some(badge) = super::codemode::repeat_badge(p, crate::turns::codemode::repeat_count_of(c.metadata)) {
+        words = words.child(badge);
     }
     words = words.child(crate::activity::tag(p, opencode_i18n::t!("ui.toolErrorCard.failed"), true).key("failed"));
     let button = row()
@@ -61,8 +65,12 @@ pub fn card_with<S: TimelineHost>(s: &S, p: &Pal, session: &str, c: &Call, defau
         .child(words)
         .child(el().key("arrow").size(14.0, 14.0).ml(6.0).center().child(arrow(p, open).color(p.faint)));
     let mut line = row().key("line").w_full().min_h(line_h).gap(2.0).center_y().child(button);
-    if let Some(action) = s.tool_row_action(p, session, c) {
-        line = line.child(row().key("actions").child(action));
+    let actions: Vec<El> = super::source_execute_code_action(s, p, session, c)
+        .into_iter()
+        .chain(s.tool_row_action(p, session, c))
+        .collect();
+    if !actions.is_empty() {
+        line = line.child(row().key("actions").gap(2.0).center_y().children(actions));
     }
     // Its Copy fades in and out over 0.15 s ease (`tool-error-card.css:132-140`).
     let card = col().key("error-card").w_full().hover_group_focus().hover_motion(crate::style::HOVER_FADE, crate::style::HOVER_FADE).child(line);
@@ -126,6 +134,9 @@ pub fn shut_width<S: TimelineHost>(s: &S, session: &str, c: &Call) -> f32 {
 
 /// The tool's name, as its trigger says it.
 fn name(c: &Call) -> String {
+    if c.name == "execute" && c.metadata["scriptError"].as_bool() == Some(true) {
+        return opencode_i18n::t!("ui.timeline.script.title").to_owned();
+    }
     match c.name {
         // Named by what they did rather than the provider (`error-card.tsx`'s `titles`).
         "websearch" => opencode_i18n::t!("ui.tool.searchWeb").to_owned(),

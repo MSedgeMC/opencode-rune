@@ -131,6 +131,10 @@ impl PanelsHost for App {
         crate::plugin_host::surfaces_version(self)
     }
 
+    fn plugin_tooltip_version(&self) -> u64 {
+        crate::plugin_host::ui::tooltip::slot_version_any(self, &["panel:", "slot:session.panel."])
+    }
+
     fn panel_tabs_stamp(&self) -> u64 {
         use rune::Tracked;
         let slots = &self.kernel.slots;
@@ -631,10 +635,16 @@ fn plugin_watched_stamp(app: &App) -> u64 {
         stamp(Tracked::id(&app.context_windows), Tracked::version(&app.context_windows)),
         stamp(Tracked::id(&app.transcripts), Tracked::version(&app.transcripts)),
         stamp(Tracked::id(&app.route), Tracked::version(&app.route)),
+        stamp(Tracked::id(&app.tabs), Tracked::version(&app.tabs)),
         stamp(Tracked::id(&app.workspace_panes.browser), Tracked::version(&app.workspace_panes.browser)),
         stamp(slots.cell_id(&crate::review::REVIEW), slots.version(&crate::review::REVIEW)),
         stamp(Tracked::id(&app.services.server_links), Tracked::version(&app.services.server_links)),
         stamp(Tracked::id(&app.plugins), Tracked::version(&app.plugins)),
+        stamp(Tracked::id(&app.appearance_state.reduced_motion), Tracked::version(&app.appearance_state.reduced_motion)),
+        stamp(Tracked::id(&app.requests), Tracked::version(&app.requests)),
+        stamp(Tracked::id(&app.pending), Tracked::version(&app.pending)),
+        stamp(slots.cell_id(&crate::permission::PERMISSION_SENT), slots.version(&crate::permission::PERMISSION_SENT)),
+        stamp(slots.cell_id(&crate::plugin_host::services::app_meta::WINDOW_VISIBILITY), slots.version(&crate::plugin_host::services::app_meta::WINDOW_VISIBILITY)),
     ]
         .hash(&mut h);
     let pickers = Tracked::untracked(&app.composer_ext.pickers);
@@ -667,8 +677,33 @@ fn plugin_watched_stamp(app: &App) -> u64 {
     // Lazily created signals (`Store`, `Contracts`, `editor`, `Browser.Changed`) register via
     // `RefCell` without bumping `epoch()`; hashing each plugin's signal count ensures
     // `fire_watched` baselines new signals before their first real mutation arrives.
+    let (mut watches_composer_text, mut watches_composer_focus, mut watches_timeline_active, mut watches_comments, mut watches_custom_diff) =
+        (false, false, false, false, false);
     for p in &app.plugins.list {
-        (p.half.id.as_ref(), p.half.signals.borrow().len()).hash(&mut h);
+        let signals = p.half.signals.borrow();
+        (p.half.id.as_ref(), signals.len()).hash(&mut h);
+        if let Some(vm) = p.script().and_then(rune_luau::Script::vm_id) {
+            watches_composer_text |= signals.contains_key(&(vm, "Composer.TextChanged".to_owned()));
+            watches_composer_focus |= signals.contains_key(&(vm, "Composer.FocusChanged".to_owned()));
+            watches_timeline_active |= signals.contains_key(&(vm, "Timeline.ActiveMessageChanged".to_owned()));
+            watches_comments |= signals.contains_key(&(vm, "Comments.Changed".to_owned()));
+            watches_custom_diff |= signals.keys().any(|(v, n)| *v == vm && n.starts_with("Diff.custom."));
+        }
+    }
+    if watches_composer_text || watches_composer_focus {
+        stamp(Tracked::id(&app.composer), Tracked::version(&app.composer)).hash(&mut h);
+    }
+    if watches_composer_focus {
+        (app.has_composer(), app.settings_open(), Tracked::untracked(&app.composer).focused).hash(&mut h);
+    }
+    if watches_timeline_active {
+        crate::plugin_host::services::timeline::active_anchor_stamp(app).hash(&mut h);
+    }
+    if watches_comments {
+        stamp(slots.cell_id(&crate::line_comments::LINE_COMMENTS), slots.version(&crate::line_comments::LINE_COMMENTS)).hash(&mut h);
+    }
+    if watches_custom_diff {
+        crate::plugin_host::native::custom_diff::watched_stamp(app).hash(&mut h);
     }
     h.finish()
 }

@@ -343,4 +343,225 @@ rune_register::register!(crate::stories::scenes::SCENE_LIST: crate::stories::sce
     ("tools-running", tour_running),
     ("tools-shell-link", shell_link),
     ("tools-long-summary", long_summary_scene),
+    ("codemode-flattened", codemode_flattened_scene),
+    ("codemode-script-cards", codemode_script_cards_scene),
+    ("codemode-waiting-shell", codemode_waiting_shell_scene),
+    ("codemode-flattened-experiment", codemode_flattened_experiment_scene),
 ]);
+
+fn codemode_flattened_scene(s: &mut App) {
+    use opencode_kit::model::{Assistant, Message, Part, ToolStatus};
+    use serde_json::json;
+    let sid = crate::stories::fixture_ids::TOUR;
+    tour(s, None, &[]);
+    let Some(t) = s.transcripts.get_mut(sid) else { return };
+    let flat_exec = Part::Tool {
+        id: "call_cm_flat".into(),
+        name: "execute".into(),
+        title: String::new(),
+        status: ToolStatus::Error,
+        input: json!({ "code": "await search({ namespace: \"figma\" }); await tools.figma.get_frame({ id: \"1:2\" });" }),
+        files: vec![],
+        metadata: json!({
+            "opencode-kit.error": "ReferenceError: frame is not defined",
+            "toolCalls": [
+                { "tool": "search", "status": "completed", "input": { "namespace": "figma" } },
+                {
+                    "tool": "figma.export_assets",
+                    "status": "completed",
+                    "input": {
+                        "id": "12:34",
+                        "configuration_options": "high-dpi",
+                        "tags": ["hero", "dark", "v2"],
+                        "payload": { "format": "png", "scale": 2, "transparent": true }
+                    }
+                },
+                {
+                    "tool": "browse.wait_for",
+                    "status": "completed",
+                    "input": { "tab": 905677, "selector": "form.usertext.cloneable", "timeout": 10000 }
+                },
+                { "tool": "Bun", "status": "completed", "input": { "method": "file", "path": "src/app.ts" } },
+                { "tool": "Bun", "status": "completed", "input": { "method": "file", "path": "src/app.ts" } },
+                { "tool": "Bun", "status": "completed", "input": { "method": "file", "path": "src/app.ts" } },
+                { "tool": "Bun", "status": "completed", "input": { "method": "file", "path": "src/app.ts" } },
+                { "tool": "llm", "status": "completed", "input": { "label": "Summarize frame layout" } }
+            ]
+        }),
+    };
+    let fanout_calls: Vec<_> = (1..=12)
+        .map(|i| json!({ "tool": "read", "status": "completed", "input": { "path": format!("src/file_{i}.rs") } }))
+        .collect();
+    let fanout_exec = Part::Tool {
+        id: "call_cm_fanout".into(),
+        name: "execute".into(),
+        title: String::new(),
+        status: ToolStatus::Completed,
+        input: json!({ "code": "for (const f of files) await tools.read({ path: f })" }),
+        files: vec![],
+        metadata: json!({ "toolCalls": fanout_calls }),
+    };
+    t.messages = vec![
+        Message::User { id: "msg_cm_u1".into(), text: "Inspect Figma frame and scan 12 files.".into() },
+        Message::Assistant(Assistant { id: "msg_cm_a1".into(), completed: Some(1), parts: vec![flat_exec], ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_cm_a2".into(), completed: Some(2), parts: vec![Part::Text { text: "Flattened Code Mode calls above.".into() }], ..Default::default() }),
+        Message::User { id: "msg_cm_u2".into(), text: "Scan all 12 files in a fan-out loop.".into() },
+        Message::Assistant(Assistant { id: "msg_cm_a3".into(), completed: Some(3), parts: vec![fanout_exec], ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_cm_a4".into(), completed: Some(4), parts: vec![Part::Text { text: "Unflattened fan-out Script row above.".into() }], ..Default::default() }),
+    ];
+    s.timeline_fx.expanded.insert("c-call_cm_flat:call:0".into());
+    s.timeline_fx.expanded.insert("tool:call_cm_flat:call:1".into());
+    s.timeline_fx.expanded.insert("c-call_cm_fanout".into());
+}
+
+/// Headless verification scene for Code Mode timeline parity: expanded MCP params grid with
+/// aligned keys/pills/nested JSON, separate rounded script diff cards + consecutive 32 pt
+/// bordered counts cards (16 pt gap between every card), and open shell console (10x12 padding).
+fn codemode_script_cards_scene(s: &mut App) {
+    use opencode_kit::model::{Assistant, Message, Part, ToolStatus};
+    use serde_json::json;
+    let sid = crate::stories::fixture_ids::TOUR;
+    tour(s, None, &[]);
+    let dir = s.session(sid).map(|i| i.directory.clone()).filter(|d| !d.is_empty());
+    crate::session::meta::flags::set_fixture(s, dir, "full_codemode", true);
+    let Some(t) = s.transcripts.get_mut(sid) else { return };
+    let patch_a = "--- a/src/config.ts\n+++ b/src/config.ts\n@@ -1,2 +1,3 @@\n export const timeout = 5000;\n+export const retries = 3;\n export const host = \"api\";\n";
+    let patch_b = "--- a/src/client.ts\n+++ b/src/client.ts\n@@ -1,2 +1,2 @@\n-export const mode = \"old\";\n+export const mode = \"next\";\n export const ready = true;\n";
+    let patch_add = "--- /dev/null\n+++ b/src/helper.ts\n@@ -0,0 +1,2 @@\n+export const version = 2;\n+export const ok = true;\n";
+    let exec = Part::Tool {
+        id: "call_cm_cards".into(),
+        name: "execute".into(),
+        title: String::new(),
+        status: ToolStatus::Completed,
+        input: json!({ "code": "await tools.figma.export_assets(...); await updateFiles();" }),
+        files: vec![],
+        metadata: json!({
+            "toolCalls": [
+                {
+                    "tool": "figma.export_assets",
+                    "status": "completed",
+                    "input": {
+                        "id": "12:34",
+                        "configuration_options": "high-dpi",
+                        "tags": ["hero", "dark", "v2"],
+                        "payload": { "format": "png", "scale": 2, "transparent": true }
+                    }
+                },
+                {
+                    "tool": "browse.wait_for",
+                    "status": "completed",
+                    "input": {
+                        "tab": 905677,
+                        "selector": "form.usertext.cloneable",
+                        "timeout": 10000
+                    }
+                },
+                {
+                    "tool": "shell",
+                    "status": "completed",
+                    "input": { "command": "bun test packages/session-ui" }
+                }
+            ],
+            "opencode-kit.output": "{\"updated\":5,\"ok\":true}",
+            "files": [
+                { "file": "src/config.ts", "status": "modified", "additions": 1, "deletions": 0, "patch": patch_a },
+                { "file": "src/client.ts", "status": "modified", "additions": 1, "deletions": 1, "patch": patch_b },
+                { "file": "src/helper.ts", "status": "added", "additions": 2, "deletions": 0, "patch": patch_add },
+                { "file": "assets/banner.png", "status": "added", "additions": 0, "deletions": 0 },
+                { "file": "dist/bundle.min.js", "status": "modified", "additions": 420, "deletions": 18 }
+            ]
+        }),
+    };
+    t.messages = vec![
+        Message::User { id: "msg_cmsc_u1".into(), text: "Export assets and update config, client, banner, and bundle.".into() },
+        Message::Assistant(Assistant { id: "msg_cmsc_a1".into(), completed: Some(1), parts: vec![exec], ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_cmsc_a2".into(), completed: Some(2), parts: vec![Part::Text { text: "Updated all four files.".into() }], ..Default::default() }),
+    ];
+    s.timeline_fx.expanded.insert("c-call_cm_cards".into());
+}
+
+fn codemode_waiting_shell_scene(s: &mut App) {
+    use opencode_kit::model::{Assistant, Message, Part, ToolStatus};
+    use serde_json::json;
+    let sid = crate::stories::fixture_ids::TOUR;
+    tour(s, None, &[]);
+    let Some(t) = s.transcripts.get_mut(sid) else { return };
+    let exec = Part::Tool {
+        id: "call_cm_wait_shell".into(),
+        name: "execute".into(),
+        title: String::new(),
+        status: ToolStatus::Running,
+        input: json!({ "code": "await tools.shell({ command: \"bun test\" })" }),
+        files: vec![],
+        metadata: json!({
+            "toolCalls": [
+                { "tool": "read", "status": "completed", "input": { "path": "src/a.ts" } },
+                { "tool": "shell", "status": "running", "input": { "command": "bun test" } }
+            ]
+        }),
+    };
+    let trailing_read = Part::Tool {
+        id: "call_cm_read_done".into(),
+        name: "read".into(),
+        title: String::new(),
+        status: ToolStatus::Completed,
+        input: json!({ "path": "src/c.ts" }),
+        files: vec![],
+        metadata: json!({}),
+    };
+    t.messages = vec![
+        Message::User { id: "msg_cmws_u1".into(), text: "Run the test suite via Code Mode.".into() },
+        Message::Assistant(Assistant { id: "msg_cmws_a1".into(), completed: None, parts: vec![exec, trailing_read], ..Default::default() }),
+    ];
+    s.running.insert(sid.into());
+    s.timeline_fx.expanded.insert("c-call_cm_wait_shell:call:0".into());
+}
+
+/// Headless verification scene for `opencode#67515`: `full_codemode = true` + Experimental
+/// `New Code Mode timeline` enabled, flattening an `execute` script into native rows (`Read`,
+/// `Grep`, MCP `Called`, deduplicated `edit` -> separate file diff card) with hover `</>`
+/// `ExecuteDetails` action buttons and 12 pt group spacing.
+fn codemode_flattened_experiment_scene(s: &mut App) {
+    use opencode_kit::model::{Assistant, Message, Part, ToolStatus};
+    use serde_json::json;
+    let sid = crate::stories::fixture_ids::TOUR;
+    tour(s, None, &[]);
+    let dir = s.session(sid).map(|i| i.directory.clone());
+    crate::session::meta::flags::set_fixture(s, dir, "full_codemode", true);
+    s.settings.new_code_mode_timeline = Some(true);
+    let Some(t) = s.transcripts.get_mut(sid) else { return };
+    let exec = Part::Tool {
+        id: "call_cm_exp".into(),
+        name: "execute".into(),
+        title: String::new(),
+        status: ToolStatus::Completed,
+        input: json!({
+            "code": "const cfg = await tools.read({ path: \"src/config.ts\" });\nawait tools.grep({ pattern: \"newCodeModeTimeline\" });\nawait tools.edit({ path: \"src/config.ts\", oldString: \"false\", newString: \"true\" });\nawait tools.linear.get_issue({ id: \"ENG-42\" });"
+        }),
+        files: vec![],
+        metadata: json!({
+            "output": "ok",
+            "toolCalls": [
+                { "tool": "read", "status": "completed", "input": { "path": "src/config.ts" } },
+                { "tool": "grep", "status": "completed", "input": { "pattern": "newCodeModeTimeline" }, "metadata": { "matches": 3 } },
+                { "tool": "edit", "status": "completed", "input": { "path": "src/config.ts" } },
+                { "tool": "linear_get_issue", "status": "completed", "input": { "id": "ENG-42" } }
+            ],
+            "files": [
+                {
+                    "file": "src/config.ts",
+                    "status": "modified",
+                    "additions": 1,
+                    "deletions": 1,
+                    "patch": "@@ -1,3 +1,3 @@\n-export const flatten = false\n+export const flatten = true"
+                }
+            ]
+        }),
+    };
+    t.messages = vec![
+        Message::User { id: "msg_cmexp_u1".into(), text: "Enable the Code Mode timeline flag and check ENG-42.".into() },
+        Message::Assistant(Assistant { id: "msg_cmexp_a1".into(), completed: Some(1), parts: vec![exec], ..Default::default() }),
+        Message::Assistant(Assistant { id: "msg_cmexp_a2".into(), completed: Some(2), parts: vec![Part::Text { text: "Updated src/config.ts and fetched ENG-42.".into() }], ..Default::default() }),
+    ];
+    s.timeline_fx.expanded.insert("c-call_cm_exp:call:0".into());
+}

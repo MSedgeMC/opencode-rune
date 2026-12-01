@@ -4,9 +4,14 @@
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use mlua::{Lua, Table, Value};
+use mlua::{FromLua, Lua, Table, Value};
+use opencode_plugin_spec as spec;
 use rune::Tx;
+use rune_luau::Data;
 
+pub(crate) use super::session_peer::{live_server, resolve_server_key};
+pub(super) use super::session_peer::session_status_for;
+use super::session_peer::{peer_session_value, push_peer_sessions, server_endpoint_value};
 use super::{lazy_signals, method, record, snapshot, with_app};
 use crate::App;
 use crate::plugin_host::cx::{self, Dep};
@@ -26,9 +31,78 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, name: &str, t: &Table) -> mlua::Result<()
 }
 
 fn sessions(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
-    method(lua, t, "Get", |lua, id: String| {
-        cx::read(Dep::Session(id.clone()));
-        with_app("Sessions:Get", |app| session_value(lua, app, &id))
+    method(lua, t, "Get", |lua, (id, server): (String, Option<String>)| {
+        with_app("Sessions:Get", |app| match server.as_deref().filter(|s| !s.is_empty()) {
+            Some(srv) => {
+                let key = resolve_server_key(srv);
+                if key == *crate::servers::runtime::active(app) {
+                    cx::read(Dep::Session(id.clone()));
+                    session_value(lua, app, &id)
+                } else {
+                    cx::read(Dep::Servers);
+                    cx::read(Dep::PeerSessions(key.clone()));
+                    peer_session_value(lua, app, &key, &id)
+                }
+            }
+            None => {
+                cx::read(Dep::Session(id.clone()));
+                session_value(lua, app, &id)
+            }
+        })
+    })?;
+    method(lua, t, "List", |lua, opts: Option<Value>| {
+        let opts: spec::SessionListOptions = match opts {
+            Some(v) if !v.is_nil() => Data::from_lua(v, lua)?
+                .decode()
+                .map_err(|e| mlua::Error::runtime(format!("SessionListOptions: {e}")))?,
+            _ => Default::default(),
+        };
+        with_app("Sessions:List", |app| {
+            let list = lua.create_table()?;
+            let dir_filter = opts.directory.as_deref().filter(|d| !d.is_empty());
+            let active = crate::servers::runtime::active(app).clone();
+            let push_active = |list: &Table| -> mlua::Result<()> {
+                for s in app.sessions.iter() {
+                    if dir_filter.is_some_and(|d| s.directory != d) {
+                        continue;
+                    }
+                    let v = session_value(lua, app, &s.id)?;
+                    if v != Value::Nil {
+                        list.raw_push(v)?;
+                    }
+                }
+                Ok(())
+            };
+            match opts.server.as_deref().filter(|s| !s.is_empty()) {
+                None => {
+                    cx::read(Dep::Sessions);
+                    push_active(&list)?;
+                }
+                Some("*") => {
+                    cx::read(Dep::Sessions);
+                    cx::read(Dep::Servers);
+                    cx::read(Dep::AllSessions);
+                    push_active(&list)?;
+                    for listed in crate::servers::runtime::listed() {
+                        if !listed.signed_out && listed.key != active {
+                            push_peer_sessions(lua, &list, &listed.key, dir_filter)?;
+                        }
+                    }
+                }
+                Some(srv) => {
+                    let key = resolve_server_key(srv);
+                    if key == active {
+                        cx::read(Dep::Sessions);
+                        push_active(&list)?;
+                    } else {
+                        cx::read(Dep::Servers);
+                        cx::read(Dep::PeerSessions(key.clone()));
+                        push_peer_sessions(lua, &list, &key, dir_filter)?;
+                    }
+                }
+            }
+            Ok(list)
+        })
     })?;
     let window = vmx.half.kind == crate::plugin_host::plugin::Kind::Window;
     method(lua, t, "Routed", move |lua, ()| {
@@ -120,16 +194,20 @@ fn session_project_id<'a>(app: &'a App, info: &'a opencode_kit::model::SessionIn
 }
 
 /// HTTP status code of `t`'s last assistant reply failure, when it failed with one.
-fn last_error_status(t: Option<&opencode_kit::model::Transcript>) -> Option<u16> {
-    t?.messages
-        .iter()
-        .rev()
-        .find_map(|m| match m {
-            opencode_kit::model::Message::Assistant(a) => Some(a),
-            _ => None,
-        })
-        .and_then(|a| a.failure.as_ref())
-        .and_then(|e| e.status)
+pub(super) fn last_error_status(t: Option<&opencode_kit::model::Transcript>) -> Option<u16> {
+    last_assistant(t)?.failure.as_ref()?.status
+}
+
+/// Whether `t`'s last assistant reply failed (HTTP or non-HTTP error, excluding user aborts).
+pub(super) fn has_assistant_failure(t: Option<&opencode_kit::model::Transcript>) -> bool {
+    last_assistant(t).is_some_and(|a| a.failure.as_ref().is_some_and(|f| f.kind != "aborted"))
+}
+
+fn last_assistant(t: Option<&opencode_kit::model::Transcript>) -> Option<&opencode_kit::model::Assistant> {
+    t?.messages.iter().rev().find_map(|m| match m {
+        opencode_kit::model::Message::Assistant(a) => Some(a),
+        _ => None,
+    })
 }
 
 /// A session's version, as plugins see it: it moves when its title, cost, usage, message count
@@ -148,9 +226,11 @@ pub(super) fn session_version_for(app: &App, info: &opencode_kit::model::Session
     let last = last_usage_for(app, info, t);
     let cost = app.session_cost(id);
     let messages = t.map(|t| t.messages.len());
+    let err_status = last_error_status(t);
+    let status = session_status_for(app, info, busy, has_assistant_failure(t));
     let usage = last.map(|(_, k)| (k.input, k.output, k.reasoning, k.cache_read, k.cache_write));
     let mut h = std::hash::DefaultHasher::new();
-    (&info.title, info.updated, cost.to_bits(), messages, last_error_status(t), busy, usage, last.map(|(a, _)| (&a.id, a.completed)), (&info.model.provider, &info.model.id, &info.model.variant, &info.agent, session_project_id(app, info), app.held(id))).hash(&mut h);
+    (&info.title, info.updated, cost.to_bits(), messages, err_status, busy, status, usage, last.map(|(a, _)| (&a.id, a.completed)), (&info.model.provider, &info.model.id, &info.model.variant, &info.agent, session_project_id(app, info), app.held(id))).hash(&mut h);
     // The Context tab lists the inbox's waiting input too.
     messages_version_for(app, Some(info.updated), t, id).hash(&mut h);
     h.finish()
@@ -201,18 +281,26 @@ pub fn server_id(key: &opencode_kit::servers::ServerKey) -> String {
 
 /// Tab `tab`'s session on a server the window isn't working with: its saved title and folder,
 /// busy while its mark says so.
-fn other_server_session(lua: &Lua, app: &App, tab: &crate::tabs::Tab) -> mlua::Result<Value> {
-    let busy = app.checkout.snap(&tab.server, &tab.id) == Some(crate::TabStatus::Busy);
+pub(super) fn other_server_session(lua: &Lua, app: &App, tab: &crate::tabs::Tab) -> mlua::Result<Value> {
+    let snap = app.checkout.snap(&tab.server, &tab.id);
+    let busy = snap == Some(crate::TabStatus::Busy);
+    let status = match snap {
+        Some(crate::TabStatus::Attention) => "waiting-permission",
+        Some(crate::TabStatus::Busy) => "busy",
+        Some(crate::TabStatus::Failed) => "error",
+        _ => "idle",
+    };
     let mut h = std::hash::DefaultHasher::new();
-    (&tab.title, &tab.directory, busy).hash(&mut h);
+    (&tab.title, &tab.directory, busy, status).hash(&mut h);
     let version = h.finish();
     snapshot(lua, &format!("session:{}:{}", tab.server, tab.id), version, || {
-        record(lua, 6, |s| {
+        record(lua, 8, |s| {
             s.str(c"id", &tab.id);
             s.str(c"serverId", &server_id(&tab.server));
             s.str(c"directory", &tab.directory);
             s.str(c"title", &tab.title);
             s.bool(c"busy", busy);
+            s.str(c"status", status);
             s.num(c"version", (version >> 11) as f64);
             s.num(c"cost", 0.0);
         })
@@ -225,10 +313,11 @@ fn build_session(lua: &Lua, app: &App, id: &str) -> mlua::Result<Value> {
     let t = rune::Tracked::untracked(&app.transcripts).get(&info.id);
     let last = last_usage(app, id);
     let busy = app.subtree_running(&info.id);
+    let status = session_status_for(app, info, busy, has_assistant_failure(t));
     let version = (session_version(app, id) >> 11) as f64;
     let cost = app.session_cost(id);
     let held = app.held(id);
-    let s = record(lua, 25, |s| {
+    let s = record(lua, 26, |s| {
         s.str(c"id", &info.id);
         s.str(c"serverId", &server_id(crate::servers::runtime::active(app)));
         s.str(c"directory", &info.directory);
@@ -238,6 +327,7 @@ fn build_session(lua: &Lua, app: &App, id: &str) -> mlua::Result<Value> {
         s.opt_str(c"agent", (!info.agent.is_empty()).then_some(info.agent.as_str()));
         s.opt_str(c"variant", (!info.model.variant.is_empty() && info.model.variant != "default").then_some(info.model.variant.as_str()));
         s.bool(c"busy", busy);
+        s.str(c"status", status);
         s.num(c"version", version);
         s.num(c"messagesVersion", (messages_version(app, &info.id) >> 11) as f64);
         s.num(c"cost", cost);
@@ -370,11 +460,36 @@ fn models(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
             let model: String = item.raw_get("modelId")?;
             let label: String = item.raw_get("label")?;
             let critical: bool = item.raw_get::<Option<bool>>("critical")?.unwrap_or(false);
+            let left: Option<f64> = item.raw_get::<Option<f64>>("left")?;
             if !provider.is_empty() && !model.is_empty() && !label.is_empty() {
-                map.insert(format!("{provider}:{model}"), (label, critical));
+                map.insert(format!("{provider}:{model}"), (label, critical, left));
             }
         }
         cx::ask(&v.half.id, cx::Request::SetModelBadges { vm: v.vm.get(), badges: map });
+        Ok(())
+    })?;
+    let v = vmx.clone();
+    method(lua, t, "SetGoUsage", move |_, go: Option<Table>| {
+        if !window {
+            return Err(mlua::Error::runtime("Models:SetGoUsage is only available in the window half"));
+        }
+        let window_of = |tbl: &Table, name: &str| -> mlua::Result<session_view::pickers::GoWindow> {
+            let w: Table = tbl.raw_get(name)?;
+            Ok(session_view::pickers::GoWindow {
+                percent: w.raw_get("percent")?,
+                limited: w.raw_get("limited")?,
+                resets_at: w.raw_get::<f64>("resetsAt")?.floor() as i64,
+            })
+        };
+        let parsed = match go {
+            Some(tbl) => Some(session_view::pickers::GoUsage {
+                rolling: window_of(&tbl, "rolling")?,
+                weekly: window_of(&tbl, "weekly")?,
+                monthly: window_of(&tbl, "monthly")?,
+            }),
+            None => None,
+        };
+        cx::ask(&v.half.id, cx::Request::SetGoUsage { vm: v.vm.get(), go: parsed });
         Ok(())
     })?;
     lazy_signals(lua, vmx, t, "Models", &["Changed"])
@@ -383,31 +498,75 @@ fn models(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
 fn server(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     let plugin = vmx.half.id.clone();
     let half = vmx.half.clone();
-    method(lua, t, "Resource", move |lua, (path, version, items): (String, Value, Option<bool>)| {
-        let items = items == Some(true);
+    method(lua, t, "Resource", move |lua, (path, version, items_arg, opts_arg): (String, Value, Value, Option<Value>)| {
+        let (items, opts_val) = match (&items_arg, opts_arg) {
+            (Value::Boolean(b), o) => (*b, o),
+            (Value::Table(_), None) => (false, Some(items_arg)),
+            (_, o) => (false, o),
+        };
+        let opts: spec::ServerResourceOptions = match opts_val {
+            Some(v) if !v.is_nil() => Data::from_lua(v, lua)?
+                .decode()
+                .map_err(|e| mlua::Error::runtime(format!("ServerResourceOptions: {e}")))?,
+            _ => Default::default(),
+        };
+        let explicit_server = opts.server.filter(|s| !s.is_empty());
         with_app("Server:Resource", |app| {
             // Each server's reads are cached apart: a panel in a tab from another server reads that
-            // server's answer, never this one's.
-            let key = resource_key(crate::servers::runtime::active(app), &path);
+            // server's answer, never this one's. Strip any `local:` prefix when an explicit server
+            // is named, matching `Server:RequestAsync`.
+            let (target, path) = match explicit_server.as_deref() {
+                Some(srv) => (
+                    resolve_server_key(srv),
+                    path.strip_prefix("local:").map_or_else(|| path.clone(), str::to_owned),
+                ),
+                None => (crate::servers::runtime::active(app).clone(), path.clone()),
+            };
+            let key = resource_key(&target, &path);
             cx::read(Dep::Resource(plugin.clone(), key.clone()));
             let version = version_hash(&version);
             let mut map = half.resources.borrow_mut();
             let r = map.entry(key.clone()).or_default();
-            let (ticket, effects) = std::mem::take(&mut r.ticket).step(TicketEvent::Ask(version));
+            let attempt = half.resource_attempt.get().wrapping_add(1);
+            let (ticket, effects) = std::mem::take(&mut r.ticket).step(TicketEvent::Ask { version, attempt });
             r.ticket = ticket;
+            if !effects.is_empty() {
+                half.resource_attempt.set(attempt);
+            }
             for TicketEffect::Fetch(asked) in effects {
                 let (plugin, path, key) = (plugin.to_string(), path.clone(), key.clone());
-                app.job(move |srv| {
+                let fetch_from = move |srv: &opencode_kit::client::Server| {
                     // A server still loading its plugins answers `/api/skill` with 503 for a while.
-                    let answer = srv.get_text_ready(&path).map(|text| {
-                        // Split off the UI thread: a long list's JSON is too much to decode in a frame.
-                        // Drop the duplicate raw body once split so neither Rust nor Luau holds two copies.
-                        let items = if items { split_items(&text) } else { None };
-                        let text = if items.is_some() { String::new() } else { text };
-                        Fetched { text, items }
-                    }).map_err(|e| e.to_string());
-                    Box::new(move |s: &mut App, tx: &mut Tx| land(s, &plugin, &key, asked, answer, tx)) as crate::jobs::Apply
-                });
+                    srv.get_text_ready(&path)
+                        .map(|text| {
+                            // Split off the UI thread: a long list's JSON is too much to decode in a frame.
+                            // Drop the duplicate raw body once split so neither Rust nor Luau holds two copies.
+                            let items = if items { split_items(&text) } else { None };
+                            let text = if items.is_some() { String::new() } else { text };
+                            Fetched { text, items }
+                        })
+                        .map_err(|e| e.to_string())
+                };
+                if let Some(target_label) = explicit_server.clone() {
+                    match live_server(app, &target) {
+                        Some(srv) => {
+                            let deliver = app.deliverer();
+                            crate::plugin_host::tasks::run(move || {
+                                let answer = fetch_from(&srv);
+                                deliver(Box::new(move |s: &mut App, tx: &mut Tx| land(s, &plugin, &key, asked, answer, tx)));
+                            });
+                        }
+                        None => {
+                            let err = format!("Server {target_label:?} is not connected");
+                            app.later(Box::new(move |s: &mut App, tx: &mut Tx| land(s, &plugin, &key, asked, Err(err), tx)));
+                        }
+                    }
+                } else {
+                    app.job(move |srv| {
+                        let answer = fetch_from(srv);
+                        Box::new(move |s: &mut App, tx: &mut Tx| land(s, &plugin, &key, asked, answer, tx)) as crate::jobs::Apply
+                    });
+                }
             }
             resource_value(lua, r)
         })
@@ -423,10 +582,16 @@ fn server(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
         Ok(())
     })?;
     let v = vmx.clone();
-    method(lua, t, "OnEvent", move |lua, prefix: String| {
+    method(lua, t, "OnEvent", move |lua, (prefix, opts): (String, Option<Value>)| {
+        let opts: spec::ServerEventOptions = match opts {
+            Some(val) if !val.is_nil() => Data::from_lua(val, lua)?
+                .decode()
+                .map_err(|e| mlua::Error::runtime(format!("ServerEventOptions: {e}")))?,
+            _ => Default::default(),
+        };
+        let server_filter = opts.server.filter(|s| !s.is_empty());
         let s: Value = v.script_signal.call(())?;
-        v.half.events.borrow_mut().push((v.vm.get(), prefix, s.clone()));
-        let _ = lua;
+        v.half.events.borrow_mut().push((v.vm.get(), prefix, server_filter, s.clone()));
         Ok(s)
     })?;
     method(lua, t, "EncodeUri", |_, text: String| Ok(encode_uri(&text)))?;
@@ -467,6 +632,8 @@ fn server(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
         with_app("Server:CanWrite", |app| Ok(app.can_write()))
     })?;
     super::async_method(lua, vmx, t, "RequestAsync", "Server.RequestAsync")?;
+    super::async_method(lua, vmx, t, "PairAsync", "Server.PairAsync")?;
+    super::async_method(lua, vmx, t, "RpcAsync", "Server.RpcAsync")?;
     lazy_signals(lua, vmx, t, "Server", &["Connected"])
 }
 
@@ -475,14 +642,16 @@ fn resource_key(server: &opencode_kit::servers::ServerKey, path: &str) -> String
     format!("{server}\n{path}")
 }
 
-fn land(app: &mut App, plugin: &str, key: &str, version: u64, answer: Result<Fetched, String>, tx: &mut Tx) {
+fn land(app: &mut App, plugin: &str, key: &str, attempt: u64, answer: Result<Fetched, String>, tx: &mut Tx) {
     let Some(half) = app.plugins.half(plugin) else { return };
     let mut map = half.resources.borrow_mut();
     let Some(r) = map.get_mut(key) else { return };
+    let generation = half.resource_generation.get().saturating_add(1);
     let before = r.ticket.generation();
-    let (ticket, _) = std::mem::take(&mut r.ticket).step(TicketEvent::Land(version, answer));
+    let (ticket, _) = std::mem::take(&mut r.ticket).step(TicketEvent::Land { attempt, generation, answer });
     r.ticket = ticket;
     if r.ticket.generation() != before {
+        half.resource_generation.set(generation);
         tx.instant();
     }
 }
@@ -550,6 +719,11 @@ fn servers(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
         cx::ask(&plugin, cx::Request::RunCommand { id: format!("server:{key}"), input: None });
         Ok(())
     })?;
+    method(lua, t, "Endpoint", move |lua, key: Option<String>| {
+        cx::read(Dep::Server);
+        cx::read(Dep::Servers);
+        with_app("Servers:Endpoint", |app| server_endpoint_value(lua, app, window, key))
+    })?;
     lazy_signals(lua, vmx, t, "Servers", &["Changed"])
 }
 
@@ -558,7 +732,8 @@ fn theme(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     method(lua, t, "Current", |lua, ()| {
         let dark = with_app("Theme:Current", |app| Ok(app.plugins.dark.get()))?;
         let index = crate::palette::pal(dark).theme;
-        let theme = session_view::themes::all().get(index);
+        let themes = session_view::themes::all();
+        let theme = themes.get(index);
         let mut h = std::hash::DefaultHasher::new();
         (index, dark, theme.map(|t| (&t.id, &t.name))).hash(&mut h);
         snapshot(lua, "theme", h.finish(), || {

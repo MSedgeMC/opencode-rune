@@ -120,15 +120,14 @@ pub struct Settings {
     pub tab_groups: Option<bool>,
     /// Experimental › Sidebar sections (`rune.settings`): opt-in.
     pub sidebar_sections: Option<bool>,
-    /// Experimental › Sync pinned sessions (Rune's own, `rune.settings`): which sessions are
-    /// pinned follows each server's `pins` space. `None` until toggled; off by default.
+    /// Experimental › Sync pinned sessions (Rune's own, `rune.settings`): pins follow each server's `pins` space. Off by default.
     pub pin_sync: Option<bool>,
     /// Experimental › Mini apps (Rune's own, `rune.settings`): `None` until toggled; off by default.
     pub mini_apps: Option<bool>,
-    /// Smooth timeline motion: eased live deliveries, streamed text reveals, and rolling counts.
-    /// `None` until the user toggles it (`smoothTimelineV2`): the old `smoothTimeline` key saved
-    /// its `false` default for everyone, so it isn't read. Read [`Settings::smooth_timeline`].
+    /// Smooth timeline motion (`smoothTimelineV2`, default false). Read [`Settings::smooth_timeline`].
     pub smooth_timeline: Option<bool>,
+    /// Flatten Code Mode scripts into native rows (`newCodeModeTimeline`, `opencode#67515`).
+    pub new_code_mode_timeline: Option<bool>,
     /// macOS: Option in the terminal is Meta (Esc and the key, for a shell's word motions) instead
     /// of typing the layout's character. Off by default.
     pub terminal_option_meta: bool,
@@ -219,6 +218,7 @@ impl Default for Settings {
             pin_sync: None,
             mini_apps: None,
             smooth_timeline: None,
+            new_code_mode_timeline: None,
             terminal_option_meta: false,
             terminal_marks: Vec::new(),
             language: None,
@@ -262,6 +262,7 @@ impl Settings {
             if let Some(on) = self.smooth_timeline { m.insert("smoothTimelineV2".into(), json!(on)); }
             if let Some(on) = self.pin_sync { m.insert("pinSync".into(), json!(on)); }
             if let Some(on) = self.mini_apps { m.insert("miniApps".into(), json!(on)); }
+            if let Some(on) = self.new_code_mode_timeline { m.insert("newCodeModeTimeline".into(), json!(on)); }
         }
         v
     }
@@ -272,9 +273,7 @@ impl Settings {
     }
 
     /// Experimental › Sync pinned sessions: off unless turned on.
-    pub fn pin_sync(&self) -> bool {
-        self.pin_sync.unwrap_or(false)
-    }
+    pub fn pin_sync(&self) -> bool { self.pin_sync.unwrap_or(false) }
 
     /// Experimental › Mini apps: off unless turned on.
     pub fn mini_apps(&self) -> bool { self.mini_apps.unwrap_or(false) }
@@ -286,9 +285,7 @@ impl Settings {
     }
 
     /// Experimental › Smooth timeline (deliveries, text reveals, rolling counts): off unless turned on.
-    pub fn smooth_timeline(&self) -> bool {
-        self.smooth_timeline.unwrap_or(false)
-    }
+
 
     fn to_json_base(&self) -> Value {
         json!({
@@ -376,6 +373,7 @@ impl Settings {
             pin_sync: v["pinSync"].as_bool(),
             mini_apps: v["miniApps"].as_bool(),
             smooth_timeline: v["smoothTimelineV2"].as_bool(),
+            new_code_mode_timeline: v["newCodeModeTimeline"].as_bool(),
             terminal_option_meta: v["terminal"]["optionAsMeta"].as_bool().unwrap_or(false),
             terminal_marks: v["terminal"]["marks"]
                 .as_array()
@@ -582,8 +580,10 @@ pub fn set_notify(host: &mut dyn SettingsHost, kind: NotifyKind, on: bool) {
     change_settings(host, |s| s.notify.set(kind, on));
 }
 
-pub fn set_scheme(host: &mut dyn SettingsHost, scheme: Scheme) {
+pub fn set_scheme(host: &mut dyn SettingsHost, scheme: Scheme, tx: &mut Tx) {
+    tx.instant();
     change_settings(host, |s| s.scheme = scheme);
+    tx.set_color_scheme(scheme.color_scheme());
 }
 
 pub fn set_terminal_placement(host: &mut dyn SettingsHost, placement: DockPlacement, tx: &mut Tx) {

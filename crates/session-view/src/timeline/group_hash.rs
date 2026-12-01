@@ -23,6 +23,7 @@ struct SessionCache {
     version: u64,
     edits: bool,
     script_diffs: bool,
+    flatten_cm: bool,
     len: usize,
     first_id: Option<String>,
     last_id: Option<String>,
@@ -33,11 +34,12 @@ struct SessionCache {
 }
 
 impl SessionCache {
-    fn new(version: u64, edits: bool, script_diffs: bool, t: &Transcript) -> Self {
+    fn new(version: u64, edits: bool, script_diffs: bool, flatten_cm: bool, t: &Transcript) -> Self {
         Self {
             version,
             edits,
             script_diffs,
+            flatten_cm,
             len: t.messages.len(),
             first_id: t.messages.first().map(|m| m.id().to_owned()),
             last_id: t.messages.last().map(|m| m.id().to_owned()),
@@ -46,10 +48,11 @@ impl SessionCache {
         }
     }
 
-    fn reset(&mut self, version: u64, edits: bool, script_diffs: bool, t: &Transcript) {
+    fn reset(&mut self, version: u64, edits: bool, script_diffs: bool, flatten_cm: bool, t: &Transcript) {
         self.version = version;
         self.edits = edits;
         self.script_diffs = script_diffs;
+        self.flatten_cm = flatten_cm;
         self.len = t.messages.len();
         self.first_id = t.messages.first().map(|m| m.id().to_owned());
         self.last_id = t.messages.last().map(|m| m.id().to_owned());
@@ -84,6 +87,7 @@ pub(super) fn of<S: TimelineHost>(
     range: Range<usize>,
     detail: &crate::detail::Detail,
     script_diffs: bool,
+    flatten_cm: bool,
 ) -> u64 {
     let edits = script_diffs && detail.placement(crate::detail::Category::Edit) != crate::detail::Placement::Hidden;
     let Some(version) = s.transcript_version(&t.session) else {
@@ -97,7 +101,7 @@ pub(super) fn of<S: TimelineHost>(
         let entry = match map.entry(t.session.clone()) {
             Entry::Occupied(occ) => {
                 let entry = occ.into_mut();
-                let same_flags = entry.edits == edits && entry.script_diffs == script_diffs;
+                let same_flags = entry.edits == edits && entry.script_diffs == script_diffs && entry.flatten_cm == flatten_cm;
                 if same_flags && entry.version == version && entry.same_shape(t) {
                     if let Some(v) = entry.get_range(&range) {
                         return v;
@@ -111,7 +115,7 @@ pub(super) fn of<S: TimelineHost>(
                                 return v;
                             }
                         }
-                        Some(usize::MAX) => entry.reset(version, edits, script_diffs, t),
+                        Some(usize::MAX) => entry.reset(version, edits, script_diffs, flatten_cm, t),
                         Some(at) if at == 0 || entry.first_id.as_deref() == t.messages.first().map(Message::id) => {
                             entry.per_msg.truncate(at.min(entry.per_msg.len()));
                             entry.per_msg.resize(t.messages.len(), None);
@@ -124,14 +128,14 @@ pub(super) fn of<S: TimelineHost>(
                                 return v;
                             }
                         }
-                        _ => entry.reset(version, edits, script_diffs, t),
+                        _ => entry.reset(version, edits, script_diffs, flatten_cm, t),
                     }
                 } else {
-                    entry.reset(version, edits, script_diffs, t);
+                    entry.reset(version, edits, script_diffs, flatten_cm, t);
                 }
                 entry
             }
-            Entry::Vacant(vac) => vac.insert(SessionCache::new(version, edits, script_diffs, t)),
+            Entry::Vacant(vac) => vac.insert(SessionCache::new(version, edits, script_diffs, flatten_cm, t)),
         };
 
         let last_tool = last_tool_in(&t.messages[range.clone()]);
@@ -260,23 +264,28 @@ fn message_hash(m: &Message, edits: bool, script_diffs: bool, trailing_from: Opt
                             .for_each(|(i, f)| (i, f["file"].as_str(), crate::tools::script::is_card(f)).hash(&mut h));
                     }
                     if name == "execute" {
-                        if script_diffs {
-                            metadata["toolCalls"].as_array().into_iter().flatten().for_each(|c| {
-                                (
-                                    c["tool"].as_str(),
-                                    c["status"].as_str(),
-                                    c["input"]["method"].as_str(),
-                                    c["input"]["filePath"].as_str(),
-                                    c["input"]["path"].as_str(),
-                                )
-                                    .hash(&mut h);
-                            });
-                        } else {
-                            crate::tools::execute_has_calls(metadata).hash(&mut h);
+                        // Flattening runs regardless of `full_codemode`, so always hash inner calls.
+                        let calls = metadata["toolCalls"].as_array();
+                        calls.map(Vec::len).hash(&mut h);
+                        for c in calls.into_iter().flatten() {
+                            (
+                                c["tool"].as_str(),
+                                c["status"].as_str(),
+                                c["input"]["method"].as_str(),
+                                c["input"]["filePath"].as_str(),
+                                c["input"]["path"].as_str(),
+                                c["input"]["namespace"].as_str(),
+                                c["input"]["query"].as_str(),
+                                c["input"]["command"].as_str(),
+                                c["input"]["url"].as_str(),
+                                c["input"]["label"].as_str(),
+                                c["input"].as_object().map(serde_json::Map::len),
+                            )
+                                .hash(&mut h);
                         }
                     }
                 }
-                Part::Reasoning { text, completed, .. } => (1u8, text.len(), completed).hash(&mut h),
+                Part::Reasoning { text, started, completed } => (1u8, text, started, completed).hash(&mut h),
                 // Final-answer text after the turn's last tool stays outside `c-` groups, so
                 // streaming token deltas needn't bust group memos once the text is non-empty.
                 Part::Text { text } => {

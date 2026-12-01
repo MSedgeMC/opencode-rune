@@ -344,7 +344,22 @@ fn target(s: &App) -> Start<'_> {
     let view = home.servers.iter().find(|v| v.key == *server);
     if view.is_some_and(|v| v.failed() || v.sign_in_required()) { return Start::Reconnect; }
     let preferred = home.last_project.as_ref().filter(|(key, _)| key == server);
-    if let Some(p) = preferred.and_then(|(_, dir)| s.used_projects().into_iter().find(|p| p.directory == *dir)).or_else(|| s.home_selected()).or_else(|| s.last_used_project()).or_else(|| s.used_projects().into_iter().next()) {
+    if let Some(p) = preferred
+        .and_then(|(_, dir)| {
+            let key = opencode_servers::home::same_directory_key(dir);
+            s.used_projects()
+                .into_iter()
+                .find(|p| opencode_servers::home::same_directory_key(&p.directory) == key)
+                .or_else(|| {
+                    crate::projects::unique_projects(s)
+                        .into_iter()
+                        .find(|p| opencode_servers::home::same_directory_key(&p.directory) == key)
+                })
+        })
+        .or_else(|| s.home_selected())
+        .or_else(|| s.last_used_project())
+        .or_else(|| s.used_projects().into_iter().next())
+    {
         return Start::New(p);
     }
     if s.live() && !view.is_some_and(|v| v.loaded) { Start::Loading } else { Start::Add }
@@ -366,10 +381,12 @@ pub(super) fn landing(s: &App, p: &Pal) -> El {
     let key = runtime::active(s);
     let server = s.kernel.slots.get(&crate::projects::HOME_STATE).servers.iter().find(|v| v.key == *key).map(|v| v.label.as_str()).unwrap_or(key.as_str());
     let caption = match target { Start::New(p) => format!("{} · {server}", p.name), _ => server.to_owned() };
+    let home_main = crate::plugin_host::home_main_slots(s, p);
     col().key("project-landing").w_full().h_full().grow(1.0).center().gap(12.0)
         .child(widgets::button(label, ButtonVariant::Neutral).disabled(matches!(target, Start::Loading)).on_press_tx(start).build(kit))
         .child(text(caption).font(UI).color(p.muted))
         .child(widgets::button(t!("project.browse.title"), ButtonVariant::Ghost).on_press_tx(open).build(kit))
+        .children((!home_main.is_empty()).then(|| col().key("plugin-home-main").w_full().max_w(super::SESSIONS_MAX).px(24.0).pt(12.0).gap(8.0).children(home_main)))
 }
 
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [

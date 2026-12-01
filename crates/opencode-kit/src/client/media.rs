@@ -44,6 +44,11 @@ const ALLOWED_VIDEO_EXTS: &[&str] = &[
     "mp4", "m4v", "mov", "webm", "mkv", "ogv", "ogg", "avi", "wmv", "ts", "m2ts",
 ];
 
+#[cfg(not(target_arch = "wasm32"))]
+const ALLOWED_AUDIO_EXTS: &[&str] = &[
+    "mp3", "wav", "m4a", "aac", "flac", "opus", "aiff", "weba", "ogg",
+];
+
 /// A downloaded remote media file stored in a private per-process directory with `0o600`
 /// permissions (on Unix). The OS file handle is closed before returning so native players
 /// (including Windows Media Foundation's `FILE_SHARE_READ`) can open it immediately; dropping the
@@ -60,6 +65,23 @@ impl TempMediaFile {
 
     pub fn path_str(&self) -> Option<&str> {
         self.0.as_ref().to_str()
+    }
+
+    /// Writes in-memory audio bytes (up to 32 MiB) into a private owner-only temporary file
+    /// with an allow-listed audio extension (`wav`, `mp3`, `ogg`, `m4a`, `aac`, `flac`,
+    /// `opus`, `aiff`, `weba`). Dropping the returned handle deletes the file automatically.
+    pub fn from_audio_bytes(bytes: &[u8], ext: &str) -> Result<Self, String> {
+        const MAX_AUDIO_BYTES: usize = 32 * 1024 * 1024;
+        if bytes.is_empty() || bytes.len() > MAX_AUDIO_BYTES {
+            return Err("audio bytes empty or exceed 32 MiB limit".to_owned());
+        }
+        let lower = ext.trim_start_matches('.').to_ascii_lowercase();
+        let safe_ext = ALLOWED_AUDIO_EXTS
+            .iter()
+            .copied()
+            .find(|&e| e == lower)
+            .ok_or_else(|| "unsupported audio extension".to_owned())?;
+        Self::write(bytes, safe_ext)
     }
 
     pub(crate) fn write(bytes: &[u8], safe_ext: &str) -> Result<Self, String> {
@@ -115,6 +137,20 @@ impl Server {
             .copied()
             .find(|&e| e == lower)
             .ok_or_else(|| "unsupported video extension".to_owned())?;
+        let bytes = self.get_media_bytes(path).map_err(|e| e.to_string())?;
+        TempMediaFile::write(&bytes, safe_ext)
+    }
+
+    /// Downloads authenticated audio from `path` via `Authorization` header (never `auth_token`
+    /// query parameters) into a private owner-only [`TempMediaFile`] with an allow-listed audio
+    /// extension (`ext`).
+    pub fn download_audio_temp(&self, path: &str, ext: &str) -> Result<TempMediaFile, String> {
+        let lower = ext.trim_start_matches('.').to_ascii_lowercase();
+        let safe_ext = ALLOWED_AUDIO_EXTS
+            .iter()
+            .copied()
+            .find(|&e| e == lower)
+            .ok_or_else(|| "unsupported audio extension".to_owned())?;
         let bytes = self.get_media_bytes(path).map_err(|e| e.to_string())?;
         TempMediaFile::write(&bytes, safe_ext)
     }

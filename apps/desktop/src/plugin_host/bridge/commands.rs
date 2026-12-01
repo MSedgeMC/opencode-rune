@@ -141,31 +141,33 @@ end
 "#;
 
 /// Runs an MCP tool's `call` and answers the call with what it returns or raises, whenever
-/// that is, recording the coroutine's `sessionId` in the VM registry while it runs.
+/// that is, recording the coroutine's target `sessionId` and original calling `callerId` in the VM
+/// registry while it runs.
 const TOOL: &str = r#"
-local finish, sessions = ...
-return function(f, id, args, context)
+local finish, sessions, callers = ...
+return function(f, id, args, context, callerId)
     local th = coroutine.running()
-    sessions[th] = if type(context) == "table" and type(context.sessionId) == "string" then context.sessionId else false
+    local target = if type(context) == "table" and type(context.sessionId) == "string" then context.sessionId else false
+    sessions[th] = target
+    callers[th] = if type(callerId) == "string" then callerId else target
     local ok, value = pcall(f, args, context)
     sessions[th] = nil
+    callers[th] = nil
     finish(id, ok, value)
 end
 "#;
 
-/// Session scope for the running Luau coroutine: `(Some(sid), _)` inside an MCP tool call, else
-/// `(None, in_flight)` with any in-flight MCP tool session IDs in this VM.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn current_tool_scope(lua: &mlua::Lua) -> (Option<Option<String>>, Vec<String>) {
-    let Ok(Some(sessions)) = lua.named_registry_value::<Option<mlua::Table>>("opencode.tool.sessions") else {
+fn read_tool_registry(lua: &mlua::Lua, key: &str) -> (Option<Option<String>>, Vec<String>) {
+    let Ok(Some(tbl)) = lua.named_registry_value::<Option<mlua::Table>>(key) else {
         return (None, Vec::new());
     };
-    let current = match sessions.raw_get::<mlua::Value>(lua.current_thread()) {
+    let current = match tbl.raw_get::<mlua::Value>(lua.current_thread()) {
         Ok(mlua::Value::String(s)) => Some(Some(s.to_string_lossy())),
         Ok(mlua::Value::Boolean(false)) => Some(None),
         _ => None,
     };
-    let in_flight = sessions
+    let in_flight = tbl
         .pairs::<mlua::Value, mlua::Value>()
         .flatten()
         .filter_map(|(_, v)| match v {
@@ -174,6 +176,20 @@ pub fn current_tool_scope(lua: &mlua::Lua) -> (Option<Option<String>>, Vec<Strin
         })
         .collect();
     (current, in_flight)
+}
+
+/// Target session scope for the running Luau coroutine: `(Some(sid), _)` inside an MCP tool call,
+/// else `(None, in_flight)` with any in-flight MCP tool target session IDs in this VM.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn current_tool_scope(lua: &mlua::Lua) -> (Option<Option<String>>, Vec<String>) {
+    read_tool_registry(lua, "opencode.tool.sessions")
+}
+
+/// Original calling MCP session ID (which may be a child subagent of the target tab) for the
+/// running Luau coroutine, used for per-session `experimental.browser` suppression checks.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn current_tool_caller(lua: &mlua::Lua) -> (Option<Option<String>>, Vec<String>) {
+    read_tool_registry(lua, "opencode.tool.callers")
 }
 
 /// The VM's `source` wrapper, made once and kept under `name` in its registry.
@@ -193,12 +209,18 @@ fn wrapper(lua: &mlua::Lua, name: &str, source: &str) -> mlua::Result<Function> 
             call.respond(tool_result(lua, ok, value));
             Ok(())
         })?;
-        let sessions = lua.create_table()?;
-        let meta = lua.create_table()?;
-        meta.raw_set("__mode", "k")?;
-        sessions.set_metatable(Some(meta))?;
+        let make_weak = || -> mlua::Result<mlua::Table> {
+            let tbl = lua.create_table()?;
+            let meta = lua.create_table()?;
+            meta.raw_set("__mode", "k")?;
+            tbl.set_metatable(Some(meta))?;
+            Ok(tbl)
+        };
+        let sessions = make_weak()?;
+        let callers = make_weak()?;
         lua.set_named_registry_value("opencode.tool.sessions", &sessions)?;
-        lua.load(source).set_name(format!("={name}")).call((host, sessions))?
+        lua.set_named_registry_value("opencode.tool.callers", &callers)?;
+        lua.load(source).set_name(format!("={name}")).call((host, sessions, callers))?
     };
     lua.set_named_registry_value(name, &f)?;
     Ok(f)
@@ -243,14 +265,23 @@ pub fn expire_calls(app: &mut App, tx: &mut Tx) -> bool {
     any
 }
 
+/// Effective keybind for plugin command `c`: Settings › Shortcuts override if set, else its default.
+fn effective_keybind(c: &Cmd) -> Option<&Keybind> {
+    crate::keymap::overrides::command(c.id).or(c.keybind.as_ref())
+}
+
 /// A Luau command's keybind.
 pub fn key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt);
     if !plain {
         crate::plugin_host::runtime::boot::adopt_later_kinds(app, &["Command"]);
     }
-    let hit = all(app).into_iter().find(|c| offered(app, c) && c.keybind.as_ref().is_some_and(|k| k.matches_tx(ev, tx)) && (!plain || c.editable || tx.focused().is_none()));
-    hit.is_some_and(|c| run(app, c.id, None, tx))
+    let hits: Vec<&'static str> = all(app)
+        .into_iter()
+        .filter(|c| offered(app, c) && effective_keybind(c).is_some_and(|k| k.matches_tx(ev, tx)) && (!plain || c.editable || tx.focused().is_none()))
+        .map(|c| c.id)
+        .collect();
+    hits.into_iter().any(|id| run(app, id, None, tx))
 }
 
 /// Whether `ev` is the chord (with Ctrl, Alt or the primary key) of a command a plugin offers
@@ -258,7 +289,17 @@ pub fn key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// keymap takes a modified chord on the document's capture phase before the terminal sees it
 /// (`command.tsx` `handleKeyDown`).
 pub fn takes_chord(app: &App, ev: &KeyEvent, tx: &Tx) -> bool {
-    (ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) && all(app).iter().any(|c| offered(app, c) && c.keybind.as_ref().is_some_and(|k| k.matches_tx(ev, tx)))
+    if !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) {
+        return false;
+    }
+    all(app).iter().any(|c| {
+        // Dormant browser pane-scoped commands (`enabled = function() return Browser:Focused() ~= nil end`)
+        // cannot fire while the browser plugin is asleep; `browser.open` has no `enabled` fn and still wakes it.
+        if c.id.starts_with("browser.") && dormant::recorded_fn(app, "browser", "commands", c.id, "enabled") {
+            return false;
+        }
+        offered(app, c) && effective_keybind(c).is_some_and(|k| k.matches_tx(ev, tx))
+    })
 }
 
 /// A chord (with Ctrl, Alt or the primary key) of a command of a plugin with panels, ahead of the
@@ -269,8 +310,16 @@ pub fn panel_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     let panels: Vec<&str> = panels::providers(app).iter().map(|p| p.plugin).collect();
-    let hit = all(app).into_iter().find(|c| offered(app, c) && panels.iter().any(|p| c.id.strip_prefix(*p).is_some_and(|r| r.starts_with('.'))) && c.keybind.as_ref().is_some_and(|k| k.matches_tx(ev, tx)));
-    hit.is_some_and(|c| run(app, c.id, None, tx))
+    let hits: Vec<&'static str> = all(app)
+        .into_iter()
+        .filter(|c| {
+            offered(app, c)
+                && panels.iter().any(|p| c.id.strip_prefix(*p).is_some_and(|r| r.starts_with('.')))
+                && effective_keybind(c).is_some_and(|k| k.matches_tx(ev, tx))
+        })
+        .map(|c| c.id)
+        .collect();
+    hits.into_iter().any(|id| run(app, id, None, tx))
 }
 
 // ---- Menu items, links, code blocks, MCP and the app menu ------------------------------------------
@@ -310,6 +359,76 @@ pub fn panel_menu_items(app: &App, i: usize, session: &str) -> Vec<crate::panels
                 .opened(opened == Some(Data::Bool(true)))
         })
         .collect()
+}
+
+/// One evaluated `session.message` plugin menu item for a timeline message.
+pub struct MessageMenuItem {
+    pub key: &'static str,
+    pub title: String,
+    pub icon: Option<&'static rune::Icon>,
+    pub enabled: bool,
+}
+
+fn message_ctx_data(session: &str, message_id: &str, role: &str, text: &str) -> Data {
+    map([
+        ("sessionId", Data::String(session.to_owned())),
+        ("messageId", Data::String(message_id.to_owned())),
+        ("role", Data::String(role.to_owned())),
+        ("text", Data::String(text.to_owned())),
+    ])
+}
+
+/// Luau `session.message` menu items offered for `(session, message_id, role, text)`.
+pub fn message_menu_items(app: &App, session: &str, message_id: &str, role: &str, text: &str) -> Vec<MessageMenuItem> {
+    let ctx = message_ctx_data(session, message_id, role, text);
+    let mut out = Vec::new();
+    for (i, p) in app.plugins.listed() {
+        let entries: Vec<_> = p
+            .half
+            .contribs
+            .borrow()
+            .menu_items
+            .iter()
+            .filter(|c| c.spec.menu == opencode_plugin_spec::MenuName::SessionMessage)
+            .map(|c| (c.key, c.spec.clone(), c.f("when").cloned(), c.f("enabled").cloned()))
+            .collect();
+        if entries.is_empty() {
+            continue;
+        }
+        if !p.running() {
+            dormant::want_now(app, &p.manifest.id);
+            continue;
+        }
+        let Some(script) = app.plugins.list[i].adopted_script() else { continue };
+        let plugin_id = app.plugins.list[i].manifest.id.as_str();
+        for (key, spec, when, enabled_fn) in entries {
+            if let Some(f) = when {
+                let ok = cx::enter(app, || script.eval_fn::<bool>(&f, (message_id.to_owned(), ctx.clone())).unwrap_or(false));
+                if !ok {
+                    continue;
+                }
+            }
+            let enabled = enabled_fn.map_or(true, |f| {
+                cx::enter(app, || script.eval_fn::<bool>(&f, (message_id.to_owned(), ctx.clone())).unwrap_or(true))
+            });
+            let icon = spec.icon.as_deref().map(|name| crate::plugin_host::icons::resolve(plugin_id, name));
+            out.push((spec.order.unwrap_or(0), MessageMenuItem { key, title: spec.title, icon, enabled }));
+        }
+    }
+    out.sort_by_key(|(order, _)| *order);
+    out.into_iter().map(|(_, item)| item).collect()
+}
+
+/// Runs Luau `session.message` menu item `key` for `(session, message_id, role, text)`.
+pub fn run_message_menu_item(app: &mut App, key: &str, session: &str, message_id: &str, role: &str, text: &str, tx: &mut Tx) -> bool {
+    dormant::wake_owners(app, |c| c.menu_items.iter().any(|c| c.key == key));
+    let found = app.plugins.running().find_map(|(i, p)| {
+        Some((i, p.half.contribs.borrow().menu_items.iter().find(|c| c.key == key)?.f("run")?.clone()))
+    });
+    let Some((i, f)) = found else { return false };
+    let ctx = message_ctx_data(session, message_id, role, text);
+    spawn(app, i, &f, (message_id.to_owned(), ctx), tx);
+    true
 }
 
 /// Runs Luau menu item `key` for `target`; false when it isn't one.
@@ -389,11 +508,12 @@ pub fn mcp_call(app: &mut App, call: McpCall, session: &str, directory: &str, tx
         }
     };
     let input = services::json_to_data(&call.arguments);
+    let caller = call.session_id.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| session.to_owned());
     let context = map([("sessionId", Data::String(session.to_owned())), ("directory", Data::String(directory.to_owned()))]);
     let id = app.plugins.next_mcp_call.get() + 1;
     app.plugins.next_mcp_call.set(id);
     app.plugins.mcp_calls.borrow_mut().insert(id, (call, rune::time::Instant::now() + TOOL_TIMEOUT));
-    if let Err(e) = cx::enter(app, || script.spawn_fn(&wrap, (f, id, input, context), Some(&mut *tx)))
+    if let Err(e) = cx::enter(app, || script.spawn_fn(&wrap, (f, id, input, context, caller), Some(&mut *tx)))
         && let Some((call, _)) = app.plugins.mcp_calls.borrow_mut().remove(&id)
     {
         call.respond(McpResult::error(e.message));
@@ -403,20 +523,111 @@ pub fn mcp_call(app: &mut App, call: McpCall, session: &str, directory: &str, tx
     None
 }
 
-/// App menu items Luau app halves add, as `(key, menu, label, order, enabled)`.
-pub fn menubar_items() -> Vec<(&'static str, String, String, i64, bool)> {
+thread_local! {
+    /// Last evaluated dynamic `enabled` state per plugin menubar key (from `menubar_sig(app)`
+    /// or `menubar_items_in(Some(app))`), so refreshes without an `&App` preserve dynamic state.
+    static MENUBAR_ENABLED_CACHE: std::cell::RefCell<std::collections::HashMap<&'static str, bool>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Replaces the cached dynamic menubar `enabled` map after a full `menubar_sig(app)` sweep.
+pub(crate) fn replace_menubar_enabled_cache(entries: std::collections::HashMap<&'static str, bool>) {
+    MENUBAR_ENABLED_CACHE.with_borrow_mut(|m| *m = entries);
+}
+
+/// One plugin-contributed app menu bar item with evaluated dynamic `enabled` state.
+#[derive(Clone, Debug)]
+pub struct MenubarRow {
+    pub key: &'static str,
+    pub menu: String,
+    pub label: String,
+    pub order: i64,
+    pub enabled: bool,
+    pub after: Option<String>,
+    pub bind: Option<String>,
+}
+
+/// Evaluates a running app-half menubar item's `enabled` boolean or `() -> boolean` predicate,
+/// entering `cx::enter(app, ...)` when `app` is available so predicates can read host services,
+/// and falling back to the last cached value when `app` is `None`.
+pub(crate) fn eval_menubar_enabled(
+    app: Option<&App>,
+    script: &rune_luau::Script,
+    key: &'static str,
+    static_enabled: Option<bool>,
+    enabled_fn: Option<&Function>,
+    updater_on: bool,
+) -> bool {
+    if key == "updater.check" {
+        return updater_on;
+    }
+    if let Some(f) = enabled_fn {
+        if let Some(a) = app {
+            let val = cx::enter(a, || script.eval_fn::<bool>(f, ()).unwrap_or(true));
+            MENUBAR_ENABLED_CACHE.with_borrow_mut(|m| {
+                m.insert(key, val);
+            });
+            return val;
+        }
+        if let Some(cached) = MENUBAR_ENABLED_CACHE.with_borrow(|m| m.get(key).copied()) {
+            return cached;
+        }
+        return script.eval_fn::<bool>(f, ()).unwrap_or(true);
+    }
+    static_enabled.unwrap_or(true)
+}
+
+/// App menu items Luau app halves add, evaluating dynamic `enabled` predicates on live halves
+/// inside `cx::enter(app, ...)` when `app` is available.
+pub fn menubar_items_in(app: Option<&App>) -> Vec<MenubarRow> {
     let updater_on = crate::updater::shared_enabled();
-    let rows = |c: &plugin::Contribs| {
-        c.menubar_items
+    let running = app_half::each(|a| {
+        let snapshot: Vec<_> = a
+            .half
+            .contribs
+            .borrow()
+            .menubar_items
             .iter()
-            .map(|c| {
-                let enabled = if c.key == "updater.check" { updater_on } else { c.spec.enabled.unwrap_or(true) };
-                (c.key, c.spec.menu.as_str().to_owned(), c.spec.label.clone(), c.spec.order.unwrap_or(0), enabled)
+            .map(|c| (c.key, c.spec.clone(), c.f("enabled").cloned()))
+            .collect();
+        let rows = snapshot
+            .into_iter()
+            .map(|(key, spec, enabled_fn)| {
+                let enabled = eval_menubar_enabled(app, &a.script, key, spec.enabled, enabled_fn.as_ref(), updater_on);
+                MenubarRow {
+                    key,
+                    menu: spec.menu.as_str().to_owned(),
+                    label: spec.label,
+                    order: spec.order.unwrap_or(0),
+                    enabled,
+                    after: spec.after,
+                    bind: spec.bind,
+                }
             })
-            .collect::<Vec<_>>()
-    };
-    let running = app_half::each(|a| Some(rows(&a.half.contribs.borrow()))).into_iter().flatten();
-    running.chain(dormant::each_app_half(|_, c| Some(rows(c))).into_iter().flatten()).collect()
+            .collect::<Vec<_>>();
+        Some(rows)
+    })
+    .into_iter()
+    .flatten();
+    let dormant = dormant::each_app_half(|_, c| {
+        let rows = c
+            .menubar_items
+            .iter()
+            .map(|c| MenubarRow {
+                key: c.key,
+                menu: c.spec.menu.as_str().to_owned(),
+                label: c.spec.label.clone(),
+                order: c.spec.order.unwrap_or(0),
+                enabled: if c.key == "updater.check" { updater_on } else { c.spec.enabled.unwrap_or(true) },
+                after: c.spec.after.clone(),
+                bind: c.spec.bind.clone(),
+            })
+            .collect::<Vec<_>>();
+        Some(rows)
+    })
+    .into_iter()
+    .flatten();
+    running.chain(dormant).collect()
 }
 
 pub fn run_menubar(app: &mut App, key: &str, tx: &mut Tx) -> bool {
@@ -425,9 +636,25 @@ pub fn run_menubar(app: &mut App, key: &str, tx: &mut Tx) -> bool {
         return true;
     }
     dormant::wake_owners(app, |c| c.menubar_items.iter().any(|c| c.key == key));
-    let found = app_half::each(|a| a.half.contribs.borrow().menubar_items.iter().find(|c| c.key == key).and_then(|c| c.f("run").cloned())).into_iter().next();
-    let Some(f) = found else { return false };
-    app_half::each(|a| a.half.contribs.borrow().menubar_items.iter().any(|c| c.key == key).then(|| cx::enter(app, || a.script.spawn_fn(&f, (), Some(&mut *tx)).ok())));
+    let updater_on = crate::updater::shared_enabled();
+    let found = app_half::each(|a| {
+        let picked = {
+            let contribs = a.half.contribs.borrow();
+            let item = contribs.menubar_items.iter().find(|c| c.key == key)?;
+            (item.key, item.spec.enabled, item.f("enabled").cloned(), item.f("run")?.clone())
+        };
+        let (item_key, static_enabled, enabled_fn, run_fn) = picked;
+        if !eval_menubar_enabled(Some(app), &a.script, item_key, static_enabled, enabled_fn.as_ref(), updater_on) {
+            return None;
+        }
+        Some((a.half.id.clone(), run_fn))
+    })
+    .into_iter()
+    .next();
+    let Some((plugin_id, f)) = found else { return false };
+    if let Some(target) = app_half::find(&plugin_id) {
+        cx::enter(app, || target.script.spawn_fn(&f, (), Some(&mut *tx)).ok());
+    }
     super::requests::carry_out(app, tx);
     true
 }

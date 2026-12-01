@@ -75,14 +75,11 @@ pub fn reach_back(_seen: &mut u64) -> Vec<String> {
 #[cfg(target_arch = "wasm32")]
 impl Server {
     pub fn watch_reach(&self, _wake: Option<Waker>) {}
-
-    pub fn refusing(&self) -> bool {
-        false
-    }
+    pub fn refusing(&self) -> bool { false }
 }
 pub use spaces::Space;
 pub use upload::UploadError;
-pub use wire::{Incoming, Request, Ticket, TicketKind, Write};
+pub use wire::{FlagsOutcome, Incoming, Request, Ticket, TicketKind, Write};
 pub use worker::{connect, connect_with_idle};
 
 pub const DEFAULT_SERVER: &str = "http://127.0.0.1:4096";
@@ -442,7 +439,7 @@ impl Server {
     /// default.
     pub fn switch_model(&self, session: &str, m: &model::ModelRef) -> Result<(), WireError> {
         let mut v = serde_json::json!({ "id": m.id, "providerID": m.provider });
-        if !m.variant.is_empty() {
+        if !m.variant.is_empty() && m.variant != "default" {
             v["variant"] = m.variant.clone().into();
         }
         self.write("POST", &format!("/api/session/{session}/model"), Some(serde_json::json!({ "model": v }))).map(|_| ())
@@ -517,7 +514,7 @@ impl Server {
         }
         if let Some(m) = model {
             body["model"] = serde_json::json!({ "id": m.id, "providerID": m.provider });
-            if !m.variant.is_empty() {
+            if !m.variant.is_empty() && m.variant != "default" {
                 body["model"]["variant"] = m.variant.clone().into();
             }
         }
@@ -789,12 +786,15 @@ fn event_line(line: &str) -> Option<Incoming> {
         if ty.starts_with("session.compaction.") || crate::model::is_notice_event(&ty) { data["eventID"] = id.into(); }
         else if ty.starts_with("session.execution.") { data["executionEventID"] = id.into(); }
     }
-    // When a request was asked, for the inbox's waiting age; and a branch change's folder.
+    // When a request was asked, for the inbox's waiting age.
     if ty.starts_with("session.execution.") || matches!(ty.as_str(), "session.created" | "permission.asked" | "form.created" | "session.archived") {
         data["eventCreated"] = v["created"].clone();
     }
-    if matches!(ty.as_str(), "vcs.branch.updated" | "filesystem.changed" | "plugin.updated" | "config.updated") {
-        data["eventLocation"] = v["location"].clone();
+    // The location an event is about (a branch change's folder, the location `location.shutdown`
+    // evicted, a location-scoped catalog update).
+    let location = v["location"].take();
+    if !location.is_null() && (data.is_object() || data.is_null()) {
+        data["eventLocation"] = location;
     }
     Some(Incoming::Event { ty, data })
 }

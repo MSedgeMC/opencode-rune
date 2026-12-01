@@ -82,12 +82,10 @@ pub(super) struct Row {
 /// The sidebar's groups, in their order (`inbox.tsx` `sections`).
 #[derive(Default)]
 pub struct Sections<'a> {
-    /// The open session when no group shows it (archived with Archived shut, or past Recent's
-    /// cap): unheaded, first.
+    /// The open session when no group shows it (past Recent's cap): unheaded, first.
     pub current: Vec<Entry<'a>>,
     pub needs: Vec<Entry<'a>>,
-    /// The pinned sessions in the pins' order, whatever their state, then the settled ones
-    /// newest first: an unread result keeps its place, so reading it doesn't move it.
+    /// Pinned sessions in pin order, then settled ones newest first.
     pub recent: Vec<Entry<'a>>,
     /// How many of `recent` are pinned: they lead it, and Show more doesn't count them.
     pub pinned: usize,
@@ -95,24 +93,23 @@ pub struct Sections<'a> {
     pub more: bool,
     /// On the shelf below the list, or a group between Recent and Archived (`workingPlacement`).
     pub working: Vec<Entry<'a>>,
-    /// Index in `working` of the currently selected session, kept visible while collapsed (`opencode#66500`).
+    /// Selected session index in `working`, kept visible while collapsed (`opencode#66500`).
     pub selected_working: Option<usize>,
-    /// Archived sessions, the last archived first: listed under a header that folds.
+    /// Selected session index in `archived`, kept visible while collapsed (`opencode#67280`).
+    pub selected_archived: Option<usize>,
+    /// Archived sessions, newest archived first: listed under a header that folds.
     pub archived: Vec<Entry<'a>>,
 }
 
+fn peek_slice<'s, 'a>(items: &'s [Entry<'a>], expanded: bool, selected: Option<usize>) -> &'s [Entry<'a>] {
+    if expanded { items } else if let Some(at) = selected.filter(|&i| i < items.len()) { &items[at..=at] } else { &[] }
+}
+
 impl<'a> Sections<'a> {
-    /// The rows a person can reach, in the order they show under `ui`: Working after Archived
-    /// while it's the shelf, and collapsed Working still includes its selected row (`opencode#66500`).
+    /// Reachable rows under `ui`: collapsed Working (`#66500`) and Archived (`#67280`) peek their selected row.
     pub fn rows(&self, ui: crate::restore::InboxUi) -> Vec<&Entry<'a>> {
-        let working: &[Entry<'a>] = if ui.working_expanded {
-            &self.working
-        } else if let Some(at) = self.selected_working.filter(|&i| i < self.working.len()) {
-            &self.working[at..=at]
-        } else {
-            &[]
-        };
-        let archived: &[Entry<'a>] = if ui.archived_expanded { &self.archived } else { &[] };
+        let working = peek_slice(&self.working, ui.working_expanded, self.selected_working);
+        let archived = peek_slice(&self.archived, ui.archived_expanded, self.selected_archived);
         let list = self.current.iter().chain(&self.needs).chain(&self.recent);
         match ui.working_placement {
             crate::restore::WorkingPlacement::Shelf => list.chain(archived).chain(working).collect(),
@@ -237,7 +234,7 @@ impl App {
         // then goes back to Archived (`inbox.tsx` `sections`, opencode#66327).
         let mut needs: Vec<_> = rest.iter().filter(|e| e.waiting()).copied().collect();
         needs.sort_by_key(|e| e.since.unwrap_or(i64::MAX));
-        let mut settled: Vec<_> = active().filter(|e| matches!(e.status, InboxStatus::Done | InboxStatus::Failed | InboxStatus::Ready)).collect();
+        let mut settled: Vec<_> = active().filter(|e| matches!(e.status, InboxStatus::Done | InboxStatus::Failed | InboxStatus::Ready) && super::cutoff::passes(e.session, e.since, super::cutoff::for_server(self, e.server))).collect();
         settled.sort_by_key(|e| std::cmp::Reverse(e.since.unwrap_or(0)));
         let more = settled.len() > RECENT_LIMIT;
         if !expanded {
@@ -251,13 +248,14 @@ impl App {
             let start = |e: &Entry<'_>| working_since(e.session).unwrap_or(i64::MAX);
             start(a).cmp(&start(b)).then_with(|| a.session.id.cmp(&b.session.id))
         });
-        let mut filed: Vec<_> = rest.iter().filter(|e| e.session.archived.is_some() && !e.waiting()).copied().collect();
+        let mut filed: Vec<_> = rest.iter().filter(|e| e.session.archived.is_some() && !e.waiting() && (self.inbox_selected(e) || super::cutoff::archived_passes(e.session, super::cutoff::for_server(self, e.server)))).copied().collect();
         filed.sort_by_key(|e| std::cmp::Reverse(e.session.archived.unwrap_or(0)));
-        let listed: &[Entry<'_>] = if archived { &filed } else { &[] };
+        let selected_archived = filed.iter().position(|e| self.inbox_selected(e));
+        let listed = peek_slice(&filed, archived, selected_archived);
         let shown = |e: &Entry<'_>| [&needs[..], &recent[..], &working[..], listed].iter().any(|g| g.iter().any(|x| x.server == e.server && x.session.id == e.session.id));
         let selected_working = working.iter().position(|e| self.inbox_selected(e));
         let current = list.iter().find(|e| self.inbox_selected(e)).filter(|e| !shown(e)).copied().into_iter().collect();
-        Sections { current, needs, recent, pinned, more, working, selected_working, archived: filed }
+        Sections { current, needs, recent, pinned, more, working, selected_working, selected_archived, archived: filed }
     }
 
     /// The Working shelf opens or shuts (`workingExpanded`).
@@ -362,9 +360,9 @@ impl App {
     /// next read, and the inbox keeps listing it (`inbox-model.ts` `move`).
     pub(crate) fn inbox_file(&mut self, info: SessionInfo) {
         let here = crate::servers::runtime::active(self).clone();
+        self.hide_home_project_sessions(&here, std::slice::from_ref(&info.id));
         let filed = &mut self.sidebar_inbox.archives.entry(here).or_default().list;
-        filed.retain(|a| a.id != info.id);
-        filed.insert(0, info);
+        filed.retain(|a| a.id != info.id); filed.insert(0, info);
     }
 
     /// Unarchive (`inbox.unarchive`): beyond Desktop, which waits for the server, it comes back
@@ -388,6 +386,7 @@ impl App {
             Some(info) => info.archived = None,
             None => self.sessions.extend(filed.map(|info| SessionInfo { archived: None, ..info })),
         }
+        self.invalidate_home_project_sessions(&here);
     }
 }
 
@@ -623,7 +622,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     {
         tx.focus(key, ring);
     }
-    let mut changed = settle_now(s, tx);
+    let mut changed = super::cutoff::reconcile_app(s) | settle_now(s, tx);
     if s.sidebar_inbox.redraw {
         s.sidebar_inbox.redraw = false;
         changed = true;

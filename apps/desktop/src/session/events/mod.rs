@@ -201,6 +201,8 @@ pub struct Done {
     pub transcript: bool,
     pub renamed: bool,
     pub project: bool,
+    /// Session and descendant IDs removed by `session.deleted`.
+    pub deleted: Vec<String>,
 }
 
 /// A session-scoped live event that changes what the open timeline shows, its tail included: a
@@ -275,7 +277,7 @@ impl App {
             // odometers / subagent chips) — each snaps on `Commit::Unprompted` otherwise.
             let smooth = session_view::TimelineHost::smooth_timeline(self);
             let item = &e.data["item"];
-            let queue_open = ty == "session.inbox.enqueued" && e.done.inbox && !e.done.transcript && item["type"] == "user" && item["delivery"] == "queue";
+            let queue_open = e.done.inbox && !e.done.transcript && ((ty == "session.inbox.enqueued" && item["type"] == "user" && item["delivery"] == "queue") || (ty == "session.inbox.delivery.changed" && e.data["delivery"] == "queue"));
             let animate = smooth
                 && (queue_open
                     || e.done.queued_delivery
@@ -366,6 +368,10 @@ impl App {
         }
         done.selected = self.apply_selected(ty, data, &sid);
         done.info = done.selected.is_some() | self.apply_created(ty, data, &sid, now) | self.apply_archive(ty, data, &sid);
+        if ty == "session.deleted" && !sid.is_empty() {
+            let (removed, deleted) = self.apply_deleted(&sid);
+            (done.info, done.deleted) = (done.info | removed, deleted);
+        }
         if ty == "session.usage.updated" {
             done.info |= self.usage_updated(&sid, data["cost"].as_f64());
         }
@@ -436,6 +442,13 @@ impl App {
             }
             self.sort_projects();
             done.project = true;
+        }
+        if matches!(ty, "project.removed" | "project.deleted" | "worktree.removed")
+            && let Some(dir) = data["directory"].as_str().or_else(|| data["worktree"].as_str()).or_else(|| data["path"].as_str()).map(str::to_owned).or_else(|| {
+                data["projectID"].as_str().or_else(|| data["id"].as_str()).and_then(|pid| self.projects.iter().find(|p| p.id == pid).map(|p| p.directory.clone()))
+            })
+        {
+            crate::plugin_host::workspace_removed(&crate::plugin_host::services::session::server_id(crate::servers::runtime::active(self)), &dir);
         }
         done
     }
@@ -546,9 +559,7 @@ impl App {
         let mut changed = self.note_agent(ty, data, &sid);
         changed |= done.status | self.status_landed(ty, data);
         changed |= self.note_review_event(ty, data);
-        if ty == "filesystem.changed" {
-            crate::files::watch::changed(self, data);
-        }
+        crate::files::watch::on_event(self, ty, data, &sid);
         if ty.starts_with("pty.") || ty.starts_with("persistent-pty.") {
             changed |= self.apply_pty_event(ty, data);
         }
@@ -573,8 +584,11 @@ impl App {
         }
         changed |= done.info;
         // What the tab saved of its session (its folder) follows the move.
-        if ty == "session.moved" && done.info { self.note_tab_titles(); }
-        if matches!(ty, "session.archived" | "session.unarchived") { self.session_search.invalidate(); }
+        if ty == "session.moved" && done.info { self.note_tab_titles(); self.ensure_session_worktrees(&sid, true); }
+        if matches!(ty, "session.archived" | "session.unarchived" | "session.deleted") { self.session_search.invalidate(); }
+        if matches!(ty, "session.deleted" | "session.archived" | "session.unarchived" | "session.created" | "session.renamed" | "session.moved") {
+            changed |= self.sync_home_project_sessions_event(&crate::servers::runtime::active(self).clone(), ty, data, &done.deleted);
+        }
         if ty == "session.text.delta" && self.shows_transcript(&sid) {
             crate::telemetry::streamed(&self.window.id, &sid, data);
         }
@@ -597,8 +611,7 @@ impl App {
             self.worktree_updated(project);
         }
         if ty == "plugin.updated" {
-            // The widgets plugin may have just loaded where its states couldn't be read.
-            crate::session::widgets::plugins_changed(self);
+            crate::session::widgets::plugins_changed(self); // The widgets plugin may have just loaded where its states couldn't be read.
             let loc = data["eventLocation"]["directory"].as_str();
             crate::settings::pages::extensions::on_plugin_updated(self);
             crate::settings::pages::project_extensions::on_updated(self, loc);
@@ -608,9 +621,7 @@ impl App {
                 crate::surfaces::browser::rpc::on_plugin_updated(self, &active_server);
             }
         }
-        if ty == opencode_kit::model::WIDGET_CHANGED_EVENT {
-            changed |= crate::session::widgets::changed(self, data);
-        }
+        if ty == opencode_kit::model::WIDGET_CHANGED_EVENT { changed |= crate::session::widgets::changed(self, data); }
         #[cfg(not(target_arch = "wasm32"))]
         if ty == opencode_kit::browser_rpc::CONTROL_EVENT {
             let active_server = crate::servers::runtime::active(self).clone();
@@ -670,6 +681,8 @@ impl App {
             crate::settings::pages::extensions::on_config_updated(self);
             crate::settings::pages::project_extensions::on_updated(self, loc);
         }
+        changed |= crate::session::meta::flags::on_sse_event(self, ty, data);
+        if done.project { self.list_unlisted_worktrees(); }
         if done.project || done.renamed {
             self.session_search.invalidate();
             changed = true;

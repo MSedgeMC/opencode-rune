@@ -12,6 +12,7 @@ apps/desktop/src/plugin_host/native/browser/viewport.rs | ResizeEw | 1 | the dev
 apps/desktop/src/plugin_host/native/browser/viewport.rs | ResizeNs | 1 | the device frame's height grip: packages/gui-plugins/src/browser/bar.css:256 ns-resize
 apps/desktop/src/plugin_host/native/browser/viewport.rs | ResizeNwse+ResizeNesw | 1 | the device frame's corner grip: packages/gui-plugins/src/browser/bar.css:268-271 nwse-resize, nesw-resize right to left
 apps/desktop/src/plugin_host/native/sidebar.rs | ResizeColumn | 1 | a plugin panel's sidebar edge: packages/ui/src/components/resize-handle.css:41 col-resize (session-review-v2.tsx:186)
+apps/desktop/src/plugin_host/ui/split_pane.rs | ResizeColumn+ResizeRow | 1 | a plugin split pane's resize divider: packages/ui/src/components/resize-handle.css:41,68 col-resize / row-resize
 apps/desktop/src/shell/view/sidebar.rs | ResizeColumn | 1 | the sidebar's edge: packages/ui/src/components/resize-handle.css:41 col-resize (packages/app/src/shell/shell.tsx:300)
 features/panels/src/view/mod.rs | ResizeColumn | 1 | the side panel's edge: packages/ui/src/components/resize-handle.css:41 col-resize (packages/app/src/runtime/plugin/side-region.tsx:143)
 features/panels/src/view/mod.rs | ResizeRow | 1 | the splitter between the side panel's two panes: packages/ui/src/components/resize-handle.css:68 row-resize (packages/app/src/session/screen.tsx:574)
@@ -23,7 +24,7 @@ features/settings/src/pages/project.rs | ResizeRow | 1 | the startup script fiel
 crates/session-view/src/compaction.rs | Pointer | 1 | the quiet compaction divider: packages/session-ui/src/components/session-compaction.css:38
 crates/session-view/src/dock/question/classic.rs | Pointer | 1 | the custom answer's mark: packages/session-ui/src/components/question-prompt.css:390 [data-slot=question-custom-toggle]
 crates/session-view/src/fold.rs | Pointer | 1 | a user message's Read more: packages/session-ui/src/components/message-part.css:248 [data-slot=user-message-fold-toggle]
-crates/session-view/src/tools/execute.rs | Pointer | 3 | Execute's call rows and its more button: packages/session-ui/src/components/message-part.css:1052 and :1071
+crates/session-view/src/tools/execute.rs | Pointer | 3 | Execute's +N more, call row, and output row triggers: packages/session-ui/src/components/message-part.css:1052,1073
 crates/session-view/src/tools/lists.rs | Pointer | 1 | a long Read group: packages/session-ui/src/components/message-part.css:1900 [data-component=read-tool-group][role=button]
 crates/session-view/src/user_quotes.rs | Pointer | 1 | a quote that expands: packages/session-ui/src/components/message-part.css:2071 [data-expandable]
 features/composer-input/src/attachments/toast.rs | Pointer | 1 | an upload's cancel: packages/app/src/composer/attachments/attachments.css:85

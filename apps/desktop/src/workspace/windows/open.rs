@@ -301,10 +301,20 @@ fn window(mut w: Window, frame: Option<Frame>, diagnostics: &crate::diagnostics:
         })
         // Back on screen (the Dock icon, the Window menu): no longer the hidden last window.
         .on_focus(|s, focused, _| {
+            let was_hidden = s.window.hidden;
             s.window.hidden &= !focused;
             s.window.focused = focused;
             super::set_focused(&s.window.id, focused);
             if focused {
+                if was_hidden {
+                    if crate::plugin_host::services::app_meta::step_visibility(
+                        s,
+                        crate::plugin_host::services::app_meta::VisibilityEvent::Hidden(false),
+                    ) {
+                        crate::plugin_host::bump();
+                    }
+                    crate::plugin_host::aux_windows::show_all(s);
+                }
                 s.taskbar_focused();
             }
         })
@@ -320,16 +330,34 @@ fn window(mut w: Window, frame: Option<Frame>, diagnostics: &crate::diagnostics:
         // Quitting (File > Quit, the Quit command) installs a ready update on the way out too, as
         // closing the last window does; the second call of the two does nothing.
         .on_quit(|s, _| {
+            crate::plugin_host::on_app_before_quit(Some(s));
+            crate::plugin_host::dispose_window(s, opencode_plugin_spec::DisposeReason::Quit);
             crate::background_notice::on_quit(s);
             // Before the state is saved: the engine's download has that long to leave its write.
             #[cfg(not(target_arch = "wasm32"))]
             browser_pane::installer::quit();
+            crate::plugin_host::aux_windows::close_all(s);
+            crate::plugin_host::native::embeds::close_all(s);
             s.plugins.restarts.cancel_all();
             let scheduler = s.kernel.scheduler.clone();
             scheduler.run_close(s);
             s.save_on_quit();
         })
         .on_close(|s, _| {
+            let is_quit = rune::quitting() || (!cfg!(target_os = "macos") && !s.other_windows());
+            if is_quit {
+                crate::plugin_host::on_app_before_quit(Some(s));
+            }
+            crate::plugin_host::dispose_window(
+                s,
+                if is_quit {
+                    opencode_plugin_spec::DisposeReason::Quit
+                } else {
+                    opencode_plugin_spec::DisposeReason::WindowClose
+                },
+            );
+            crate::plugin_host::aux_windows::close_all(s);
+            crate::plugin_host::native::embeds::close_all(s);
             s.plugins.restarts.cancel_all();
             let scheduler = s.kernel.scheduler.clone();
             scheduler.run_close(s);

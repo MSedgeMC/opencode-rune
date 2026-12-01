@@ -96,8 +96,17 @@ fn start_loaded(app: &mut App, i: usize) {
     let vm = script.vm_id();
     let adopted = half.adopt(vm);
     services::reap(&half, vm);
+    app.plugins.shared.images.borrow_mut().reap_vm(&id, vm);
+    app.plugins.shared.videos.borrow_mut().reap_vm(&id, vm);
+    app.plugins.shared.audio.borrow_mut().reap_vm(&id, vm);
+    services::notifications::reap_window(app, &id, vm);
     services::store::withdraw_owner(&id, plugin::Kind::Window, vm);
     services::browser_contract::revoke_half(&half.token, vm);
+    crate::plugin_host::native::embeds::reap_plugin(app, &id, vm);
+    crate::plugin_host::aux_windows::reap_plugin(app, &id, vm);
+    crate::plugin_host::services::composer_state::reap_plugin(app, &id, vm);
+    crate::plugin_host::native::custom_diff::reap_plugin(app, &id, vm);
+    crate::plugin_host::ui::virtual_list::clear_plugin(app, &id);
     app.plugins.clear_model_badges(&id, vm);
     let timed_out = script.error().is_some_and(|e| e.kind == rune_luau::ErrorKind::Timeout);
     let event = match (script.error(), adopted) {
@@ -174,34 +183,97 @@ fn poll_restarts(app: &mut App, tx: &mut Tx) -> bool {
     true
 }
 
-/// [`LifeEffect::Stop`]: fires `Disposing` in `script`, then withdraws what plugin `i`
+/// Explicit per-window disposal state machine so `ctx.Disposing` fires at most once per window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowDisposePhase {
+    #[default]
+    Running,
+    Disposed,
+}
+
+/// Registered in `PluginHostFeature::register`.
+pub static WINDOW_DISPOSE: opencode_kernel::Slot<WindowDisposePhase> = opencode_kernel::Slot::new();
+
+fn fire_disposing(app: &App, half: &plugin::Half, script: &Script, reason: opencode_plugin_spec::DisposeReason) {
+    let Some(vm) = script.vm_id() else { return };
+    let fire = half.fire.borrow().get(&vm).cloned();
+    let signal = half.signals.borrow().get(&(vm, "ctx.Disposing".to_owned())).cloned();
+    if let (Some(fire), Some(signal)) = (fire, signal) {
+        let reason_str = reason.as_str().to_owned();
+        cx::enter(app, || {
+            let values = script.with_lua(|lua| {
+                let mut v = mlua::MultiValue::new();
+                v.push_back(signal.clone());
+                v.push_back(mlua::IntoLua::into_lua(reason_str, lua)?);
+                Ok::<_, mlua::Error>(v)
+            });
+            if let Some(Ok(values)) = values {
+                script.spawn_fn(&fire, values, None).ok();
+            }
+        });
+    }
+}
+
+/// Fires `ctx.Disposing(reason)` on every running window-half plugin as the host window closes or
+/// the application quits, then reaps non-detached resources and flushes detached child spawns.
+pub fn dispose_window(app: &mut App, reason: opencode_plugin_spec::DisposeReason) {
+    let slot = app.kernel.slots.get_mut(&WINDOW_DISPOSE);
+    if *slot == WindowDisposePhase::Disposed {
+        return;
+    }
+    *slot = WindowDisposePhase::Disposed;
+    for i in 0..app.plugins.list.len() {
+        let half = app.plugins.list[i].half.clone();
+        if let Some(script) = app.plugins.list[i].script() {
+            fire_disposing(app, &half, script, reason);
+        }
+        services::reap(&half, None);
+        services::store::withdraw_owner(&half.id, plugin::Kind::Window, None);
+        services::browser_contract::revoke_half(&half.token, None);
+    }
+    opencode_plugin_runtime::process::flush_detached(std::time::Duration::from_millis(300));
+}
+
+/// [`LifeEffect::Stop`]: fires `Disposing("disable")` in `script`, then withdraws what plugin `i`
 /// contributed and reaps its processes; the script goes with this call.
 fn stop(app: &mut App, i: usize, script: Script) {
     // Off its error card some other way first (Reload, disable, trust): no restart comes after.
     let id = app.plugins.list[i].manifest.id.clone();
     app.plugins.restarts.due.retain(|(k, _)| *k != id);
     let half = app.plugins.list[i].half.clone();
-    if let Some(vm) = script.vm_id() {
-        let fire = half.fire.borrow().get(&vm).cloned();
-        let signal = half.signals.borrow().get(&(vm, "ctx.Disposing".to_owned())).cloned();
-        if let (Some(fire), Some(signal)) = (fire, signal) {
-            cx::enter(app, || script.spawn_fn(&fire, signal, None).ok());
-        }
-    }
+    fire_disposing(app, &half, &script, opencode_plugin_spec::DisposeReason::Disable);
     drop(script);
     half.adopted_vm.set(None);
     *half.contribs.borrow_mut() = plugin::Contribs::default();
     services::reap(&half, None);
     services::store::withdraw_owner(&half.id, plugin::Kind::Window, None);
     services::browser_contract::revoke_half(&half.token, None);
+    crate::plugin_host::native::embeds::reap_plugin(app, &half.id, None);
+    crate::plugin_host::aux_windows::reap_plugin(app, &half.id, None);
+    crate::plugin_host::services::composer_state::reap_plugin(app, &half.id, None);
+    crate::plugin_host::native::custom_diff::reap_plugin(app, &half.id, None);
+    crate::plugin_host::ui::virtual_list::clear_plugin(app, &half.id);
     app.plugins.clear_model_badges(&half.id, None);
     app.plugins.shared.images.borrow_mut().forget(&half.id);
+    app.plugins.shared.videos.borrow_mut().forget(&half.id);
+    app.plugins.shared.audio.borrow_mut().forget(&half.id);
+    services::notifications::reap_window(app, &half.id, None);
     crate::plugin_host::icons::clear_plugin(&half.id);
     app.plugins.overlay.close_for(&half.id);
+    crate::plugin_host::ui::tooltip::clear_plugin(app, &half.id);
+    crate::plugin_host::ui::dnd::clear_plugin(app, &half.id);
+    crate::plugin_host::ui::split_pane::clear_plugin(app, &half.id);
+    services::ui::clear_plugin_scroll(app, &half.id);
+    opencode_ui::themes::unregister_plugin(&half.id);
+    if app.settings.theme.starts_with(&format!("{}:", half.id)) {
+        opencode_ui::themes::set_active(opencode_ui::themes::DEFAULT);
+    }
     if app.plugins.dialog.as_ref().is_some_and(|d| d.plugin == half.id) {
         app.plugins.dialog = None;
         opencode_kernel::AppOverlays::on_overlay_closed(app, "plugin.dialog");
     }
+    cx::cancel_plugin_requests(app, &half.id, false);
+    crate::plugin_host::ui::prompt_dialog::cancel_plugin(app, &half.id, None);
 }
 
 /// Reloads plugin `i` from its files now (`prepared`, when the watcher compiled them), keeping
@@ -262,7 +334,7 @@ pub fn reload(app: &mut App, i: usize, prepared: Option<hot::Prepared>) {
     let outcome = match result {
         Ok(report) => {
             half.adopt(vm);
-            finish_adopted(app, i, vm);
+            finish_adopted(app, i, vm, None);
             console::reloaded(&id, report);
             Ok(())
         }
@@ -275,13 +347,27 @@ pub fn reload(app: &mut App, i: usize, prepared: Option<hot::Prepared>) {
 }
 
 /// Completes host-side cleanup after `half.adopt(vm)` installed a new VM's contributions.
-fn finish_adopted(app: &mut App, i: usize, vm: Option<u64>) {
+fn finish_adopted(app: &mut App, i: usize, vm: Option<u64>, tx: Option<&mut Tx>) {
     let id = app.plugins.list[i].manifest.id.clone();
     let half = app.plugins.list[i].half.clone();
     services::reap(&half, vm);
+    app.plugins.shared.images.borrow_mut().reap_vm(&id, vm);
+    app.plugins.shared.videos.borrow_mut().reap_vm(&id, vm);
+    app.plugins.shared.audio.borrow_mut().reap_vm(&id, vm);
+    services::notifications::reap_window(app, &id, vm);
     services::store::withdraw_owner(&id, plugin::Kind::Window, vm);
     services::browser_contract::revoke_half(&half.token, vm);
+    crate::plugin_host::native::embeds::reap_plugin(app, &id, vm);
+    crate::plugin_host::aux_windows::reap_plugin(app, &id, vm);
+    crate::plugin_host::services::composer_state::reap_plugin(app, &id, vm);
+    crate::plugin_host::native::custom_diff::reap_plugin(app, &id, vm);
+    crate::plugin_host::ui::virtual_list::clear_plugin(app, &id);
     app.plugins.clear_model_badges(&id, vm);
+    crate::plugin_host::ui::tooltip::clear_plugin(app, &id);
+    crate::plugin_host::ui::dnd::clear_plugin(app, &id);
+    crate::plugin_host::ui::split_pane::clear_plugin(app, &id);
+    cx::cancel_plugin_requests(app, &half.id, true);
+    crate::plugin_host::ui::prompt_dialog::cancel_plugin(app, &half.id, tx);
     if app.plugins.dialog.as_ref().is_some_and(|d| {
         *d.plugin == *id && !half.contribs.borrow().dialogs.iter().any(|c| c.spec.id == d.id)
     }) {
@@ -294,7 +380,7 @@ fn finish_adopted(app: &mut App, i: usize, vm: Option<u64>) {
 /// runs inside `ScriptOptions::around` instead of `lifecycle::reload`. Without this adoption,
 /// `half.contribs` keeps the previous VM's `mlua::Function` handles and the next render passes
 /// the new VM's values into them, panicking inside `mlua`.
-pub(super) fn adopt_card_reload(app: &mut App, half: &std::rc::Rc<plugin::Half>, tx: Option<&mut Tx>) {
+pub(super) fn adopt_card_reload(app: &mut App, half: &std::rc::Rc<plugin::Half>, mut tx: Option<&mut Tx>) {
     let Some(i) = app.plugins.list.iter().position(|p| std::rc::Rc::ptr_eq(&p.half, half)) else {
         half.made.borrow_mut().take();
         return;
@@ -303,7 +389,7 @@ pub(super) fn adopt_card_reload(app: &mut App, half: &std::rc::Rc<plugin::Half>,
     if !half.adopt(vm) {
         return;
     }
-    finish_adopted(app, i, vm);
+    finish_adopted(app, i, vm, tx.as_deref_mut());
     bump();
     rune::Tracked::touch(&app.plugins);
     crate::plugin_host::contrib::sync(app);
@@ -341,8 +427,17 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
     #[cfg(feature = "alloc-sites")]
     super::memory::publish_vms(app);
     project_request::poll(app, tx);
-    // Images that landed or settled: the surfaces that drew them read them again.
+    // Images, videos, and audio clips that landed or settled: dependent surfaces read them again.
     changed |= app.plugins.shared.images.borrow_mut().poll();
+    changed |= app.plugins.shared.videos.borrow_mut().poll();
+    changed |= app.plugins.shared.audio.borrow_mut().poll();
+    let audio_levels = app.plugins.shared.audio.borrow_mut().take_level_updates();
+    let video_changes = app.plugins.shared.videos.borrow_mut().take_changed();
+    changed |= crate::plugin_host::ui::tooltip::poll(app, tx);
+    changed |= crate::plugin_host::native::embeds::poll(app, tx);
+    let embed_messages = crate::plugin_host::native::embeds::take_messages(app);
+    changed |= crate::plugin_host::services::timeline::poll(app, tx);
+    changed |= crate::plugin_host::services::composer_state::poll_route(app);
     // A flyout row's aim came due: the row under the resting pointer takes over.
     if let Overlay::Popover { flyout, .. } = &app.plugins.overlay
         && let Some((attempt, due)) = flyout.due()
@@ -380,32 +475,80 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
         for (signal, args) in services::process::drain(&half, vm) {
             ran |= fire_value(app, i, signal, args);
         }
+        let (watch_events, watch_more) = services::workspace::drain(&half, vm);
+        for (signal, args) in watch_events {
+            ran |= fire_value(app, i, signal, args);
+        }
+        let (ws_events, ws_more) = services::websocket::drain(&half, vm);
+        for (signal, payload) in ws_events {
+            ran |= fire_ws(app, i, signal, payload);
+        }
+        if (watch_more || ws_more) && let Some(w) = &app.plugins.waker {
+            w();
+        }
         // Taken only when there is some: a write to the host rebuilds every region showing it.
         let caught = if app.plugins.dormant.catch_up.contains_key(&*half.id) {
             app.plugins.dormant.catch_up.remove(&*half.id).unwrap_or_default()
         } else {
             Vec::new()
         };
-        for (ty, data) in caught.iter().chain(&events) {
+        let active_srv = (!caught.is_empty() || !events.is_empty())
+            .then(|| services::session::server_id(crate::servers::runtime::active(app)));
+        for (srv, ty, data) in caught.iter().chain(&events) {
             let listeners: Vec<mlua::Value> = half
                 .events
                 .borrow()
                 .iter()
-                .filter(|(v, prefix, _)| *v == vm && ty.starts_with(prefix.as_str()))
-                .map(|(_, _, s)| s.clone())
+                .filter(|(v, prefix, server, _)| {
+                    *v == vm
+                        && ty.starts_with(prefix.as_str())
+                        && match server.as_deref() {
+                            Some("*") => true,
+                            Some(f) => f == srv,
+                            None => active_srv.as_deref() == Some(srv.as_str()),
+                        }
+                })
+                .map(|(_, _, _, s)| s.clone())
                 .collect();
             for signal in listeners {
                 let event = services::map([
                     ("type", Data::String(ty.clone())),
                     ("data", services::json_to_data(data)),
-                    ("serverId", Data::String(app.server_key().unwrap_or_else(|| "local".into()))),
+                    ("serverId", Data::String(srv.clone())),
                 ]);
                 ran |= fire_value(app, i, signal, Data::List(vec![event]));
             }
         }
-        if fresh || changed || delivered || ran {
+        for (plugin_id, handle_id) in &video_changes {
+            if *plugin_id == *half.id {
+                ran |= fire_named(app, i, "Video.Changed", Data::Integer(i64::from(*handle_id)));
+            }
+        }
+        for lv in &audio_levels {
+            if lv.plugin == *half.id && lv.vm == Some(vm) {
+                ran |= fire_named(app, i, &format!("Audio.Capture.{}.Level", lv.capture_id), Data::Number(lv.level));
+            }
+        }
+        for (plugin_id, msg_vm, embed_id, payload) in &embed_messages {
+            if *plugin_id == half.id && *msg_vm == Some(vm) {
+                ran |= fire_named(
+                    app,
+                    i,
+                    "Embeds.Message",
+                    Data::List(vec![Data::String(embed_id.clone()), payload.clone()]),
+                );
+            }
+        }
+        let cur_closed_seq = services::app_meta::host_window_closed_seq();
+        let cur_removed_seq = services::app_meta::workspace_removed_seq();
+        let broadcast_pending =
+            half.host_window_closed_seq.get() != cur_closed_seq || half.workspace_removed_seq.get() != cur_removed_seq;
+        if fresh || changed || delivered || ran || broadcast_pending {
             ran |= services::fire_watched(app, i, vm);
         }
+        // Always advance watermarks even for unsubscribed plugins so broadcast_pending never spins.
+        half.host_window_closed_seq.set(cur_closed_seq);
+        half.workspace_removed_seq.set(cur_removed_seq);
         let p = &app.plugins.list[i];
         let Some(script) = p.script() else { continue };
         ran |= cx::enter(app, || script.poll(now, tx));
@@ -413,6 +556,7 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
         changed |= half.epoch.get() != before || (!half.owns_redraw && ran);
     }
     requests::carry_out(app, tx);
+    changed |= crate::plugin_host::aux_windows::sync_renders(app, tx);
     changed |= entry_epoch != epoch();
     // What a plugin shows lives in its VM, which `Tracked` can't see: a poll that changed what
     // plugins draw marks the host written, so the regions that show plugin surfaces build again.
@@ -444,6 +588,25 @@ fn fire_value(app: &App, i: usize, signal: mlua::Value, args: Data) -> bool {
             values.extend(items);
         }
         script.spawn_fn(&fire, values, None).is_ok()
+    })
+}
+
+/// Fires a WebSocket signal on plugin `i`, converting binary frames directly into Luau `buffer`.
+fn fire_ws(app: &App, i: usize, signal: mlua::Value, payload: opencode_plugin_runtime::websocket::WsPayload) -> bool {
+    let p = &app.plugins.list[i];
+    let (Some(script), Some(vm)) = (p.script(), p.script().and_then(Script::vm_id)) else { return false };
+    let Some(fire) = p.half.fire.borrow().get(&vm).cloned() else { return false };
+    cx::enter(app, || {
+        let converted = script.with_lua(|lua| {
+            let mut values = mlua::MultiValue::new();
+            values.push_back(signal.clone());
+            values.extend(payload.into_lua_args(lua)?);
+            Ok::<_, mlua::Error>(values)
+        });
+        match converted {
+            Some(Ok(values)) => script.spawn_fn(&fire, values, None).is_ok(),
+            _ => false,
+        }
     })
 }
 

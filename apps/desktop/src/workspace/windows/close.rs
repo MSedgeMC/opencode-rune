@@ -76,7 +76,14 @@ impl App {
                 Some(app) => {
                     self.window.hidden = true;
                     self.window.focused = false;
+                    if crate::plugin_host::services::app_meta::step_visibility(
+                        self,
+                        crate::plugin_host::services::app_meta::VisibilityEvent::Hidden(true),
+                    ) {
+                        crate::plugin_host::bump();
+                    }
                     super::set_focused(&self.window.id, false);
+                    crate::plugin_host::aux_windows::hide_all(self);
                     self.sync_visible_browser_tabs();
                     app.hide();
                 }
@@ -97,7 +104,14 @@ impl App {
             Some(app) if cfg!(target_os = "macos") && !rune::quitting() => {
                 self.window.hidden = true;
                 self.window.focused = false;
+                if crate::plugin_host::services::app_meta::step_visibility(
+                    self,
+                    crate::plugin_host::services::app_meta::VisibilityEvent::Hidden(true),
+                ) {
+                    crate::plugin_host::bump();
+                }
                 super::set_focused(&self.window.id, false);
+                crate::plugin_host::aux_windows::hide_all(self);
                 self.sync_visible_browser_tabs();
                 app.hide();
             }
@@ -109,13 +123,20 @@ impl App {
         if !std::mem::take(&mut self.window.hidden) {
             return false;
         }
+        if crate::plugin_host::services::app_meta::step_visibility(
+            self,
+            crate::plugin_host::services::app_meta::VisibilityEvent::Hidden(false),
+        ) {
+            crate::plugin_host::bump();
+        }
         if let Some(app) = self.app_handle() {
             app.open();
         }
+        crate::plugin_host::aux_windows::show_all(self);
         true
     }
 
-    fn app_handle(&self) -> Option<rune::AppHandle<App>> {
+    pub(crate) fn app_handle(&self) -> Option<rune::AppHandle<App>> {
         let id = &self.window.id;
         OPEN.with(|o| o.borrow().iter().find(|w| &w.id == id).map(|w| w.app.clone()))
     }

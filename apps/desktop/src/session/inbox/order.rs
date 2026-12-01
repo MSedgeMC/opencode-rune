@@ -69,12 +69,14 @@ pub struct Order {
     /// Recent has more than it shows shut.
     pub more: bool,
     /// The open session's place in `rows`, in Recent or Archived: a fold that hides it (Recent
-    /// shut shows its pins and its first [`RECENT_LIMIT`], Archived shut none) shows it as the
-    /// current row.
+    /// shut shows its pins and its first [`RECENT_LIMIT`]) shows it as the current row.
     pub open: Option<usize>,
     /// The selected working session's place in `rows`, if any: kept visible in the collapsed
     /// Working section so the open session never drops out of the list (`opencode#66500`).
     pub selected_working: Option<usize>,
+    /// The selected archived session's place in `rows`, if any: kept visible in the collapsed
+    /// Archived section instead of lifting it to the top (`packages/app/src/shell/titlebar/inbox.tsx:188-196`, `opencode#67280`).
+    pub selected_archived: Option<usize>,
     /// Which reading this is: a new one has a new number.
     pub generation: u64,
 }
@@ -91,7 +93,8 @@ impl Order {
             Group::Recent if !folds.recent => range.take(self.pinned + RECENT_LIMIT).collect(),
             // Collapsed Working still shows the selected session (`inbox.tsx:176-184`, `opencode#66500`).
             Group::Working if !folds.working => self.selected_working.into_iter().collect(),
-            Group::Archived if !folds.archived => Vec::new(),
+            // Collapsed Archived still shows the selected session (`inbox.tsx:188-196`, `opencode#67280`).
+            Group::Archived if !folds.archived => self.selected_archived.into_iter().collect(),
             Group::Current => {
                 let folded = |at: &usize| !self.shows(Group::Recent, folds).contains(at) && !self.shows(Group::Archived, folds).contains(at);
                 range.chain(self.open.filter(folded)).collect()
@@ -122,8 +125,13 @@ impl Order {
             .iter()
             .position(|e| app.inbox_selected(e))
             .map(|k| groups[Group::Working as usize].start + k);
+        let selected_archived = sections
+            .archived
+            .iter()
+            .position(|e| app.inbox_selected(e))
+            .map(|k| groups[Group::Archived as usize].start + k);
         GENERATION.set(GENERATION.get() + 1);
-        Order { rows, groups, pinned: sections.pinned, more: sections.more, open, selected_working, generation: GENERATION.get() }
+        Order { rows, groups, pinned: sections.pinned, more: sections.more, open, selected_working, selected_archived, generation: GENERATION.get() }
     }
 }
 
@@ -202,13 +210,13 @@ impl App {
     /// if the removed session is currently open, opens its inbox successor before dropping its tab
     /// (`packages/app/src/shell/tabs/tabs.tsx:739-810`, `inbox.tsx:226-248`, `opencode#66558`).
     /// Returns `true` when this handler took over navigation for the removed session.
-    pub(crate) fn on_server_inbox_removed(&mut self, server: &ServerKey, id: &str, archived: bool, tx: &mut rune::Tx) -> bool {
+    pub(crate) fn on_server_inbox_removed(&mut self, server: &ServerKey, id: &str, deleted: &[String], archived: bool, tx: &mut rune::Tx) -> bool {
         if self.tab_layout() != crate::layout_state::TabLayout::Inbox {
             return false;
         }
         let open_gone = matches!(
             &*self.route,
-            crate::Route::Session { id: open, server: on } if on == server && (open == id || self.root_of(open) == id)
+            crate::Route::Session { id: open, server: on } if on == server && (open == id || deleted.iter().any(|d| d == open) || self.root_of(open) == id)
         );
         let tab = self.tabs.iter().find(|t| t.is(server, id) && !t.is_draft()).map(crate::tabs::Tab::uid);
         if !open_gone {
@@ -217,8 +225,9 @@ impl App {
             }
             return false;
         }
-        let gone = [id.to_owned()];
-        if let Some(next) = self.pick_inbox_successor(server, &gone) {
+        let single = [id.to_owned()];
+        let gone = if deleted.is_empty() { &single[..] } else { deleted };
+        if let Some(next) = self.pick_inbox_successor(server, gone) {
             self.open_inbox_session(&next, tx);
             if let Some(uid) = tab {
                 self.close_tab(&uid, tx);
@@ -275,6 +284,7 @@ impl App {
         )
             .hash(&mut h);
         self.kernel.slots.version(&crate::tabs::pins::PINS).hash(&mut h);
+        self.kernel.slots.get(&crate::restore::RESTORE).inbox_server_cutoffs.hash(&mut h);
         crate::servers::runtime::active(self).hash(&mut h);
         crate::servers::runtime::version().hash(&mut h);
         let inbox = &*self.sidebar_inbox;

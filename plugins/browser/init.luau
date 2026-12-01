@@ -214,6 +214,19 @@ return plugin.defineWindow(function(ctx)
         syncingEditor = false
     end
 
+    -- Select the whole address backward (`anchor = #text, focus = 0`) so Rune's single-line
+    -- horizontal scroll keeps the caret at byte 0 and shows the beginning of a long URL.
+    local function selectAllAddress()
+        local text = editor:Text()
+        if text == "" then
+            editor:SelectAll()
+            return
+        end
+        syncingEditor = true
+        editor:SetSelection(#text, 0)
+        syncingEditor = false
+    end
+
     local function editingNewTab(): boolean
         local e = state.edit
         return e.status == "editing" and e.tab == address.NEW_TAB_ID
@@ -241,7 +254,7 @@ return plugin.defineWindow(function(ctx)
         local bAny = Browser :: any
         for _, effect in effects do
             if effect.type == "select" then
-                editor:SelectAll()
+                selectAllAddress()
             elseif effect.type == "select-completion" then
                 local editId, editEp = editingEpoch()
                 if editId and editEp and type(bAny.SetAddressSelection) == "function" then
@@ -333,7 +346,7 @@ return plugin.defineWindow(function(ctx)
         end
         editor:Focus()
         if already then
-            editor:SelectAll()
+            selectAllAddress()
         end
         run(effects)
         refresh()
@@ -350,7 +363,7 @@ return plugin.defineWindow(function(ctx)
         end
         editor:Focus()
         if already then
-            editor:SelectAll()
+            selectAllAddress()
         end
         run(effects)
         refresh()
@@ -1387,6 +1400,8 @@ return plugin.defineWindow(function(ctx)
         end,
     })
 
+    -- Pane-scoped commands (`packages/gui-plugins/src/browser/renderer.tsx`, `scope: "#browser-panel"`):
+    -- only offered while a browser tab has focus so chords like `mod+shift+c` stay the terminal's copy outside the pane.
     local function scoped(id: string, bind: string, hidden: boolean, title: string, handler: (tab: BrowserTab) -> boolean, follows: string?)
         ctx:AddCommand({
             id = id,
@@ -1397,6 +1412,9 @@ return plugin.defineWindow(function(ctx)
             hidden = hidden,
             editable = true,
             requiresSession = true,
+            enabled = function()
+                return Browser:Focused() ~= nil
+            end,
             run = function()
                 local tab = Browser:Focused()
                 if tab == nil or not handler(tab) then
@@ -1521,7 +1539,7 @@ return plugin.defineWindow(function(ctx)
             local sid = props.sessionId
             local pane = props.pane
             local width = props.width or 480
-            return panel.newTabRecent(env, view, width, function(url: string)
+            return panel.newTabRecent(env, view, sid, width, function(url: string)
                 openFromNewTab(sid, pane, url)
             end)
         end,

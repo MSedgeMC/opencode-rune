@@ -1,4 +1,4 @@
-# OpenCode plugin API reference (contract 1.13)
+# OpenCode plugin API reference (contract 1.15)
 
 > Generated from crates/opencode-plugin-spec/contract.json by `cargo run -p opencode-plugin-spec -- --write`. Do not edit. For a walkthrough, read [Writing a plugin](writing-a-plugin.md).
 
@@ -6,7 +6,7 @@ Contents: [Versioning](#versioning) · [Modules and globals](#modules-and-global
 
 ## Versioning
 
-Contract versions are `MAJOR.MINOR`. This is contract `1.13`.
+Contract versions are `MAJOR.MINOR`. This is contract `1.15`.
 
 - A plugin names the contract it targets in plugin.toml: `contract = "1.0"`.
 - Minor versions (1.1, 1.2, …) only add: new optional properties on `ui.*` nodes and specs, new semantic tokens (each with a 1.0 fallback token), new services, methods, signals, contribution kinds and enum values. A plugin that targets 1.0 runs unchanged on every 1.x host.
@@ -68,7 +68,7 @@ What a plugin half's setup function receives.
 | `CreateSignal` | `<T...>() -> ScriptSignal<T...>` | A signal this plugin fires itself. |
 | `CreateEditor` | `(initial: string?) -> Editor` | A host-owned text field's content. The n-th editor a setup creates is the same field after a hot reload. |
 | `BindHotState` | `(save: () -> any, load: (state: any) -> ()) -> ()` | Carries plain data across a hot reload: the host calls `save` on the old code and `load` on the new. |
-| `GetService` | `(name) -> <Name>Service` | One of: [`Sessions`](#sessions), [`Models`](#models), [`Server`](#server), [`Servers`](#servers), [`Http`](#http), [`Process`](#process), [`Store`](#store), [`Contracts`](#contracts), [`Console`](#console), [`Toast`](#toast), [`Popover`](#popover), [`Dialog`](#dialog), [`Menu`](#menu), [`Layout`](#layout), [`Links`](#links), [`Commands`](#commands), [`Theme`](#theme), [`App`](#app), [`System`](#system), [`Notifications`](#notifications), [`Workspace`](#workspace), [`Diff`](#diff), [`Terminal`](#terminal), [`Browser`](#browser), [`Composer`](#composer), [`Office`](#office), [`Updater`](#updater), [`Diagnostics`](#diagnostics), [`Power`](#power), [`Qr`](#qr), [`Images`](#images), [`I18n`](#i18n). |
+| `GetService` | `(name) -> <Name>Service` | One of: [`Sessions`](#sessions), [`Models`](#models), [`Server`](#server), [`Servers`](#servers), [`Http`](#http), [`Process`](#process), [`Store`](#store), [`Contracts`](#contracts), [`Console`](#console), [`Toast`](#toast), [`Popover`](#popover), [`Dialog`](#dialog), [`Tabs`](#tabs), [`Menu`](#menu), [`Layout`](#layout), [`Links`](#links), [`Commands`](#commands), [`Theme`](#theme), [`App`](#app), [`System`](#system), [`Notifications`](#notifications), [`Workspace`](#workspace), [`Diff`](#diff), [`Terminal`](#terminal), [`Browser`](#browser), [`Composer`](#composer), [`Office`](#office), [`Updater`](#updater), [`Diagnostics`](#diagnostics), [`Power`](#power), [`Qr`](#qr), [`Images`](#images), [`Video`](#video), [`Audio`](#audio), [`I18n`](#i18n), [`WebSocket`](#websocket), [`Plugins`](#plugins), [`Embeds`](#embeds), [`Windows`](#windows), [`Timeline`](#timeline), [`Comments`](#comments), [`Secrets`](#secrets). |
 | `AddCommand` | `(spec: CommandSpec) -> Contribution` | Adds a command to the palette, its keybind and its slash command. |
 | `AddPanel` | `(spec: PanelSpec) -> Contribution` | Adds a panel: tabs in the session's side region. |
 | `AddSetting` | `(spec: SettingSpec) -> Contribution` | Adds a row to Settings › Plugins. |
@@ -86,7 +86,8 @@ What a plugin half's setup function receives.
 | `AddDialog` | `(spec: DialogSpec) -> Contribution` | Adds a modal dialog, opened with `Dialog:Open`. |
 | `AddPopover` | `(spec: PopoverSpec) -> Contribution` | Adds popover content, opened with `Popover:Open` or `ui.flyoutRow`. |
 | `AddMcpTool` | `(spec: McpToolSpec) -> Contribution` | Adds a tool to the app's client MCP server. |
-| `Disposing` | `Signal<()>` | Fires as the half goes away: the plugin turns off, reloads, or its window closes. The host disconnects every connection afterwards. |
+| `AddWindow` | `(spec: WindowSpec) -> Contribution` | Adds a floating or auxiliary Rune window, opened and managed through the `Windows` service. |
+| `Disposing` | `Signal<DisposeReason>` | Fires as the half goes away with the reason (`"quit"`, `"reload"`, `"disable"`, or `"window-close"`). Existing 0-argument listeners ignore the argument. The host disconnects every connection afterwards. |
 | `FocusChanged` | `Signal<boolean>` | Fires as the window gains or loses focus. |
 
 ### `AppContext`
@@ -98,11 +99,11 @@ What a plugin half's setup function receives.
 | `contract` | `string` | The contract version the host implements, such as `"1.0"`. |
 | `CreateSignal` | `<T...>() -> ScriptSignal<T...>` | A signal this plugin fires itself. |
 | `BindHotState` | `(save: () -> any, load: (state: any) -> ()) -> ()` | Carries plain data across a hot reload: the host calls `save` on the old code and `load` on the new. |
-| `GetService` | `(name) -> <Name>Service` | One of: [`Sessions`](#sessions), [`Models`](#models), [`Server`](#server), [`Servers`](#servers), [`Http`](#http), [`Process`](#process), [`Store`](#store), [`Contracts`](#contracts), [`Console`](#console), [`Toast`](#toast), [`Theme`](#theme), [`App`](#app), [`System`](#system), [`Notifications`](#notifications), [`Workspace`](#workspace), [`Terminal`](#terminal), [`Updater`](#updater), [`Diagnostics`](#diagnostics), [`Power`](#power), [`Qr`](#qr), [`Askpass`](#askpass), [`I18n`](#i18n). |
+| `GetService` | `(name) -> <Name>Service` | One of: [`Sessions`](#sessions), [`Models`](#models), [`Server`](#server), [`Servers`](#servers), [`Http`](#http), [`Process`](#process), [`Store`](#store), [`Contracts`](#contracts), [`Console`](#console), [`Toast`](#toast), [`Theme`](#theme), [`App`](#app), [`System`](#system), [`Notifications`](#notifications), [`Workspace`](#workspace), [`Terminal`](#terminal), [`Updater`](#updater), [`Diagnostics`](#diagnostics), [`Power`](#power), [`Qr`](#qr), [`Askpass`](#askpass), [`I18n`](#i18n), [`WebSocket`](#websocket), [`Plugins`](#plugins), [`Secrets`](#secrets). |
 | `AddMenubarItem` | `(spec: MenubarItemSpec) -> Contribution` | Adds an item to the app menu bar. |
 | `AddServerSource` | `(spec: ServerSourceSpec) -> ServerSource` | Adds a source of servers. Add it in the app half so every window shares one list. |
 | `AddMcpTool` | `(spec: McpToolSpec) -> Contribution` | Adds a tool to the app's client MCP server. |
-| `Disposing` | `Signal<()>` | Fires as the half goes away: the plugin turns off, reloads, or its window closes. The host disconnects every connection afterwards. |
+| `Disposing` | `Signal<DisposeReason>` | Fires as the half goes away with the reason (`"quit"`, `"reload"`, `"disable"`, or `"window-close"`). Existing 0-argument listeners ignore the argument. The host disconnects every connection afterwards. |
 
 ## Contributions
 
@@ -128,6 +129,7 @@ Every `Add*` method returns a handle the host withdraws with the plugin half. Ca
 | `dialog` | `AddDialog` | window | [`DialogSpec`](#dialogspec) | — |
 | `popover` | `AddPopover` | window | [`PopoverSpec`](#popoverspec) | — |
 | `mcpTool` | `AddMcpTool` | window, app | [`McpToolSpec`](#mcptoolspec) | McpTool |
+| `window` | `AddWindow` | window | [`WindowSpec`](#windowspec) | — Since 1.14. |
 
 ## Services
 
@@ -139,7 +141,8 @@ The sessions the app holds. Halves: window, app.
 
 | Member | Type | Description |
 |---|---|---|
-| `:Get` | `(sessionId: string) -> Session?` | A session by id. |
+| `:Get` | `(sessionId: string, server: string?) -> Session?` | A session by id. Since 1.14, pass `server` (`ServerInfo.key`, `local` for the app's own server) to read from another connected server. |
+| `:List` | `(options: SessionListOptions?) -> { Session }` | Known sessions, optionally filtered by server (`*` for all connected servers) and directory. Since 1.14. |
 | `:Routed` | `() -> Session?` | The session this window shows. Always nil in the app half. |
 | `:Open` | `() -> { Session }` | The sessions of open tabs. |
 | `.Changed` | `Signal<Session>` | Fires with a session after it changes. |
@@ -154,6 +157,7 @@ The server's model catalog. Halves: window, app.
 | `:Get` | `(providerId: string, modelId: string) -> ModelInfo` | How the catalog names a model. |
 | `:List` | `() -> { ModelEntry }` | Every model currently in the host's catalog. Since 1.5. |
 | `:SetBadges` | `(badges: { ModelBadge }) -> ()` | Replaces this plugin's inline model-picker badges. Pass an empty list to clear them. Window halves only. Since 1.5. |
+| `:SetGoUsage` | `(go: GoUsage?) -> ()` | Replaces this plugin's OpenCode Go usage meter in the model picker header. Pass nil to clear it. Window halves only. Since 1.15. |
 | `.Changed` | `Signal<()>` | Fires when the catalog changes. |
 
 ### Server
@@ -162,15 +166,17 @@ The OpenCode server this window works with: the server of the session or draft i
 
 | Member | Type | Description |
 |---|---|---|
-| `:RequestAsync` | `(method: HttpMethod, path: string, body: any?) -> ServerResponse` | Sends a request with a JSON body, off the UI thread. Yields. |
-| `:Resource` | `(path: string, version: MemoVersion, items: boolean?) -> Resource` | A GET of `path`, cached until `version` changes. Safe in a render: it never yields, and the window redraws when the answer lands. With `items`, a list's answer comes split into `items` off the UI thread instead of decoded into `json`. |
+| `:RequestAsync` | `(method: HttpMethod, path: string, body: any?, options: ServerRequestOptions?) -> ServerResponse` | Sends a request with a JSON body, off the UI thread. Pass `options.server` to target any connected server. Yields. |
+| `:Resource` | `(path: string, version: MemoVersion, items: boolean?, options: ServerResourceOptions?) -> Resource` | A GET of `path`, cached until `version` changes. Safe in a render: it never yields, and the window redraws when the answer lands. With `items`, a list's answer comes split into `items` off the UI thread instead of decoded into `json`. Since 1.14, pass `options` (or an options table as the 3rd argument) with `server` to target any connected server. |
 | `:Invalidate` | `(prefix: string) -> ()` | Drops this plugin's cached reads whose path starts with `prefix`. |
-| `:OnEvent` | `(prefix: string) -> Signal<ServerEvent>` | A signal for the server's events whose type starts with `prefix`. |
+| `:OnEvent` | `(prefix: string, options: ServerEventOptions?) -> Signal<ServerEvent>` | A signal for server events whose type starts with `prefix`. Fires for the window's active server by default; since 1.14, pass `options.server` for a specific connected server or `*` for all connected servers. |
 | `:EncodeUri` | `(text: string) -> string` | Percent-encodes text for a path or query. |
 | `:Version` | `() -> string?` | The version it reported. |
 | `:IsLocal` | `() -> boolean` | It runs on this machine. |
 | `:IsLive` | `() -> boolean` | The window works with a live server rather than an offline fixture. Since 1.5. |
 | `:CanWrite` | `() -> boolean` | The app may change things on it. |
+| `:PairAsync` | `(options: ServerRequestOptions?) -> PairingCode?` | Requests a short-lived device pairing code from the server (`POST /api/pair`). Returns nil on failure. Yields. Since 1.15. |
+| `:RpcAsync` | `(rpcId: string, method: string, input: any?, options: ServerRequestOptions?) -> ServerResponse` | Calls a server plugin RPC method (`POST /api/rpc/<rpcId>/<method>`). Yields. Since 1.15. |
 | `.Connected` | `Signal<boolean>` | Fires as its event connection goes up or down. |
 
 ### Servers
@@ -183,6 +189,7 @@ The servers the app lists. Halves: window, app.
 | `:Current` | `() -> string?` | The key of the server this window works with now. |
 | `:Health` | `(key: string) -> ServerHealth?` | A server's latest health check. |
 | `:Connect` | `(key: string) -> ()` | Shows a listed server on Home. Every listed server stays connected, so nothing switches and no tab closes. |
+| `:Endpoint` | `(key: string?) -> ServerEndpointInfo?` | Returns a server's base URL and `sameMachine` flag (defaults to the window's active server, or `local` in the app half). Never exposes credentials. Since 1.15. |
 | `.Changed` | `Signal<()>` | Fires when the list or a server's state changes. |
 
 ### Http
@@ -210,6 +217,7 @@ Values the host saves for this plugin in the app's database. Both halves and eve
 |---|---|---|
 | `:Value` | `<T>(name: string, default: T) -> StoreValue<T>` | A global value. |
 | `:SessionValue` | `<T>(name: string, default: T) -> SessionStoreValue<T>` | A value per session, kept apart for each server. |
+| `:Memory` | `<T>(name: string, initial: T) -> StoreValue<T>` | An ephemeral in-memory value that survives plugin hot reloads, is never written to SQLite, and resets on app restart. Since 1.14. |
 
 ### Contracts
 
@@ -258,13 +266,31 @@ This plugin's popovers. The host places them, moves focus and closes them. Halve
 
 ### Dialog
 
-This plugin's modal dialogs. Halves: window.
+This plugin's modal dialogs and host prompt helpers. Halves: window.
 
 | Member | Type | Description |
 |---|---|---|
 | `:Open` | `(id: string, data: { [string]: any }?) -> ()` | Opens a dialog, closing any other of this plugin's. |
 | `:Close` | `() -> ()` | Closes this plugin's open dialog. |
 | `:IsOpen` | `(id: string) -> boolean` | Whether a dialog is open. |
+| `:AnyOpen` | `() -> boolean` | Whether any modal dialog (host or plugin) is currently open. Since 1.15. |
+| `:ConfirmAsync` | `(opts: DialogConfirmSpec) -> boolean` | Opens a confirmation dialog and yields until the user confirms (true) or cancels/dismisses (false). Yields. Since 1.14. |
+| `:AlertAsync` | `(opts: DialogAlertSpec) -> ()` | Opens an alert dialog and yields until dismissed. Yields. Since 1.14. |
+| `:PromptAsync` | `(opts: DialogPromptSpec) -> string?` | Opens a text prompt dialog and yields until submitted (the entered text) or cancelled (nil). Yields. Since 1.14. |
+| `:SelectAsync` | `(opts: DialogSelectSpec) -> string?` | Opens a selection dialog and yields until an option is chosen (its value) or cancelled (nil). Yields. Since 1.14. |
+
+### Tabs
+
+This window's open session and draft tabs across all connected servers. Halves: window. Since 1.14.
+
+| Member | Type | Description |
+|---|---|---|
+| `:List` | `() -> { TabInfo }` | All open tabs in strip order. Since 1.14. |
+| `:Open` | `(spec: TabOpenSpec) -> string?` | Opens or focuses a session or draft tab on any connected server, returning its tab id or nil. Since 1.14. |
+| `:Focus` | `(tabId: string) -> ()` | Focuses the tab with `tabId`. Since 1.14. |
+| `:Close` | `(tabId: string) -> ()` | Closes the tab with `tabId`. Since 1.14. |
+| `:Move` | `(tabId: string, index: number) -> ()` | Moves the tab with `tabId` to position `index`, from 1. Since 1.14. |
+| `.Changed` | `Signal<()>` | Fires when the tab list, order, titles, or active tab changes. Since 1.14. |
 
 ### Menu
 
@@ -272,7 +298,7 @@ The app's own menus. Halves: window.
 
 | Member | Type | Description |
 |---|---|---|
-| `:OpenAsync` | `(spec: MenuOpenSpec) -> string?` | Opens a menu beside an element and yields until it closes. Returns the picked item's id, or nil. Yields. |
+| `:OpenAsync` | `(spec: MenuOpenSpec) -> string?` | Opens a menu beside an element or at window coordinates (with optional nested submenus) and yields until it closes. Returns the picked item's id, or nil. Yields. |
 
 ### Layout
 
@@ -280,10 +306,16 @@ Panels, settings and drafts in this window. Halves: window.
 
 | Member | Type | Description |
 |---|---|---|
-| `:OpenPanel` | `(panelId: string, options: OpenPanelOptions?) -> ()` | Opens or selects one of this plugin's panels. |
-| `:TogglePanel` | `(panelId: string, options: OpenPanelOptions?) -> ()` | Opens a panel, or closes it when it shows. |
-| `:ClosePanel` | `(panelId: string, options: OpenPanelOptions?) -> ()` | Closes a panel's tab. |
-| `:PanelState` | `(panelId: string, sessionId: string?) -> PanelState` | Where a panel is in a session. Defaults to the routed session. |
+| `:OpenPanel` | `(panelId: string, options: OpenPanelOptions?) -> ()` | Opens or selects one of this plugin's panels, or another plugin's via `<pluginId>:<panelId>`. |
+| `:TogglePanel` | `(panelId: string, options: OpenPanelOptions?) -> ()` | Opens a panel, or closes it when it shows. Accepts own `panelId` or `<pluginId>:<panelId>`. |
+| `:ClosePanel` | `(panelId: string, options: OpenPanelOptions?) -> ()` | Closes a panel's tab. Accepts own `panelId` or `<pluginId>:<panelId>`. |
+| `:HidePanel` | `(panelId: string, options: OpenPanelOptions?) -> ()` | Hides the side or bottom panel region showing `panelId` without closing its tab. Since 1.15. |
+| `:PanelState` | `(panelId: string, sessionId: string?) -> PanelState` | Where a panel is in a session. Defaults to the routed session. Accepts own `panelId` or `<pluginId>:<panelId>`. |
+| `:SideWidth` | `() -> number` | The side panel region's current width in logical points. Since 1.15. |
+| `:ResizeSide` | `(width: number) -> ()` | Resizes the side panel region to `width` in logical points (clamped to valid panel width bounds). Since 1.15. |
+| `:StoredPanels` | `(sessionId: string?) -> { string }` | Lists stored panel tab keys (`<plugin>:<tab>`) for the session. Defaults to the routed session. Since 1.15. |
+| `:ScrollGet` | `(key: string) -> number?` | Returns the in-memory per-window scroll offset stored under `key` (not persisted across app restarts), or nil if unset. Since 1.15. |
+| `:ScrollSet` | `(key: string, offset: number) -> ()` | Stores an in-memory per-window scroll offset `offset` (>= 0) under `key` (not persisted across app restarts). Since 1.15. |
 | `:OpenSettings` | `(pageId: string?) -> ()` | Opens Settings at one of this plugin's pages, or at the top. |
 | `:NewDraft` | `(directory: string, prompt: string?) -> ()` | Opens a new session's draft in a folder, with a prompt typed in. |
 | `:OpenDraft` | `(spec: DraftSpec) -> ()` | Opens a new session's draft in a folder on a listed server, with a prompt typed in. Does nothing while the server is not listed. |
@@ -342,7 +374,19 @@ The running app. Halves: window, app.
 | `:Arg` | `(name: string) -> string?` | The value of command-line option `--name`. |
 | `:LogsDir` | `() -> string?` | The folder the app writes its logs to. |
 | `:DownloadsDir` | `() -> string?` | The folder the app saves downloads to. |
+| `:ReducedMotion` | `() -> boolean` | True when reduced motion is enabled by system preference, app setting, or `--reduced-motion`. Since 1.14. |
+| `:Announce` | `(message: string, politeness: AnnouncePoliteness?) -> ()` | Announces status text to assistive technology / screen readers (`"polite"` by default). Since 1.15. |
 | `.LocaleChanged` | `Signal<string>` | Fires with the new interface language. |
+| `.ReducedMotionChanged` | `Signal<boolean>` | Fires when the effective reduced-motion preference changes. Since 1.14. |
+| `:CliCommand` | `() -> CliCommand?` | Returns the OpenCode CLI command and prefix arguments resolved by the host, or nil when unavailable. Since 1.15. |
+| `:HostWindowCount` | `() -> number` | Number of currently open main host windows. Since 1.15. |
+| `:PluginOptions` | `() -> { [string]: any }` | This plugin's user-configured options table from `opencode.json`, or an empty table when unset. Since 1.15. |
+| `:PluginDataDir` | `() -> string` | Per-plugin persistent data directory (`<data>/plugin-data/<id>`), strictly scoped to this plugin. Since 1.15. |
+| `:TempDir` | `() -> string` | Per-plugin scratch temporary directory, strictly scoped to this plugin and cleaned up on app exit. Since 1.15. |
+| `:SetBadge` | `(count: number?) -> ()` | Sets the app's dock/taskbar badge count, or clears this plugin's badge when nil or <= 0. Safe no-op on unsupported platforms. Since 1.15. |
+| `.BeforeQuit` | `Signal<()>` | Fires in the app half during application shutdown before exit for synchronous cleanup and detached `Process:Spawn({ detached = true })` launches (long async work may not complete before exit). Since 1.15. |
+| `.HostWindowClosed` | `Signal<integer>` | Fires with the remaining open host window count when a main host window closes. Since 1.15. |
+| `.VisibilityChanged` | `Signal<boolean>` | Fires in the window half when the host window hides/minimizes (false) or becomes visible again (true). Since 1.15. |
 
 ### System
 
@@ -351,12 +395,14 @@ The clipboard, the system browser and file manager, and the clock. Halves: windo
 | Member | Type | Description |
 |---|---|---|
 | `:CopyText` | `(text: string) -> ()` | Puts text on the clipboard. |
+| `:ClipboardImageAsync` | `() -> ClipboardImageResult?` | Reads an image from the system clipboard into this plugin's `Images` store, returning its handle and pixel dimensions, or nil when the clipboard has no image. Window half only. Yields. Since 1.14. |
 | `:OpenExternal` | `(url: string) -> ()` | Opens a URL in the system's browser. |
 | `:Reveal` | `(path: string) -> ()` | Shows a path in the system's file manager. |
 | `:Now` | `() -> number` | The wall clock in milliseconds since the Unix epoch. |
 | `:UtcOffset` | `(ms: number) -> number` | The local time zone's offset from UTC in seconds, at that time. |
 | `:FreePort` | `() -> number?` | A TCP port nothing listens on now on the loopback address, for a server or tunnel a plugin starts. Nil when the system has none. |
 | `:RandomId` | `() -> string` | A random version 4 UUID from the system's secure source, for passwords and tokens. |
+| `:OpenPath` | `(path: string) -> boolean` | Opens a file or folder confined to the active workspace, this plugin's data dir, or this plugin's temp dir using the OS default application. Since 1.15. |
 
 ### Notifications
 
@@ -380,17 +426,35 @@ Files in the workspace and the apps that open them. Halves: window, app.
 | `:OpenIn` | `(appId: string, path: string) -> ()` | Opens a path in one of those apps. |
 | `:Relative` | `(path: string, directory: string) -> string?` | A path inside a workspace folder, relative to it with `/` between parts; nil for a path outside it. A relative path stays as it is. |
 | `:OpenFile` | `(sessionId: string, path: string, options: OpenFileOptions?) -> ()` | Opens workspace file `path` in a tab of the session's side region, leaving the keyboard where it was. |
+| `:WriteFileAsync` | `(path: string, content: string \| buffer, opts: WriteFileOptions?) -> WriteFileResult` | Atomically writes text or binary content to a path confined within the active workspace. Yields. Since 1.14. |
+| `:ListDirAsync` | `(path: string?) -> { DirEntry }` | Lists entries in a directory confined within the active workspace (defaults to the workspace root). Yields. Since 1.14. |
+| `:StatAsync` | `(path: string) -> StatResult` | Returns file metadata for a path confined within the active workspace. Yields. Since 1.14. |
+| `:SearchFilesAsync` | `(query: string, opts: SearchFilesOptions?) -> { string }` | Searches files in the active workspace using the host file index. Yields. Since 1.14. |
+| `:PickFileAsync` | `(opts: PickFileOptions?) -> { string }?` | Opens the native file picker and returns chosen path(s), or nil if cancelled. Yields. Since 1.14. |
+| `:PickDirectoryAsync` | `(opts: PickDirectoryOptions?) -> string?` | Opens the native folder picker and returns the chosen directory path, or nil if cancelled. Yields. Since 1.14. |
+| `:WatchPath` | `(path: string) -> WatchHandle` | Watches a file or directory confined within the active workspace for on-disk changes. Since 1.14. |
+| `:CreateDirAsync` | `(path: string, opts: CreateDirOptions?) -> WriteFileResult` | Creates a directory strictly confined within the active local workspace. Yields. Since 1.15. |
+| `:DeleteFileAsync` | `(path: string, opts: DeleteFileOptions?) -> WriteFileResult` | Deletes a file or directory strictly confined within the active local workspace (refuses deleting the workspace root). Yields. Since 1.15. |
+| `:RenameFileAsync` | `(from: string, to: string, opts: RenameFileOptions?) -> WriteFileResult` | Renames or moves a file or directory with both paths strictly confined within the active local workspace. Yields. Since 1.15. |
+| `:ReadBytesAsync` | `(path: string) -> buffer?` | Reads a binary file strictly confined within the active local workspace as a Luau `buffer` (bounded to 32 MiB). Yields. Since 1.15. |
+| `:SaveFileAsAsync` | `(name: string, content: string \| buffer) -> boolean` | Opens the native Save-As dialog to save text or binary content. Returns false if cancelled or failed. Window half only. Yields. Since 1.15. |
 | `.FileChanged` | `Signal<string>` | Fires with a workspace path after it changes on disk. |
+| `.Removed` | `Signal<WorkspaceRemoved>` | Fires when a workspace or project is removed from the sidebar or server. Since 1.15. |
 
 ### Diff
 
-Session changes for `ui.diffView`. Halves: window.
+Session changes for `ui.diffView` and read-only workspace change summaries. Halves: window.
 
 | Member | Type | Description |
 |---|---|---|
 | `:Open` | `(spec: DiffOpenSpec) -> DiffDocument` | Opens a set of changes. |
 | `:Mode` | `() -> DiffMode` | The mode diffs draw in now. A `SetMode` or `ui.diffView` `mode` change lands with a later frame, so what sizes around the diff reads this to change with it. |
 | `:SetMode` | `(mode: DiffMode) -> ()` | Draws every diff in `mode`. |
+| `:Summary` | `(sessionId: string?) -> DiffSummary` | Read-only summary of the active session's (or `sessionId`'s) changed file count, line totals, status, and dirty flag. Since 1.14. |
+| `:Files` | `(sessionId: string?) -> { DiffFile }` | Read-only list of changed files for the active session (or `sessionId`). Since 1.14. |
+| `:FromFiles` | `(files: { CustomDiffFile }) -> DiffDocument` | Creates an in-memory custom `DiffDocument` from before/after file texts for rendering in `ui.diffView`. Since 1.15. |
+| `:FromPatch` | `(patch: string) -> DiffDocument` | Parses a unified diff patch string into an in-memory custom `DiffDocument` for rendering in `ui.diffView`. Since 1.15. |
+| `.Changed` | `Signal<()>` | Fires when the active session's workspace changes, file list, or totals change. Since 1.14. |
 
 ### Terminal
 
@@ -439,6 +503,26 @@ The active session's or draft's composer. Halves: window.
 | `:Model` | `() -> ComposerModel?` | The model currently selected in the composer, when listed in the model catalog. Since 1.5. |
 | `:Picker` | `() -> ComposerPicker?` | Which composer picker overlay is currently open, or nil when none is open. Since 1.5. |
 | `.PickerChanged` | `Signal<ComposerPicker?>` | Fires when a composer picker opens or closes, with the open picker kind or nil. Since 1.5. |
+| `:Text` | `() -> string` | Reads the active session or draft composer's text. Since 1.14. |
+| `:SetText` | `(text: string) -> ()` | Replaces the active composer's text. Since 1.14. |
+| `:InsertText` | `(text: string) -> ()` | Inserts text at the current caret in the active composer. Since 1.14. |
+| `:Focus` | `() -> ()` | Focuses the active composer input. Since 1.14. |
+| `:SetModel` | `(providerId: string, modelId: string, variant: string?) -> ()` | Switches the active composer's selected model and optional variant. Since 1.14. |
+| `:Quotable` | `() -> boolean` | Whether the active composer can currently accept a quote card. Since 1.14. |
+| `:AttachQuote` | `(spec: ComposerQuoteSpec) -> ()` | Attaches a quote card to the active composer. Since 1.14. |
+| `.TextChanged` | `Signal<string>` | Fires with the new text when the active composer's text changes. Since 1.14. |
+| `:SetGhostText` | `(text: string?, opts: GhostTextOptions?) -> ()` | Displays inline ghost text in the active composer without shifting layout height. Auto-clears on text edits and hides during IME composition. Since 1.15. |
+| `:ClearGhostText` | `() -> ()` | Clears this plugin's inline composer ghost text. Since 1.15. |
+| `:Focused` | `() -> boolean` | Whether the active composer input currently holds keyboard focus. Since 1.15. |
+| `:Composing` | `() -> boolean` | Whether the active composer input is currently in an IME composition. Since 1.15. |
+| `.FocusChanged` | `Signal<boolean>` | Fires when the active composer gains or loses keyboard focus. Since 1.15. |
+| `:SetVariant` | `(variant: string?) -> boolean` | Sets the active model's variant (or resets to default when nil/empty), returning false if the variant is unsupported for the active model. Since 1.15. |
+| `:Delivery` | `() -> ComposerDelivery?` | Returns the active composer's current prompt delivery mode (`"send"`, `"steer"`, or `"queue"`), or nil when no composer is active. Since 1.15. |
+| `:AttachFile` | `(spec: ComposerFileAttachmentSpec) -> string?` | Attaches a file or line-range comment card to the active composer, returning its attachment id or nil. Since 1.15. |
+| `:AttachNote` | `(spec: ComposerNoteAttachmentSpec) -> string?` | Attaches a structured note card to the active composer, returning its attachment id or nil. Since 1.15. |
+| `:UpdateAttachment` | `(id: string, patch: ComposerAttachmentPatch) -> boolean` | Updates an existing composer attachment's comment or preview by id. Since 1.15. |
+| `:DetachAttachment` | `(id: string) -> boolean` | Removes a composer attachment by id. Since 1.15. |
+| `:SendAttachment` | `(id: string) -> boolean` | Sends a single composer attachment immediately using the active delivery mode without clearing the draft. Since 1.15. |
 
 ### Office
 
@@ -506,13 +590,50 @@ Images for `ui.image`: loaded from a source or handed over, decoded off the UI t
 
 | Member | Type | Description |
 |---|---|---|
-| `:Load` | `(src: string) -> ImageId` | The image at `src`, loading off the UI thread: an `https:` or `http:` URL, fetched as a browser loads an image (no credentials, 15 s, at most 8 MB); a path from `/`, read from the window's server with its sign-in (`/api/...`); a `data:` URL; or a file of the plugin's own folder by its relative path (`icons/logo.svg`). The same source is the same image, and its state is shared: one that failed fails again at once. `Images:State` says where it stands. |
+| `:Load` | `(src: string, opts: ImageLoadOptions?) -> ImageId` | The image at `src`, loading off the UI thread: an `https:` or `http:` URL, fetched as a browser loads an image (no credentials, 15 s, at most 8 MB); a path from `/`, read from the window's server with its sign-in (`/api/...`); a `data:` URL; or a file of the plugin's own folder by its relative path (`icons/logo.svg`). The same source is the same image, and its state is shared: one that failed fails again at once. `Images:State` says where it stands. Since 1.15, pass `opts.maxSize` to downscale large raster images off the UI thread. |
+| `:LoadWorkspace` | `(path: string, opts: ImageLoadOptions?) -> ImageId?` | Loads a local image file strictly confined within the active workspace directly off disk (optionally downscaled via `opts.maxSize`), or nil if unavailable. Since 1.15. |
 | `:State` | `(image: ImageId) -> ImageState` | Where the image stands. Read in a render, it redraws as the image lands or fails. |
 | `:VideoFailed` | `(src: string) -> boolean` | Whether the `ui.video` playing `src` can't play: its box then shows what's behind it. Read in a render, it redraws when the clip fails; a render memoized with `view:Memo` should put it in the memo's version, as with `Images:State`. |
 | `:FromEncoded` | `(data: buffer \| string) -> ImageId?` | A PNG, JPEG, GIF or WebP image, decoded off the UI thread. Nil when refused. |
 | `:FromSvg` | `(svg: string) -> ImageId?` | An SVG image. |
-| `:FromRgba` | `(pixels: buffer, width: number, height: number) -> ImageId?` | Straight-alpha RGBA8 pixels. |
+| `:FromRgba` | `(pixels: buffer \| string, width: number, height: number) -> ImageId?` | Straight-alpha RGBA8 pixels. |
+| `:CreateSurface` | `(width: number, height: number) -> ImageId?` | Allocates an updatable RGBA8 GPU frame surface for live streaming (`Images:UpdateRgba`). Nil when refused. Since 1.14. |
+| `:UpdateRgba` | `(image: ImageId, pixels: buffer \| string, width: number, height: number) -> boolean` | Updates an existing RGBA image or surface in place without allocating a new ID, uploading the new frame on the next tick. Returns true on success. Since 1.14. |
 | `:Release` | `(image: ImageId) -> ()` | Frees an image once nothing draws it. |
+
+### Video
+
+Native hardware-accelerated video playback controllers for `ui.video`. Handles are released automatically when the plugin disposes or reloads. Halves: window. Since 1.14.
+
+| Member | Type | Description |
+|---|---|---|
+| `:Open` | `(src: string, opts: VideoOpenOptions?) -> VideoId?` | Opens a video from an `http:`/`https:` URL, server path (`/api/...`), plugin-relative file, or workspace-confined file and returns a playback handle, or nil when the per-plugin handle cap is reached. Since 1.14. |
+| `:Play` | `(video: VideoId) -> ()` | Starts or resumes playback. Since 1.14. |
+| `:Pause` | `(video: VideoId) -> ()` | Pauses playback. Since 1.14. |
+| `:Seek` | `(video: VideoId, seconds: number) -> ()` | Seeks playback to `seconds`. Since 1.14. |
+| `:SetMuted` | `(video: VideoId, muted: boolean) -> ()` | Mutes or unmutes audio. Since 1.14. |
+| `:SetVolume` | `(video: VideoId, volume: number) -> ()` | Sets audio gain in `[0, 1]`. Since 1.14. |
+| `:SetLoop` | `(video: VideoId, looping: boolean) -> ()` | Enables or disables end-of-stream looping. Since 1.14. |
+| `:State` | `(video: VideoId) -> VideoState` | Returns the handle's playback state and metadata. Reading it in a render redraws when state or metadata changes. Since 1.14. |
+| `:Release` | `(video: VideoId) -> ()` | Stops and releases a video handle immediately. Since 1.14. |
+| `.Changed` | `Signal<VideoId>` | Fires with the handle ID whenever an open video's playback state or metadata changes. Since 1.14. |
+
+### Audio
+
+Bidirectional audio: clip and in-memory buffer playback, cross-platform system TTS, and supervised microphone capture. Halves: window. Since 1.14.
+
+| Member | Type | Description |
+|---|---|---|
+| `:SpeakAsync` | `(text: string, opts: AudioSpeakOptions?) -> boolean` | Speaks `text` using the OS speech synthesizer (macOS `say`, Windows `System.Speech`, Linux `spd-say`/`espeak-ng`). Cancels any prior utterance. Returns true if speech completed, false if cancelled or unavailable. Yields. Since 1.14. |
+| `:StopSpeaking` | `() -> ()` | Immediately stops any in-progress speech utterance started by this plugin. Since 1.14. |
+| `:VoicesAsync` | `() -> { AudioVoice }` | Lists installed OS text-to-speech voices (empty on web builds). Yields. Since 1.15. |
+| `:PlayFileAsync` | `(src: string, opts: AudioPlayOptions?) -> boolean` | Plays an audio clip from an `http:`/`https:` URL, server path, plugin-relative file, or workspace-confined file until it ends or is stopped. Returns true if playback completed. Yields. Since 1.14. |
+| `:PlayBytesAsync` | `(bytes: buffer \| string, mime: string, opts: AudioPlayOptions?) -> boolean` | Plays in-memory audio bytes (WAV, MP3, OGG, M4A, FLAC, or raw PCM16; up to 32 MiB) without writing to the workspace. Returns true if playback completed. Yields. Since 1.15. |
+| `:Pause` | `() -> ()` | Pauses active audio clip playback started by this plugin. Since 1.15. |
+| `:Resume` | `() -> ()` | Resumes paused audio clip playback started by this plugin. Since 1.15. |
+| `:Stop` | `() -> ()` | Immediately stops any active audio clip playback started by this plugin. Since 1.14. |
+| `:ListInputDevicesAsync` | `() -> { AudioInputDevice }` | Lists available microphone input devices (empty on web builds). Yields. Since 1.15. |
+| `:StartCaptureAsync` | `(opts: AudioCaptureOptions?) -> AudioCaptureHandle?` | Starts supervised microphone capture and returns a capture handle, or nil when unavailable. Yields. Since 1.15. |
 
 ### I18n
 
@@ -532,6 +653,98 @@ The plugin's own messages in the interface language, and numbers, dates and list
 | `:List` | `(items: { string }) -> string` | Items joined as the language's long conjunction: "a, b, and c". |
 | `.Changed` | `Signal<LocaleInfo>` | Fires as the interface language changes. Everything drawn redraws on its own; connect for state you keep. |
 
+### WebSocket
+
+Client WebSocket connections off the UI thread. Halves: window, app. Since 1.14.
+
+| Member | Type | Description |
+|---|---|---|
+| `:Connect` | `(url: string, opts: WsConnectOptions?) -> WebSocketHandle` | Opens a WebSocket connection to a `ws://` or `wss://` URL. Since 1.14. |
+
+### Plugins
+
+Server plugin inventory and package update administration. Halves: window, app. Since 1.14.
+
+| Member | Type | Description |
+|---|---|---|
+| `:ListAsync` | `(dir: string?) -> { ServerPluginInfo }` | Lists plugins loaded by the active server (optionally scoped to `dir`). Returns an empty list if unsupported, offline, or failed. Yields. Since 1.14. |
+| `:CheckUpdatesAsync` | `(target: string?) -> { ServerPluginInfo }` | Checks one or all package plugins for available updates. Returns an empty list if unsupported, offline, or failed. Yields. Since 1.14. |
+| `:UpdateAsync` | `(targets: { string }) -> boolean` | Installs updates for the given package targets and reloads affected locations. Returns false when `targets` is empty, unsupported, offline, or failed. Yields. Since 1.14. |
+
+### Embeds
+
+Isolated live web surfaces owned by this plugin (parity with Desktop's `ctx.embeds.View`). Each embed runs in a private context with no access to user cookies, history, extensions or workspace files, and is closed automatically on plugin dispose or reload. Halves: window. Since 1.14.
+
+| Member | Type | Description |
+|---|---|---|
+| `:Available` | `() -> boolean` | Whether the host's web embed engine is available on this build and platform. |
+| `:CreateAsync` | `(opts: EmbedCreateOptions?) -> string` | Creates an isolated embedded web surface and returns its opaque embed id. Yields. |
+| `:Navigate` | `(id: string, url: string) -> ()` | Navigates embed `id` to `url` after enforcing URL policy (`https://`, loopback `http://`, `about:blank`, or `data:text/html`). |
+| `:Reload` | `(id: string) -> ()` | Reloads embed `id`. |
+| `:Back` | `(id: string) -> ()` | Navigates embed `id` back in its own history. |
+| `:Forward` | `(id: string) -> ()` | Navigates embed `id` forward in its own history. |
+| `:Close` | `(id: string) -> ()` | Closes embed `id` and frees its backing web surface. |
+| `:State` | `(id: string) -> EmbedState` | Current status, URL, title, loading, history and error state of embed `id`. |
+| `:EvalAsync` | `(id: string, js: string) -> any` | Evaluates JavaScript inside this plugin's own embed `id` and returns the JSON-serializable result. Yields. |
+| `:InsertCss` | `(id: string, css: string) -> string?` | Injects a scoped stylesheet into this plugin's own embed `id` and returns an opaque `cssKey` for `RemoveCss` (or nil if unavailable). Since 1.15. |
+| `:RemoveCss` | `(id: string, cssKey: string) -> ()` | Removes a previously injected stylesheet identified by `cssKey` from embed `id`. Since 1.15. |
+| `:PostMessage` | `(id: string, payload: any) -> boolean` | Dispatches a JSON-serializable message into this plugin's own embed `id` as an `opencode:message` CustomEvent. Since 1.15. |
+| `:CaptureAsync` | `(id: string) -> ImageId?` | Captures a screenshot of this plugin's own embed `id` into the plugin's `Images` store and returns its `ImageId`, or nil if unavailable. Yields. Since 1.15. |
+| `.Changed` | `Signal<string>` | Fires with an embed's id when its status, URL, title, loading state or error changes. |
+| `.Message` | `Signal<string, any>` | Fires with `(embedId, payload)` when the page inside this plugin's own embed posts a message via `window.opencode.postMessage(payload)`. Since 1.15. |
+
+### Windows
+
+Floating and auxiliary Rune windows contributed by this plugin through `ctx:AddWindow`. Halves: window. Since 1.14.
+
+| Member | Type | Description |
+|---|---|---|
+| `:Open` | `(id: string, opts: WindowOpenOptions?) -> ()` | Opens (or focuses and updates) this plugin's contributed window `id`. |
+| `:Close` | `(id: string) -> ()` | Closes this plugin's auxiliary window `id`. |
+| `:IsOpen` | `(id: string) -> boolean` | Whether this plugin's auxiliary window `id` is currently open. |
+| `:SetTitle` | `(id: string, title: string) -> ()` | Updates the title of this plugin's auxiliary window `id`. |
+| `:SetAlwaysOnTop` | `(id: string, alwaysOnTop: boolean) -> ()` | Updates whether this plugin's auxiliary window `id` stays above normal windows. |
+| `:Focus` | `(id: string) -> ()` | Brings this plugin's open auxiliary window `id` to the front. |
+| `:List` | `() -> { WindowInfo }` | Every window contributed by this plugin, with its current title, open state and focus state. |
+| `.Changed` | `Signal<string>` | Fires with a window's id when its open, title, always-on-top or focus state changes. |
+
+### Timeline
+
+Read-only session timeline turns, visible message anchor tracking, and programmatic scroll navigation. Halves: window. Since 1.15.
+
+| Member | Type | Description |
+|---|---|---|
+| `:Turns` | `(sessionId: string?) -> { TurnSummary }` | Returns ordered user and assistant turn summaries for the active or specified session. |
+| `:ActiveMessage` | `() -> string?` | Returns the message id currently anchored or visible at the top of the active session timeline. |
+| `:ScrollToMessage` | `(sessionId: string, messageId: string, opts: TimelineScrollOptions?) -> boolean` | Scrolls the session timeline to `messageId` (switching to `sessionId` when known, paging older history, and applying sticky-header clearance and optional pulse highlight). Returns false when `messageId` is empty or `sessionId` is unknown. |
+| `.Changed` | `Signal<()>` | Fires when the active session's turn list changes. |
+| `.ActiveMessageChanged` | `Signal<string?>` | Fires with the new visible anchor message id (or nil) when the active timeline anchor changes. |
+
+### Comments
+
+Inline draft line comments unified with the host's code and diff comment store. Halves: window. Since 1.15.
+
+| Member | Type | Description |
+|---|---|---|
+| `:List` | `(file: string?) -> { DraftComment }` | Lists draft comments on the active session, optionally filtered to `file`. |
+| `:Add` | `(spec: DraftCommentSpec) -> string?` | Adds a draft line comment on the active session and attaches its card to the composer, returning its id. |
+| `:Update` | `(id: string, comment: string) -> boolean` | Updates the text of draft comment `id` on the active session. |
+| `:Remove` | `(id: string) -> boolean` | Removes draft comment `id` from the active session and its composer card. |
+| `:Focused` | `() -> string?` | Returns the id of the currently focused or active draft comment on the active session. |
+| `:SetFocused` | `(id: string?) -> ()` | Focuses and reveals draft comment `id` (or clears focus when nil). |
+| `.Changed` | `Signal<()>` | Fires when the active session's draft comments or focused comment changes. |
+
+### Secrets
+
+OS-backed encrypted secret storage (macOS Keychain, Windows Credential Manager, Linux Secret Service), namespaced per plugin (`opencode.plugin.<id>`) at the API boundary. Fail-closed: never falls back to plaintext files. Keys must match `[A-Za-z0-9._-]` (1..128 bytes, no leading `-`), and values are capped uniformly at 2560 bytes. Halves: window, app. Since 1.15.
+
+| Member | Type | Description |
+|---|---|---|
+| `:Available` | `() -> boolean` | True when an OS keyring backend is available on this platform. Since 1.15. |
+| `:GetAsync` | `(key: string) -> string?` | Reads a secret stored under `key` (`[A-Za-z0-9._-]`, 1..128 bytes) in this plugin's namespace (`opencode.plugin.<id>`), or nil when absent or unavailable. Yields. Since 1.15. |
+| `:SetAsync` | `(key: string, value: string) -> boolean` | Stores a secret (up to 2560 bytes) under `key` (`[A-Za-z0-9._-]`, 1..128 bytes) in this plugin's namespace. Returns false if unavailable, oversized, or refused. Yields. Since 1.15. |
+| `:DeleteAsync` | `(key: string) -> boolean` | Deletes a secret stored under `key` in this plugin's namespace. Returns false if absent or unavailable. Yields. Since 1.15. |
+
 ## UI nodes
 
 `ui.*` constructors build host elements straight into the frame's arena. Wrap subtrees in `view:Memo` so unchanged frames call no Luau at all.
@@ -547,7 +760,8 @@ The plugin's own messages in the interface language, and numbers, dates and list
 | `ui.text((content: string, props: UiTextProps?, ...string \| number) -> UiNode) & ((content: string, style: UiTextProps, props: UiTextProps, ...string \| number) -> UiNode)` | content | [`UiTextProps`](#uitextprops) | Text. Values after the props fill `{1}`, `{2}`... in `content`, written straight into the text: `ui.text("{1} / {2}", VALUE, read, write)`. Other braces stay as they are. |
 | `ui.icon((name: IconName, props: UiIconProps?) -> UiNode) & ((name: IconName, style: UiIconProps, props: UiIconProps) -> UiNode)` | content | [`UiIconProps`](#uiiconprops) | One of the app's icons. |
 | `ui.image((props: UiImageProps, fallback: UiNode?) -> UiNode) & ((style: UiImageProps, props: UiImageProps, fallback: UiNode?) -> UiNode)` | content | [`UiImageProps`](#uiimageprops) | An image the host holds, or loads from `src`. While it loads its box shows the `placeholder`; `fallback` takes its place when it fails (a site's letter in place of its icon). |
-| `ui.video(props: UiVideoProps) -> UiNode` | content | [`UiVideoProps`](#uivideoprops) | A video playing muted on a loop while it shows, as a page's `<video autoplay loop muted playsinline>`. Until its first frame, and if it can't play, its box shows what's behind it. |
+| `ui.video(props: UiVideoProps) -> UiNode` | content | [`UiVideoProps`](#uivideoprops) | A native video player bound to a `Video` handle or `src` (HTTP/HTTPS URL, server path, plugin file, or workspace file), with optional playback props, poster image, and native controls. |
+| `ui.surface((props: UiSurfaceProps, fallback: UiNode?) -> UiNode) & ((style: UiSurfaceProps, props: UiSurfaceProps, fallback: UiNode?) -> UiNode)` | content | [`UiSurfaceProps`](#uisurfaceprops) | An interactive GPU framebuffer/media surface rendering an `Images` handle (including live `Images:UpdateRgba` streams) with normalized pointer, scroll, and keyboard input callbacks. Since 1.14. |
 | `ui.metric(props: UiMetricProps) -> UiNode` | content | [`UiMetricProps`](#uimetricprops) | A number shown as text. Hosts that can animate changed digits do. |
 | `ui.shimmer(content: string, props: UiTextProps?) -> UiNode` | content | [`UiTextProps`](#uitextprops) | Text with the app's loading shimmer. |
 | `ui.keybind(props: UiKeybindProps) -> UiNode` | content | [`UiKeybindProps`](#uikeybindprops) | A keyboard shortcut chip. |
@@ -570,6 +784,11 @@ The plugin's own messages in the interface language, and numbers, dates and list
 | `ui.settingsList(props: UiSettingsListProps, rows: { UiNode }) -> UiNode` | control | [`UiSettingsListProps`](#uisettingslistprops) | A card of settings rows. |
 | `ui.flyoutRow(props: UiFlyoutRowProps) -> UiNode` | control | [`UiFlyoutRowProps`](#uiflyoutrowprops) | A popover row that opens a nested popover. |
 | `ui.dialogHeader(props: UiDialogHeaderProps) -> UiNode` | control | [`UiDialogHeaderProps`](#uidialogheaderprops) | The app's dialog header: title, description and close button. Its close button closes this plugin's dialog, as Esc does. |
+| `ui.tooltip(props: UiTooltipProps, children: { UiNode }) -> UiNode` | control | [`UiTooltipProps`](#uitooltipprops) | Wraps `children[1]` (trigger) and shows rich `UiNode` `children[2]` in a floating tooltip surface while hovered or while `open` is true. Since 1.14. |
+| `ui.dragItem(props: UiDragItemProps, children: { UiNode }?) -> UiNode` | control | [`UiDragItemProps`](#uidragitemprops) | Wraps children as a draggable item matched to `ui.dropZone` targets in the same `group`. Since 1.15. |
+| `ui.dropZone(props: UiDropZoneProps, children: { UiNode }?) -> UiNode` | control | [`UiDropZoneProps`](#uidropzoneprops) | Drop target accepting items from `ui.dragItem` sources in the same `group`, with before/inside/after placement. Since 1.15. |
+| `ui.splitPane(props: UiSplitPaneProps, children: { UiNode }) -> UiNode` | layout | [`UiSplitPaneProps`](#uisplitpaneprops) | Two panes separated by a pointer- and keyboard-resizable divider. Since 1.15. |
+| `ui.code(props: UiCodeProps) -> UiNode` | native | [`UiCodeProps`](#uicodeprops) | An inline syntax-highlighted code snippet without requiring a workspace file. Since 1.15. |
 | `ui.markdown(props: UiMarkdownProps) -> UiNode` | native | [`UiMarkdownProps`](#uimarkdownprops) | Markdown, as the timeline draws a reply. |
 | `ui.virtualList(props: UiVirtualListProps) -> UiNode` | native | [`UiVirtualListProps`](#uivirtuallistprops) | A long list that builds only its visible rows. |
 | `ui.terminalSurface(props: UiTerminalSurfaceProps) -> UiNode` | native | [`UiTerminalSurfaceProps`](#uiterminalsurfaceprops) | A terminal. |
@@ -583,6 +802,7 @@ The plugin's own messages in the interface language, and numbers, dates and list
 | `ui.officePages(props: UiOfficePagesProps) -> UiNode` | native | [`UiOfficePagesProps`](#uiofficepagesprops) | A Word document's pages or a deck's slides, fit to the pane's width, with zoom controls. |
 | `ui.officeSheet(props: UiOfficeSheetProps) -> UiNode` | native | [`UiOfficeSheetProps`](#uiofficesheetprops) | A workbook's sheet: its headers and the cells under the scroll position. |
 | `ui.genUi(props: UiGenUiProps) -> UiNode` | native | [`UiGenUiProps`](#uigenuiprops) | An interactive UI outline, from a ```` ```ui ```` code block. |
+| `ui.embed(props: UiEmbedProps) -> UiNode` | native | [`UiEmbedProps`](#uiembedprops) | An isolated embedded web surface created by `Embeds:CreateAsync`, usable in panels, dialogs, slots and auxiliary windows. Since 1.14. |
 
 ### Native nodes
 
@@ -590,6 +810,7 @@ Heavy engines stay native in the host. Luau composes them as opaque nodes and dr
 
 | Node | Engine | Stays native | Moves to Luau |
 |---|---|---|---|
+| `ui.code` | Code view syntax highlighter | Tokenizing, theme color mapping, line numbers and optional wrapping | Code text, language, wrapping and display limits |
 | `ui.markdown` | Markdown renderer with Mermaid diagrams | Parsing and AST caching, paragraph shaping, code fences, Mermaid layout | What to show, streaming state, highlights |
 | `ui.virtualList` | Virtualized rows | Viewport windowing, height cache, scroll anchoring, incremental mounting | Row count, version and each row's content |
 | `ui.terminalSurface` | Terminal emulator over the server's PTY stream | VT parsing, scrollback, cell grid, IME and key encoding, the PTY stream | Tabs and their titles, commands, the + menu row, the narrow view |
@@ -603,6 +824,7 @@ Heavy engines stay native in the host. Luau composes them as opaque nodes and dr
 | `ui.officePages` | Office engines and a GPU vector renderer | Layout, the page column, scenes drawn at the display's scale, near-viewport loading, zoom | Opening the file, its binary placeholder, the words |
 | `ui.officeSheet` | Office engines and a GPU vector renderer | Frames of the sheet drawn as it scrolls, headers, the selection (click, Shift-click, drag, header and corner presses, Excel's keys), copying cells as tab-separated text and an HTML table, and the cell text screen readers read | Opening the file, the sheet tabs, the words |
 | `ui.genUi` | UI outline renderer | Outline parsing, widget primitives and their motion | Which blocks render, through `AddCodeBlock` |
+| `ui.embed` | Embedded browser engine | Out-of-process isolated private web surface, GPU texture sharing, URL policy enforcement and input forwarding | Panel, dialog, slot or floating window composition and embed lifecycle orchestration |
 
 ## Semantic tokens
 
@@ -661,6 +883,11 @@ A `Color` is one of these tokens, or `ui.hex("#RRGGBB")`. The host resolves toke
 | `avatar-purple` | avatar | A letter tile's fill, the eighth of eight. |
 | `avatar-text` | avatar | The letter on a tile. |
 | `avatar-ring` | avatar | The hairline inside a tile's edge. |
+| `markdown-heading` | markdown | Markdown heading text color. Falls back to `text-strong` on older hosts. Since 1.15. |
+| `markdown-strong` | markdown | Markdown bold/strong text color. Falls back to `text-strong` on older hosts. Since 1.15. |
+| `markdown-emph` | markdown | Markdown italic/emphasis text color. Falls back to `text-base` on older hosts. Since 1.15. |
+| `markdown-quote` | markdown | Markdown blockquote text color. Falls back to `text-weak` on older hosts. Since 1.15. |
+| `markdown-code` | markdown | Markdown inline code text color. Falls back to `text-interactive` on older hosts. Since 1.15. |
 
 ## Enums
 
@@ -758,6 +985,7 @@ A host menu a menu item joins.
 | `"session.panel"` | The + menu before the side panel's tabs, and the New tab view. |
 | `"server.add"` | The Add server menu in Settings › Servers. |
 | `"server.row"` | The menu of each server row in Settings › Servers. `run` receives the row's server key. |
+| `"session.message"` | A timeline message's action and context menu. `when`, `enabled`, and `run` receive the message id (and optional context table `{ sessionId, messageId, role, text }`). Since 1.14. |
 
 ### MenubarMenu
 
@@ -785,6 +1013,13 @@ A fixed place in the app's shell that a slot fills.
 | `"session.panel.end"` | The actions after the side panel's tabs. |
 | `"session.panel.new"` | The top of the side panel's New tab view, above its launchers. |
 | `"session.panel.new.list"` | Below the launchers of the side panel's New tab view, before Recently closed. |
+| `"home.main"` | Rendered in the Home view above the session list. Receives `{ server?, directory? }`. Since 1.14. |
+| `"new-session.composer.after"` | Rendered directly below the new-session (draft) composer. Receives `{ server?, directory? }`. Since 1.14. |
+| `"session.message.footer"` | Rendered beneath each assistant turn in the session timeline. Receives `{ sessionId, messageId, model?, provider?, inputTokens, outputTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens, cost, steps, completed }`. Since 1.14. |
+| `"session.message.menu"` | Custom rows appended to a timeline message's action and context menu. Receives `{ sessionId, messageId, role, text }`. Since 1.14. |
+| `"sidebar.section"` | Rendered as a custom section in the left navigation sidebar. Receives `{ server?, directory? }`. Since 1.14. |
+| `"sidebar.header"` | Compact action area in the left navigation sidebar header. Receives `{ server?, directory? }`. Since 1.15. |
+| `"window.overlay"` | A full-window overlay layer drawn above window chrome (for splash screens, HUDs and visual effects). Receives `{ server?, directory?, sessionId? }`. Since 1.14. |
 
 ### HostSettingsPage
 
@@ -944,6 +1179,7 @@ A button's look, as the app's own buttons.
 | `"ghost-muted"` | A ghost button with a muted label. |
 | `"outline"` | A bordered button. |
 | `"danger"` | A destructive action. |
+| `"submit"` | Primary form submission button. Since 1.15. |
 
 ### ControlSize
 
@@ -1058,6 +1294,7 @@ What a diff compares.
 | `"git"` | The working tree against HEAD. |
 | `"branch"` | The branch against its merge base. |
 | `"turn"` | One session turn's changes. |
+| `"custom"` | An in-memory custom diff created with `Diff:FromFiles` or `Diff:FromPatch`. Since 1.15. |
 
 ### DiffStatus
 
@@ -1146,6 +1383,18 @@ Where an image stands (`Images:State`): an explicit machine, loading then loaded
 | `"loaded"` | Decoded, with a size. |
 | `"failed"` | It could not be read or decoded, or it has no pixels. It stays failed for the window's life, so later loads of the same source fail at once, as a browser remembers a broken image. |
 
+### VideoStatus
+
+Where a video handle stands (`Video:State`): an explicit machine.
+
+| Value | Meaning |
+|---|---|
+| `"loading"` | Opening the source or decoding its first frame. Since 1.14. |
+| `"ready"` | Loaded and paused. Since 1.14. |
+| `"playing"` | Actively playing frames. Since 1.14. |
+| `"ended"` | Reached the end without looping. Since 1.14. |
+| `"failed"` | The source could not be opened or decoded. Since 1.14. |
+
 ### OfficeKind
 
 An Office document's format.
@@ -1206,6 +1455,12 @@ What a `UiEvent` reports.
 | `"change"` | A switch or radio changed. `checked` holds the new state. |
 | `"select"` | A file tree row was picked. `path` holds it. |
 | `"visible-rows"` | A virtual list's visible rows changed. `first` and `last` hold them. |
+| `"pointer-down"` | A pointer button went down on a `ui.surface`. Since 1.14. |
+| `"pointer-move"` | The pointer moved over or dragged a `ui.surface`. Since 1.14. |
+| `"pointer-up"` | A pointer button went up on a `ui.surface`. Since 1.14. |
+| `"scroll"` | A wheel or trackpad scroll over a `ui.surface`. Since 1.14. |
+| `"key-down"` | A key went down while a `ui.surface` had keyboard focus. Since 1.14. |
+| `"key-up"` | A key went up while a `ui.surface` had keyboard focus. Since 1.14. |
 
 ### MenuEntryKind
 
@@ -1227,8 +1482,39 @@ A dialog's size: one of Desktop's four presets, each clamped to the window.
 | `"tall"` | A short form that reveals a list under a choice: 480 points wide, as tall as its content up to 600 points, its top edge kept so that it only grows downward. Since 1.11. |
 | `"large"` | Palettes, pickers and lists: 680 by 600 points. |
 | `"x-large"` | Long documents and settings-like panels: 880 by 680 points. |
+| `"fullscreen"` | Full-viewport dialog inset 16 points from each window edge. Since 1.15. |
 | `"small"` | Deprecated: the same as `normal`. |
 | `"medium"` | Deprecated: the same as `normal`. |
+
+### OpenPanelMode
+
+How `Layout:OpenPanel` places or activates a panel tab.
+
+| Value | Meaning |
+|---|---|
+| `"open"` | Opens or focuses the tab, replacing any preview tab. The default. Since 1.15. |
+| `"preview"` | Opens the tab as a transient preview tab. Since 1.15. |
+| `"append"` | Appends the tab without replacing a preview tab. Since 1.15. |
+| `"select"` | Adds the tab at the strip's end if missing without replacing a preview tab, selects it, and shows its pane. Since 1.15. |
+
+### DropPlacement
+
+Where a dragged item lands relative to a `ui.dropZone`.
+
+| Value | Meaning |
+|---|---|
+| `"before"` | Near the leading/top edge of the drop zone. Since 1.15. |
+| `"inside"` | Inside the middle area of the drop zone. Since 1.15. |
+| `"after"` | Near the trailing/bottom edge of the drop zone. Since 1.15. |
+
+### SplitDirection
+
+Orientation of a `ui.splitPane`.
+
+| Value | Meaning |
+|---|---|
+| `"horizontal"` | Side-by-side panes split by a vertical divider. The default. Since 1.15. |
+| `"vertical"` | Stacked top-and-bottom panes split by a horizontal divider. Since 1.15. |
 
 ### DialogLayer
 
@@ -1337,6 +1623,134 @@ How a number is written.
 | `"standard"` | Every digit: `12,345`. |
 | `"compact"` | Short, with a unit, lowercased: `12k`, `3m`. |
 
+### TabKind
+
+Whether a window tab holds a session or a new-session draft.
+
+| Value | Meaning |
+|---|---|
+| `"session"` | A session tab. Since 1.14. |
+| `"draft"` | A new-session draft tab. Since 1.14. |
+
+### WsState
+
+Where a plugin WebSocket connection stands.
+
+| Value | Meaning |
+|---|---|
+| `"connecting"` | Dialing the server and performing the WebSocket handshake. Since 1.14. |
+| `"open"` | Connected and ready to send and receive frames. Since 1.14. |
+| `"closing"` | Close handshake in flight. Since 1.14. |
+| `"closed"` | Disconnected. Since 1.14. |
+
+### TurnRole
+
+Whether a timeline turn summary represents a user prompt or an assistant reply.
+
+| Value | Meaning |
+|---|---|
+| `"user"` | A user prompt. Since 1.15. |
+| `"assistant"` | An assistant turn. Since 1.15. |
+
+### GhostTextKind
+
+Visual style for inline composer ghost text.
+
+| Value | Meaning |
+|---|---|
+| `"suggestion"` | Inline completion suggestion. Since 1.15. |
+| `"hint"` | Subtle keyboard or usage hint. Since 1.15. |
+| `"status"` | Transient status cue. Since 1.15. |
+
+### ComposerDelivery
+
+How submitting the active composer currently delivers a prompt.
+
+| Value | Meaning |
+|---|---|
+| `"send"` | Starts or sends a prompt immediately. Since 1.15. |
+| `"steer"` | Steers an active run. Since 1.15. |
+| `"queue"` | Queues behind an active run. Since 1.15. |
+
+### AnnouncePoliteness
+
+Assistive technology announcement priority for `App:Announce`.
+
+| Value | Meaning |
+|---|---|
+| `"polite"` | Speaks when the screen reader finishes its current utterance. Since 1.15. |
+| `"assertive"` | Interrupts immediately for urgent status updates. Since 1.15. |
+
+### CommentSide
+
+Which side of a diff a draft line comment attaches to.
+
+| Value | Meaning |
+|---|---|
+| `"old"` | The before (deleted/original) side of a diff. Since 1.15. |
+| `"new"` | The after (added/modified) side of a diff. Since 1.15. |
+
+### CustomDiffFileStatus
+
+File change status for entries passed to `Diff:FromFiles`.
+
+| Value | Meaning |
+|---|---|
+| `"added"` | Newly created file. Since 1.15. |
+| `"modified"` | Modified existing file. Since 1.15. |
+| `"deleted"` | Removed file. Since 1.15. |
+| `"renamed"` | Renamed file. Since 1.15. |
+
+### AudioCaptureFormat
+
+Output encoding returned by `AudioCaptureHandle:StopAsync`.
+
+| Value | Meaning |
+|---|---|
+| `"wav"` | RIFF/WAVE 16-bit signed PCM container. Since 1.15. |
+| `"pcm16"` | Raw little-endian 16-bit signed PCM samples. Since 1.15. |
+
+### NotificationVariant
+
+Which notification preference and sound category a plugin notification follows.
+
+| Value | Meaning |
+|---|---|
+| `"default"` | Follows the user's Agent notification and sound preferences. Since 1.15. |
+| `"error"` | Follows the user's Errors notification and sound preferences. Since 1.15. |
+
+### DisposeReason
+
+Why a plugin half is being disposed (`ctx.Disposing`).
+
+| Value | Meaning |
+|---|---|
+| `"quit"` | The application is quitting. Since 1.15. |
+| `"reload"` | The plugin is reloading. Since 1.15. |
+| `"disable"` | The plugin was disabled, put to sleep, or lost trust. Since 1.15. |
+| `"window-close"` | The host window closed. Since 1.15. |
+
+### SessionStatus
+
+Detailed activity status of a session, distinguishing waiting-for-input from active work.
+
+| Value | Meaning |
+|---|---|
+| `"idle"` | No active run and no pending prompts or failures. Since 1.15. |
+| `"busy"` | A turn or subagent in this session is running. Since 1.15. |
+| `"waiting-permission"` | A permission request is waiting for user approval. Since 1.15. |
+| `"waiting-question"` | A question or form is waiting for user input. Since 1.15. |
+| `"error"` | The last run failed. Since 1.15. |
+
+### HttpResponseType
+
+How `Http:FetchAsync` returns the response body.
+
+| Value | Meaning |
+|---|---|
+| `"text"` | Decode the body as UTF-8 text (default, up to 16 MiB). Since 1.15. |
+| `"bytes"` | Return the raw body as a Luau `buffer` in `bytes` (up to 64 MiB). Since 1.15. |
+
 ## Types
 
 ### HexColor
@@ -1383,7 +1797,13 @@ Opaque: the host owns it, and Luau sees no fields.
 
 ### ImageId
 
-An image the host holds, for `ui.image`.
+An image the host holds, for `ui.image` and `ui.surface`.
+
+Opaque: the host owns it, and Luau sees no fields.
+
+### VideoId
+
+A video playback handle from the `Video` service, for `ui.video`.
 
 Opaque: the host owns it, and Luau sees no fields.
 
@@ -1450,6 +1870,7 @@ What a render callback receives first. Render callbacks must not yield.
 
 | Member | Type | Description |
 |---|---|---|
+| `.reducedMotion` | `boolean` | True when reduced motion is enabled by system preference, app setting, or `--reduced-motion`. Since 1.14. |
 | `:Memo` | `(key: string, version: MemoVersion, build: () -> UiNode?) -> UiNode?` | Returns the subtree `build` returns, and calls `build` again only when `version` changes. An unchanged frame costs no Luau call. Keep `key` unique within the render. |
 | `:Handler` | `(callback: (event: UiEvent) -> ()) -> UiHandler` | Wraps `callback` for an `on*` property. The handler runs as a coroutine, so it may call `Async` methods and `task.wait`. |
 
@@ -1471,6 +1892,26 @@ What a handler receives.
 | `shift` | `boolean?` | Shift was held. |
 | `alt` | `boolean?` | Alt (Option) was held. |
 | `mod` | `boolean?` | The platform's command key was held: Ctrl, or Cmd on macOS. |
+| `x` | `number?` | Surface pointer/scroll x in logical element points. Since 1.14. |
+| `y` | `number?` | Surface pointer/scroll y in logical element points. Since 1.14. |
+| `nx` | `number?` | Normalized horizontal surface coordinate in `[0, 1]`. Since 1.14. |
+| `ny` | `number?` | Normalized vertical surface coordinate in `[0, 1]`. Since 1.14. |
+| `width` | `number?` | Surface width in logical points. Since 1.14. |
+| `height` | `number?` | Surface height in logical points. Since 1.14. |
+| `button` | `string?` | Pointer button name (`left`, `right`, `middle`, `back`, `forward`, `other`, `none`). Since 1.14. |
+| `buttons` | `number?` | Bitmask of pressed pointer buttons (1=left, 2=right, 4=middle, 8=back, 16=forward, 32=other). Since 1.14. |
+| `inside` | `boolean?` | True when the surface pointer/scroll point falls inside the fitted image content rect. Since 1.14. |
+| `ctrl` | `boolean?` | Control key was held. Since 1.14. |
+| `meta` | `boolean?` | Meta (Command on macOS, Super/Win elsewhere) was held. Since 1.14. |
+| `dx` | `number?` | Horizontal scroll delta in logical points. Since 1.14. |
+| `dy` | `number?` | Vertical scroll delta in logical points. Since 1.14. |
+| `precise` | `boolean?` | True for trackpad/pixel-precise scroll deltas. Since 1.14. |
+| `keyName` | `string?` | Matched key or chord name for `ui.frame` `onKey`. Since 1.15. |
+| `data` | `string?` | Drag-and-drop payload string for `ui.dragItem` and `ui.dropZone`. Since 1.15. |
+| `group` | `string?` | Drag-and-drop group name for `ui.dragItem` and `ui.dropZone`. Since 1.15. |
+| `placement` | `DropPlacement?` | Drop placement (`before`, `inside`, or `after`) for `ui.dropZone`. Since 1.15. |
+| `size` | `number?` | Updated first-pane size in logical points for `ui.splitPane` `onResize`. Since 1.15. |
+| `cancelled` | `boolean?` | True when a drag gesture ended via cancellation (Escape or focus loss). Since 1.15. |
 
 ### Editor
 
@@ -1485,6 +1926,11 @@ A host-owned text field's content: typing, IME, selection and undo stay in the h
 | `:Blur` | `() -> ()` | Takes keyboard focus from the field. |
 | `:SelectAll` | `() -> ()` | Selects the whole text. |
 | `:Focused` | `() -> boolean` | The field has keyboard focus. |
+| `:Selection` | `() -> EditorSelection` | The current selection range in 0-based UTF-8 byte offsets. Since 1.14. |
+| `:SetSelection` | `(start: number, stop: number) -> ()` | Sets the selection range (or caret when start == stop) in 0-based UTF-8 byte offsets. Since 1.14. |
+| `:Insert` | `(text: string) -> ()` | Inserts text at the current caret or replaces the active selection, recording an undo step. Since 1.14. |
+| `:Undo` | `() -> ()` | Undoes the most recent edit. Since 1.14. |
+| `:Redo` | `() -> ()` | Redoes the most recently undone edit. Since 1.14. |
 | `.Changed` | `Signal<string>` | Fires with the new text after each edit. |
 | `.Submitted` | `Signal<string>` | Fires with the text when the user presses Enter. |
 | `.FocusChanged` | `Signal<boolean>` | Fires as the field takes keyboard focus (true) or loses it (false). |
@@ -1590,8 +2036,9 @@ Also takes every field of [`UiBoxProps`](#uiboxprops).
 | `borderSides` | `{ number }?` | Per-side border widths in points: `{ top, right, bottom, left }`. Overrides `borderWidth`. |
 | `focusReturn` | `string?` | The key of the element that takes focus when this frame leaves while focus is on it or inside it: one view of a popover handing focus to the control that leads back to it. That element, or its first focusable child; nothing happens when none shows. Since 1.7. |
 | `focusGroup` | `boolean?` | One Tab stop for the focusable controls inside, which the arrow keys move between, as a roving `tabindex` does: Up and Down with `role` `list`, `listbox`, `menu` or `tree`, Left and Right as well otherwise. Home and End go to the ends; a `list` or `tree` stops at its ends, the others wrap. In a `list`, `listbox`, `menu`, `tree` or `tablist`, typing moves to the first control whose label starts with it. Space presses the focused control, and in a list Return does too. Since 1.7. |
-| `keys` | `{ string }?` | Keys `onKey` takes while focus is on the frame or inside it, outside a text field, pressed with no modifier: any of `Enter`, `Escape`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `PageUp`, `PageDown`, `Delete` and `Backspace`. A key it takes does nothing else there: Return in a `focusGroup` list then no longer presses the focused control. Since 1.7. |
-| `onKey` | `UiHandler?` | Runs as a key `keys` names is pressed, with its name in `event.keyName`. Since 1.7. |
+| `keys` | `{ string }?` | Keys or modifier chords `onKey` takes while focus is on the frame or inside it, outside a text field: unmodified keys (`Enter`, `Escape`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `PageUp`, `PageDown`, `Delete`, `Backspace`) or modified chords (`alt+ArrowUp`, `shift+ArrowLeft`, `mod+Enter`, etc.). A key it takes does nothing else there. Since 1.7. |
+| `onKey` | `UiHandler?` | Runs as a key or chord `keys` names is pressed, with its name in `event.keyName`. Since 1.7. |
+| `onContextMenu` | `UiHandler?` | Runs on secondary click (right-click) with window coordinates `{ x, y }`. Since 1.15. |
 
 ### UiTextProps
 
@@ -1666,15 +2113,103 @@ Also takes every field of [`UiLayoutProps`](#uilayoutprops).
 
 ### UiVideoProps
 
-`ui.video` props. Give it a size.
+`ui.video` props. Give it a size and either `video` (from `Video:Open`) or `src`.
 
 Also takes every field of [`UiLayoutProps`](#uilayoutprops).
 
 | Field | Type | Description |
 |---|---|---|
-| `src` | `string` | An `https:` or `http:` URL of the video. |
+| `video` | `VideoId?` | A video handle opened with `Video:Open`. Since 1.14. |
+| `src` | `string?` | A video source: `https:` or `http:` URL, server path (`/api/...`), plugin-relative file, or workspace file. |
+| `playing` | `boolean?` | Desired playback state (defaults to true for inline `src` clips). Since 1.14. |
+| `muted` | `boolean?` | Whether audio is muted (defaults to true for inline `src` clips). Since 1.14. |
+| `loop` | `boolean?` | Whether playback loops at the end (defaults to true for inline `src` clips). Since 1.14. |
+| `volume` | `number?` | Audio gain in `[0, 1]`. Since 1.14. |
 | `fit` | `ImageFit?` | How it fills its box: `contain` letterboxes it, `cover` crops it. |
 | `radius` | `number?` | Corner radius. |
+| `controls` | `boolean?` | Draws native playback controls (play/pause, time, scrub bar, mute) over the video. Since 1.14. |
+| `poster` | `string?` | Optional poster image source (`Images:Load`) shown until the video renders or if it fails. Since 1.14. |
+
+### SurfacePointerEvent
+
+Pointer event delivered by `ui.surface` (`onPointerDown`, `onPointerMove`, `onPointerUp`).
+
+| Field | Type | Description |
+|---|---|---|
+| `kind` | `UiEventKind` | `pointer-down`, `pointer-move`, or `pointer-up`. |
+| `x` | `number` | Pointer x in logical element points. |
+| `y` | `number` | Pointer y in logical element points. |
+| `nx` | `number` | Normalized horizontal coordinate in `[0, 1]` within the fitted image content rect. |
+| `ny` | `number` | Normalized vertical coordinate in `[0, 1]` within the fitted image content rect. |
+| `inside` | `boolean` | True when the point falls inside the fitted image content rect (false in letterbox margins). |
+| `width` | `number` | Surface width in logical points. |
+| `height` | `number` | Surface height in logical points. |
+| `button` | `string` | Button name (`left`, `right`, `middle`, `back`, `forward`, `other`, `none`). |
+| `buttons` | `number` | Bitmask of pressed buttons (1=left, 2=right, 4=middle, 8=back, 16=forward, 32=other). |
+| `shift` | `boolean` | Shift was held. |
+| `ctrl` | `boolean` | Control was held. |
+| `alt` | `boolean` | Alt (Option) was held. |
+| `meta` | `boolean` | Meta (Command on macOS, Super/Win elsewhere) was held. |
+| `mod` | `boolean` | The platform's primary shortcut modifier (Cmd on macOS, Ctrl elsewhere) was held. |
+
+### SurfaceScrollEvent
+
+Wheel or trackpad scroll event delivered by `ui.surface` (`onScroll`).
+
+| Field | Type | Description |
+|---|---|---|
+| `kind` | `UiEventKind` | `scroll`. |
+| `x` | `number` | Pointer x in logical element points. |
+| `y` | `number` | Pointer y in logical element points. |
+| `nx` | `number` | Normalized horizontal coordinate in `[0, 1]` within the fitted image content rect. |
+| `ny` | `number` | Normalized vertical coordinate in `[0, 1]` within the fitted image content rect. |
+| `inside` | `boolean` | True when the point falls inside the fitted image content rect. |
+| `width` | `number` | Surface width in logical points. |
+| `height` | `number` | Surface height in logical points. |
+| `dx` | `number` | Horizontal scroll delta in logical points. |
+| `dy` | `number` | Vertical scroll delta in logical points. |
+| `precise` | `boolean` | True for trackpad/pixel-precise scroll deltas. |
+| `shift` | `boolean` | Shift was held. |
+| `ctrl` | `boolean` | Control was held. |
+| `alt` | `boolean` | Alt (Option) was held. |
+| `meta` | `boolean` | Meta (Command on macOS, Super/Win elsewhere) was held. |
+| `mod` | `boolean` | The platform's primary shortcut modifier (Cmd on macOS, Ctrl elsewhere) was held. |
+
+### SurfaceKeyEvent
+
+Keyboard event delivered by `ui.surface` (`onKeyDown`, `onKeyUp`).
+
+| Field | Type | Description |
+|---|---|---|
+| `kind` | `UiEventKind` | `key-down` or `key-up`. |
+| `key` | `string` | Logical key name (e.g. `Enter`, `ArrowUp`, `Escape`, `a`, ` `). |
+| `text` | `string?` | Inserted text for printable keys, if any. |
+| `shift` | `boolean` | Shift was held. |
+| `ctrl` | `boolean` | Control was held. |
+| `alt` | `boolean` | Alt (Option) was held. |
+| `meta` | `boolean` | Meta (Command on macOS, Super/Win elsewhere) was held. |
+| `mod` | `boolean` | The platform's primary shortcut modifier (Cmd on macOS, Ctrl elsewhere) was held. |
+
+### UiSurfaceProps
+
+`ui.surface` props: an interactive GPU media/framebuffer surface for live `Images:UpdateRgba` streams, simulators, VNC clients, and custom canvases.
+
+Also takes every field of [`UiLayoutProps`](#uilayoutprops).
+
+| Field | Type | Description |
+|---|---|---|
+| `image` | `ImageId?` | An image or live surface ID from `Images` (`CreateSurface`, `FromRgba`, `Load`). Since 1.14. |
+| `src` | `string?` | Instead of `image`: a source loaded via `Images:Load`. Since 1.14. |
+| `fit` | `ImageFit?` | How the surface fills its box: `contain`, `cover`, or `fill`. Since 1.14. |
+| `radius` | `number?` | Corner radius. Since 1.14. |
+| `placeholder` | `Color?` | Background fill shown while empty or through transparent pixels. Since 1.14. |
+| `focusable` | `boolean?` | Allows the surface to take keyboard focus (also enabled automatically when `onKeyDown` or `onKeyUp` is set). Since 1.14. |
+| `onPointerDown` | `(UiHandler \| ((event: SurfacePointerEvent) -> ()))?` | Runs when a pointer button goes down on the surface. Since 1.14. |
+| `onPointerMove` | `(UiHandler \| ((event: SurfacePointerEvent) -> ()))?` | Runs when the pointer moves over or drags across the surface. Since 1.14. |
+| `onPointerUp` | `(UiHandler \| ((event: SurfacePointerEvent) -> ()))?` | Runs when a pointer button is released after pressing the surface. Since 1.14. |
+| `onScroll` | `(UiHandler \| ((event: SurfaceScrollEvent) -> ()))?` | Runs on wheel or trackpad scroll over the surface. Since 1.14. |
+| `onKeyDown` | `(UiHandler \| ((event: SurfaceKeyEvent) -> ()))?` | Runs on key press while the surface has keyboard focus. Since 1.14. |
+| `onKeyUp` | `(UiHandler \| ((event: SurfaceKeyEvent) -> ()))?` | Runs on key release while the surface has keyboard focus. Since 1.14. |
 
 ### UiMetricProps
 
@@ -1795,6 +2330,8 @@ Also takes every field of [`UiLayoutProps`](#uilayoutprops).
 | `disabled` | `boolean?` | Takes no typing. |
 | `readOnly` | `boolean?` | Takes no typing but looks as usual, such as while what was typed is sent. |
 | `multiline` | `boolean?` | Grows to more lines. Enter inserts a line break; Mod+Enter submits. |
+| `mono` | `boolean?` | Uses the monospace code font. Since 1.14. |
+| `lineNumbers` | `boolean?` | Shows a synchronized line-number gutter beside a multiline code field. Since 1.14. |
 | `variant` | `FieldVariant?` | The look. Defaults to `default`. |
 | `icon` | `IconName?` | An icon in the box before the text, as Desktop's `TextInput` `leadingIcon`: a search field's magnifying glass. The `default` variant only. Since 1.7. |
 | `clearable` | `boolean?` | A Clear button at the box's end that empties the field, as Desktop's `TextInput` `showClearButton`: set it while the field has text. The `default` variant only. Since 1.7. |
@@ -1976,6 +2513,76 @@ Also takes every field of [`UiLayoutProps`](#uilayoutprops).
 | `closeLabel` | `string?` | The close button's accessible name. Defaults to Close. |
 | `wrapTitle` | `boolean?` | Whether the title wraps across lines (breaking anywhere for long identifiers). Defaults to true; set false for short single-line dialog titles. Since 1.5. |
 
+### UiTooltipProps
+
+`ui.tooltip(props, { trigger, content })` props: wraps `trigger` and shows rich `UiNode` `content` in a floating tooltip surface while hovered or while `open` is true.
+
+Also takes every field of [`UiLayoutProps`](#uilayoutprops).
+
+| Field | Type | Description |
+|---|---|---|
+| `side` | `Side?` | Where the tooltip shows relative to the trigger. Defaults to `bottom` (or `helpSide` when set). Since 1.14. |
+| `align` | `Align?` | Alignment along that side. Defaults to `center`. Since 1.14. |
+| `gap` | `number?` | Distance from the trigger in points. Defaults to 6. Since 1.14. |
+| `open` | `boolean?` | Keeps the rich tooltip open while true, regardless of pointer hover. Since 1.14. |
+| `disabled` | `boolean?` | Suppresses hover opening while true. Since 1.14. |
+
+### UiDragItemProps
+
+`ui.dragItem` props: wraps children as a draggable item for matching `ui.dropZone` targets.
+
+Also takes every field of [`UiLayoutProps`](#uilayoutprops).
+
+| Field | Type | Description |
+|---|---|---|
+| `group` | `string` | Drag group name matched against `ui.dropZone` targets. Since 1.15. |
+| `data` | `string` | Opaque string payload delivered to `onDragStart`, `onDragOver`, `onDrop`, and `onDragEnd`. Since 1.15. |
+| `label` | `string?` | Optional short display label shown in the drag ghost pill; when omitted, a compact grip indicator is shown instead of raw `data`. Since 1.15. |
+| `disabled` | `boolean?` | Disables dragging when true. Since 1.15. |
+| `onDragStart` | `UiHandler?` | Runs when a drag gesture crosses the drag threshold, with `{ group, data, x, y }`. Since 1.15. |
+| `onDragEnd` | `UiHandler?` | Runs when the drag ends or cancels, with `{ group, data, cancelled }`. Since 1.15. |
+
+### UiDropZoneProps
+
+`ui.dropZone` props: accepts items dragged from matching `ui.dragItem` sources.
+
+Also takes every field of [`UiLayoutProps`](#uilayoutprops).
+
+| Field | Type | Description |
+|---|---|---|
+| `group` | `string` | Drag group name accepted by this drop zone. Since 1.15. |
+| `disabled` | `boolean?` | Disables drop targeting when true. Since 1.15. |
+| `onDragOver` | `UiHandler?` | Runs as a compatible item drags over this zone, with `{ data, group, placement, x, y }`. Since 1.15. |
+| `onDrop` | `UiHandler?` | Runs when a compatible item drops onto this zone, with `{ data, group, placement }`. Since 1.15. |
+
+### UiSplitPaneProps
+
+`ui.splitPane(props, { first, second })` props: two panes separated by a pointer- and keyboard-resizable divider.
+
+Also takes every field of [`UiLayoutProps`](#uilayoutprops).
+
+| Field | Type | Description |
+|---|---|---|
+| `dir` | `SplitDirection?` | Split orientation: `horizontal` (default, left/right) or `vertical` (top/bottom). Since 1.15. |
+| `size` | `number?` | First pane size in logical points. Since 1.15. |
+| `minSize` | `number?` | Minimum first pane size in logical points. Defaults to 80. Since 1.15. |
+| `maxSize` | `number?` | Maximum first pane size in logical points. Since 1.15. |
+| `onResize` | `UiHandler?` | Runs as the divider moves or resizes via Shift+Arrow, with `{ size }`. Since 1.15. |
+
+### UiCodeProps
+
+`ui.code` props: inline syntax-highlighted code snippet without requiring a workspace file.
+
+Also takes every field of [`UiLayoutProps`](#uilayoutprops).
+
+| Field | Type | Description |
+|---|---|---|
+| `content` | `string` | Source code text to syntax-highlight. Since 1.15. |
+| `language` | `string?` | Language name or file extension (for example `rust`, `ts`, `luau`, `json`). Since 1.15. |
+| `wrap` | `boolean?` | Wraps long lines instead of keeping single-line rows. Defaults to false. Since 1.15. |
+| `lineNumbers` | `boolean?` | Shows a line-number gutter beside each line. Defaults to false. Since 1.15. |
+| `maxLines` | `number?` | Caps visible viewport height to this many lines (scrolling when content exceeds it). Since 1.15. |
+
 ### UiMarkdownProps
 
 `ui.markdown` props. Native: parsing, shaping, code fences and Mermaid diagrams stay in the host.
@@ -2008,6 +2615,7 @@ Also takes every field of [`UiLayoutProps`](#uilayoutprops).
 | `rowKey` | `((index: number) -> string)?` | A stable identity for row `index`, so rows keep their state as the list changes. Defaults to the index. |
 | `gap` | `number?` | Space between rows. |
 | `onVisibleRows` | `UiHandler?` | Runs as the visible rows change, with `event.first` and `event.last`. |
+| `scrollToIndex` | `number?` | 1-based row index to scroll into view (matching `renderRow` and `onVisibleRows`). When changed to a valid index in `1..count`, the host scrolls that row into view. Since 1.15. |
 
 ### UiTerminalSurfaceProps
 
@@ -2258,6 +2866,7 @@ A session as the app holds it.
 | `updated` | `number?` | When it last changed, in milliseconds since the Unix epoch. |
 | `messages` | `number?` | How many messages the app holds for it. Nil before it has read them. |
 | `lastErrorStatus` | `number?` | The HTTP status code of the session's last assistant message failure, when it failed with one (such as 402 or 429). Since 1.5. |
+| `status` | `SessionStatus?` | Detailed session state distinguishing `waiting-permission`, `waiting-question`, `busy`, `error`, and `idle`. Since 1.15. |
 
 ### ModelInfo
 
@@ -2295,6 +2904,27 @@ A short inline annotation a plugin attaches to a model row in the model picker (
 | `modelId` | `string` | The model id. |
 | `label` | `string` | Short text shown beside the model name and in its effort flyout. |
 | `critical` | `boolean?` | Emphasizes the annotation in danger ink (for example, a reached limit or blocked model). |
+| `left` | `number?` | Remaining budget in US dollars when the annotation represents a spending cap; used by the composer model trigger when low. |
+
+### GoUsageWindow
+
+One OpenCode Go allowance window (`rolling`, `weekly`, or `monthly`).
+
+| Field | Type | Description |
+|---|---|---|
+| `percent` | `number` | Percentage of the window used (0..100). |
+| `limited` | `boolean` | Whether requests are currently rate-limited by this window. |
+| `resetsAt` | `number` | Unix timestamp in milliseconds when the window resets. |
+
+### GoUsage
+
+OpenCode Go allowance windows published to the model picker header (`Models:SetGoUsage`).
+
+| Field | Type | Description |
+|---|---|---|
+| `rolling` | `GoUsageWindow` | The 5-hour rolling window. |
+| `weekly` | `GoUsageWindow` | The weekly window. |
+| `monthly` | `GoUsageWindow` | The monthly window. |
 
 ### ComposerModel
 
@@ -2305,6 +2935,7 @@ The model selected in the composer.
 | `providerId` | `string` | The provider id. |
 | `modelId` | `string` | The model id. |
 | `name` | `string` | Its display name. |
+| `variant` | `string?` | The selected model variant, such as `high`, or nil for the model's default. Since 1.14. |
 
 ### Resource
 
@@ -2423,6 +3054,8 @@ An HTTP request.
 | `json` | `any?` | A JSON body, instead of `body`. Sets the content type. |
 | `basicAuth` | `BasicAuth?` | Sends `Authorization: Basic`. |
 | `timeout` | `number?` | Seconds before it gives up. Defaults to 30. |
+| `bytes` | `buffer?` | A binary request body, instead of `body` or `json`. Since 1.15. |
+| `responseType` | `HttpResponseType?` | How to decode the response body: `"text"` (default) or `"bytes"` (returns `bytes` buffer, up to 64 MiB). Since 1.15. |
 
 ### HttpResponse
 
@@ -2436,6 +3069,7 @@ An HTTP answer.
 | `text` | `string` | The body as text. |
 | `json` | `any?` | The body as JSON, when it is JSON. |
 | `error` | `string?` | Why it failed. |
+| `bytes` | `buffer?` | The raw response body as a `buffer` when `responseType` is `"bytes"`. Since 1.15. |
 
 ### ProcessSpec
 
@@ -2452,6 +3086,7 @@ A process to start.
 | `timeout` | `number?` | Seconds before the host kills it. |
 | `encoding` | `TextEncoding?` | How it encodes its output. Defaults to UTF-8, or UTF-16LE when its first output reads as that. |
 | `stderrFile` | `boolean?` | Sends stderr to a file rather than a pipe, read back as one `stderr` chunk as it exits: for programs that never exit after writing to a stderr pipe, as Windows' OpenSSH does after a failure. |
+| `detached` | `boolean?` | When true, the child process is detached and is not killed when the plugin disposes or the app quits. Since 1.15. |
 
 ### ProcessExit
 
@@ -2579,14 +3214,17 @@ One entry of a menu.
 | `enabled` | `boolean?` | False shows the item disabled. Defaults to true. |
 | `danger` | `boolean?` | A destructive item. |
 | `checked` | `boolean?` | Shows a check mark. |
+| `children` | `{ MenuEntry }?` | Nested submenu entries opened beside this row. Since 1.15. |
 
 ### MenuOpenSpec
 
-A menu to open beside an element.
+A menu to open beside an element or at window coordinates.
 
 | Field | Type | Description |
 |---|---|---|
-| `anchorKey` | `string` | The `key` of the element it opens beside. |
+| `anchorKey` | `string?` | The `key` of the element it opens beside (optional when `x` and `y` are provided). |
+| `x` | `number?` | Window X coordinate in logical points when opening at a point. Since 1.15. |
+| `y` | `number?` | Window Y coordinate in logical points when opening at a point. Since 1.15. |
 | `items` | `{ MenuEntry }` | Its entries. |
 | `label` | `string?` | Its accessible name. |
 | `side` | `Side?` | The anchor's side. Defaults to below. |
@@ -2614,6 +3252,7 @@ How to open a panel tab.
 | `instance` | `string?` | The tab of an instance panel. |
 | `background` | `boolean?` | Opens the tab without selecting it or switching the narrow-screen view. |
 | `transition` | `Transition?` | How the side region opens. |
+| `mode` | `OpenPanelMode?` | How to place or activate the panel tab (`open`, `preview`, `append`, or `select`). Since 1.15. |
 
 ### Link
 
@@ -2634,10 +3273,14 @@ A system notification. It follows the user's notification settings.
 
 | Field | Type | Description |
 |---|---|---|
+| `id` | `string?` | Optional deduplication key. Reusing an id deduplicates repeats and cross-window alerts. Since 1.15. |
 | `title` | `string` | The title. |
 | `body` | `string?` | The text under it. |
 | `sessionId` | `string?` | Clicking it opens this session. |
+| `server` | `string?` | Optional server key paired with `sessionId` when clicking the notification. Since 1.15. |
+| `variant` | `NotificationVariant?` | Follows the user's Agent (`default`) or Errors (`error`) notification preference. Since 1.15. |
 | `sound` | `boolean?` | Plays the user's notification sound. |
+| `onClick` | `(() -> ())?` | Called when the user clicks the OS notification. Cleared automatically on plugin reload or stop. Since 1.15. |
 
 ### ThemeInfo
 
@@ -3015,6 +3658,104 @@ Where an image stands, from `Images:State`.
 | `height` | `number?` | Its height in pixels, once loaded. |
 | `error` | `string?` | Why it failed. |
 
+### VideoOpenOptions
+
+Initial playback options for `Video:Open`.
+
+| Field | Type | Description |
+|---|---|---|
+| `playing` | `boolean?` | Start playing immediately. Defaults to false. Since 1.14. |
+| `muted` | `boolean?` | Start muted. Defaults to false. Since 1.14. |
+| `loop` | `boolean?` | Loop playback at end-of-stream. Defaults to false. Since 1.14. |
+| `volume` | `number?` | Initial audio gain in `[0, 1]`. Defaults to 1. Since 1.14. |
+
+### VideoState
+
+Playback state and metadata of a video handle, from `Video:State`.
+
+| Field | Type | Description |
+|---|---|---|
+| `status` | `VideoStatus` | Explicit playback lifecycle state. |
+| `playing` | `boolean` | Whether the player is currently playing. |
+| `muted` | `boolean` | Whether audio is muted. |
+| `loop` | `boolean` | Whether playback loops. |
+| `volume` | `number` | Current audio gain in `[0, 1]`. |
+| `time` | `number` | Current playback position in seconds. |
+| `duration` | `number` | Total duration in seconds, or 0 until known. |
+| `width` | `number` | Natural video width in pixels, or 0 until known. |
+| `height` | `number` | Natural video height in pixels, or 0 until known. |
+| `error` | `string?` | Failure message when `status` is `failed`. |
+
+### AudioSpeakOptions
+
+Options for `Audio:SpeakAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `voice` | `string?` | Optional platform voice name. Since 1.14. |
+| `rate` | `number?` | Speech rate multiplier (1.0 is normal speed). Since 1.14. |
+
+### AudioPlayOptions
+
+Options for `Audio:PlayFileAsync` and `Audio:PlayBytesAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `volume` | `number?` | Audio gain in `[0, 1]`. Defaults to 1. Since 1.14. |
+
+### AudioVoice
+
+An installed OS text-to-speech voice returned by `Audio:VoicesAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | `string` | Platform voice identifier accepted by `Audio:SpeakAsync`. Since 1.15. |
+| `name` | `string` | Human-readable voice name. Since 1.15. |
+| `locale` | `string` | Voice locale tag, such as `en-US` or `en_US`. Since 1.15. |
+
+### AudioInputDevice
+
+An audio capture device returned by `Audio:ListInputDevicesAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | `string` | Device identifier accepted by `Audio:StartCaptureAsync`. Since 1.15. |
+| `name` | `string` | Human-readable microphone name. Since 1.15. |
+| `isDefault` | `boolean` | Whether this is the system default input device. Since 1.15. |
+
+### AudioCaptureOptions
+
+Options for `Audio:StartCaptureAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `deviceId` | `string?` | Optional input device id from `Audio:ListInputDevicesAsync`. Defaults to the system default microphone. Since 1.15. |
+| `sampleRate` | `number?` | Target sample rate in Hz (clamped to 8000..48000). Defaults to 16000. Since 1.15. |
+| `channels` | `number?` | Target channel count (1 mono or 2 stereo). Defaults to 1. Since 1.15. |
+| `format` | `AudioCaptureFormat?` | Output buffer encoding (`wav` or `pcm16`). Defaults to `wav`. Since 1.15. |
+| `maxSeconds` | `number?` | Maximum recording duration in seconds (clamped to 1..600). Defaults to 120. Since 1.15. |
+
+### AudioCaptureHandle
+
+An active microphone capture supervised by the host. Stopped and reaped automatically when the owning plugin reloads or stops.
+
+| Member | Type | Description |
+|---|---|---|
+| `:StopAsync` | `() -> buffer` | Stops capturing and returns the recorded audio bytes in the requested format (`wav` or `pcm16`). Yields. Since 1.15. |
+| `:Cancel` | `() -> ()` | Cancels capturing immediately and discards recorded samples. Since 1.15. |
+| `:Recording` | `() -> boolean` | Whether the microphone is actively recording. Since 1.15. |
+| `.Level` | `Signal<number>` | Live normalized RMS input level in `[0, 1]`, throttled for VU meters. Since 1.15. |
+
+### ClipboardImageResult
+
+An image read from the system clipboard into the plugin's `Images` store.
+
+| Field | Type | Description |
+|---|---|---|
+| `image` | `ImageId` | Handle in the plugin's `Images` store. |
+| `width` | `number` | Image width in pixels. |
+| `height` | `number` | Image height in pixels. |
+
 ### AskpassPrompt
 
 A credential prompt from a child process.
@@ -3250,6 +3991,17 @@ A settings page, or a section on a host page. Desktop's plugin API calls it `Set
 | `render` | `(view: View, props: SettingsPageProps) -> UiNode?` | Draws the page or section. |
 | `renderActions` | `((view: View) -> UiNode?)?` | Draws controls at the end of the page's header, such as a link out. |
 
+### MessageMenuContext
+
+Message context passed as the second argument to `session.message` menu item callbacks (`when`, `enabled`, `run`).
+
+| Field | Type | Description |
+|---|---|---|
+| `sessionId` | `string` | The session id. Since 1.14. |
+| `messageId` | `string` | The message id. Since 1.14. |
+| `role` | `string` | The message role (`"user"` or `"assistant"`). Since 1.14. |
+| `text` | `string` | The message's plain text body. Since 1.14. |
+
 ### MenuItemSpec
 
 An item of a host menu. Desktop's plugin API calls it `MenuItem`.
@@ -3264,12 +4016,12 @@ An item of a host menu. Desktop's plugin API calls it `MenuItem`.
 | `keybind` | `string?` | `session.panel`: a published command id whose shortcut it shows. |
 | `description` | `string?` | `session.panel`: muted detail in launcher lists. |
 | `primary` | `boolean?` | `session.panel`: + runs this item directly. |
-| `when` | `((target: string) -> boolean)?` | `server.row`: lists it only for rows where it returns true. `session.panel`: lists it only where it returns true for the session id. |
+| `when` | `((target: string, context: MessageMenuContext?) -> boolean)?` | `server.row`: lists it only for rows where it returns true. `session.panel`: lists it only where it returns true for the session id. `session.message`: lists it only where it returns true for the message (receives `(messageId, context)`). |
 | `opened` | `((sessionId: string) -> boolean)?` | `session.panel`: what it opens is already in the session's strip, so the New tab view leaves it out. |
 | `detail` | `((sessionId: string) -> string?)?` | `session.panel`: muted detail for the session, instead of `description`. |
-| `enabled` | `((target: string) -> boolean)?` | `server.row`: shows it disabled while it returns false. |
+| `enabled` | `((target: string, context: MessageMenuContext?) -> boolean)?` | `server.row` and `session.message`: shows it disabled while it returns false (`session.message` receives `(messageId, context)`). |
 | `hover` | `((sessionId: string) -> ())?` | `session.panel`: runs once when the pointer comes onto its row in the + menu or the New tab view, before any press: the moment to get ready for it, such as `Browser:Prepare`. |
-| `run` | `(target: string?) -> ()` | Runs it. `server.row` passes the row's server key. |
+| `run` | `(target: string?, context: MessageMenuContext?) -> ()` | Runs it. `server.row` passes the row's server key; `session.message` passes `(messageId, context)`. |
 
 ### MenubarItemSpec
 
@@ -3281,8 +4033,9 @@ An item of the app menu bar. Desktop's plugin API calls it `MenubarItem`.
 | `id` | `string` | Its id within the plugin. |
 | `label` | `string` | Its label. |
 | `order` | `number?` | Ascending order. |
+| `after` | `string?` | Optional sibling item id placement hint within the submenu. Since 1.15. |
 | `bind` | `string?` | Its accelerator, such as `"mod+,"`. |
-| `enabled` | `boolean?` | False shows it disabled. |
+| `enabled` | `(boolean \| (() -> boolean))?` | False shows it disabled. A function makes it dynamic: the host calls it when refreshing or opening the menu. |
 | `run` | `() -> ()` | Runs it. |
 
 ### LinkHandlerSpec
@@ -3413,6 +4166,20 @@ What a slot's render receives.
 | `pane` | `string?` | New tab slots: the pane (`side`, `split`, or `bottom`). |
 | `width` | `number?` | New tab slots: the pane's available width in points. |
 | `focusToken` | `number?` | New tab slots: incremented when the user explicitly asked for this New tab, so its first field takes focus once. |
+| `server` | `string?` | Home, draft, sidebar, and overlay slots: the active server key. Since 1.14. |
+| `messageId` | `string?` | `session.message.footer` and `session.message.menu`: the message id. Since 1.14. |
+| `model` | `string?` | `session.message.footer`: the model id that produced the turn. Since 1.14. |
+| `provider` | `string?` | `session.message.footer`: the provider id that produced the turn. Since 1.14. |
+| `inputTokens` | `number?` | `session.message.footer`: input tokens consumed by the turn. Since 1.14. |
+| `outputTokens` | `number?` | `session.message.footer`: output tokens produced by the turn. Since 1.14. |
+| `reasoningTokens` | `number?` | `session.message.footer`: reasoning tokens produced by the turn. Since 1.14. |
+| `cacheReadTokens` | `number?` | `session.message.footer`: cache-read tokens for the turn. Since 1.14. |
+| `cacheWriteTokens` | `number?` | `session.message.footer`: cache-write tokens for the turn. Since 1.14. |
+| `cost` | `number?` | `session.message.footer`: total USD cost of the turn. Since 1.14. |
+| `steps` | `number?` | `session.message.footer`: number of assistant steps in the turn. Since 1.14. |
+| `completed` | `boolean?` | `session.message.footer`: true when the turn has finished. Since 1.14. |
+| `role` | `string?` | `session.message.menu`: the message role (`"user"` or `"assistant"`). Since 1.14. |
+| `text` | `string?` | `session.message.menu`: the message's plain text body. Since 1.14. |
 
 ### SlotSpec
 
@@ -3441,14 +4208,34 @@ The seed colors a theme variant generates its scales from, as `#RRGGBB` strings.
 | `diffAdd` | `string` | Added lines. |
 | `diffDelete` | `string` | Deleted lines. |
 
+### ThemePalette
+
+Direct v2 palette colors for a theme variant, as `#RRGGBB` or `#RRGGBBAA` strings.
+
+| Field | Type | Description |
+|---|---|---|
+| `neutral` | `string` | Base neutral surface color. Since 1.15. |
+| `ink` | `string` | Primary foreground text and icon ink. Since 1.15. |
+| `primary` | `string` | Primary brand and accent color. Since 1.15. |
+| `success` | `string` | Success status color. Since 1.15. |
+| `warning` | `string` | Warning status color. Since 1.15. |
+| `error` | `string` | Error and danger status color. Since 1.15. |
+| `info` | `string` | Informational status color. Since 1.15. |
+| `accent` | `string?` | Optional accent override. Since 1.15. |
+| `interactive` | `string?` | Optional interactive/link ink override. Since 1.15. |
+| `diffAdd` | `string?` | Optional diff addition color. Since 1.15. |
+| `diffDelete` | `string?` | Optional diff deletion color. Since 1.15. |
+
 ### ThemeVariant
 
 One color scheme of a theme.
 
 | Field | Type | Description |
 |---|---|---|
-| `seeds` | `ThemeSeeds` | The seed colors. |
+| `seeds` | `ThemeSeeds?` | The seed colors. |
+| `palette` | `ThemePalette?` | Direct palette colors (alternative or complement to `seeds`). Since 1.15. |
 | `overrides` | `{ [string]: string }?` | Exact values for single tokens of the app's theme file format. |
+| `v2Overrides` | `{ [string]: string }?` | Exact values for v2 theme tokens. Since 1.15. |
 
 ### ThemeSpec
 
@@ -3599,6 +4386,579 @@ Where an MCP tool call comes from.
 |---|---|---|
 | `sessionId` | `string` | The session whose agent called it. |
 | `directory` | `string` | That session's workspace folder. |
+
+### TabInfo
+
+A window tab (session or draft).
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | `string` | The tab's unique id in this window. Since 1.14. |
+| `kind` | `TabKind` | Whether the tab holds a session or a draft. Since 1.14. |
+| `title` | `string` | Its display title. Since 1.14. |
+| `server` | `string` | The server key (`ServerInfo.key`, `local` for the app's own server). Since 1.14. |
+| `directory` | `string` | Its workspace folder. Since 1.14. |
+| `sessionId` | `string?` | The session id, or nil for a draft tab. Since 1.14. |
+| `active` | `boolean` | Whether this tab is currently active in the window. Since 1.14. |
+
+### TabOpenSpec
+
+Which session or draft tab to open with `Tabs:Open`.
+
+| Field | Type | Description |
+|---|---|---|
+| `server` | `string?` | Target server key (`ServerInfo.key`, `local` for the app's own server). Defaults to the window's current server. Since 1.14. |
+| `sessionId` | `string?` | Session id to open or focus. When omitted, opens a new draft tab. Since 1.14. |
+| `directory` | `string?` | Workspace folder for a new draft tab. Since 1.14. |
+| `focus` | `boolean?` | Whether to focus the opened tab. Defaults to true. Since 1.14. |
+
+### ServerRequestOptions
+
+Options for `Server:RequestAsync`, `Server:PairAsync`, and `Server:RpcAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `server` | `string?` | Target server key (`ServerInfo.key`, `local` for the app's own server). Defaults to the window's active server. Since 1.14. |
+| `directory` | `string?` | Optional workspace directory scope sent as the request location. Since 1.15. |
+| `headers` | `{ [string]: string }?` | Optional extra HTTP request headers (authorization and hop-by-hop headers are ignored). Since 1.15. |
+| `timeout` | `number?` | Optional request timeout in seconds, clamped to 1..300. Since 1.15. |
+
+### ServerResourceOptions
+
+Options for `Server:Resource`.
+
+| Field | Type | Description |
+|---|---|---|
+| `server` | `string?` | Target server key (`ServerInfo.key`, `local` for the app's own server). Defaults to the window's active server. Since 1.14. |
+
+### ServerEventOptions
+
+Options for `Server:OnEvent`.
+
+| Field | Type | Description |
+|---|---|---|
+| `server` | `string?` | Filter events to this server key (`ServerInfo.key`, `local` for the app's own server, or `*` for all connected servers). When omitted, only events from the window's active server fire. Since 1.14. |
+
+### SessionListOptions
+
+Options for `Sessions:List`.
+
+| Field | Type | Description |
+|---|---|---|
+| `server` | `string?` | Filter to sessions on this server key (`ServerInfo.key`, `local` for the app's own server, or `*` for all connected servers). Defaults to the active server. Since 1.14. |
+| `directory` | `string?` | Filter to sessions in this workspace folder. Since 1.14. |
+
+### ComposerQuoteSpec
+
+A quote card attached to the active composer with `Composer:AttachQuote`.
+
+| Field | Type | Description |
+|---|---|---|
+| `text` | `string` | The quoted text. Since 1.14. |
+| `label` | `string?` | Optional label shown on the quote card. Since 1.14. |
+| `source` | `string?` | Optional source name read by the model. Since 1.14. |
+| `messageId` | `string?` | Optional source message id. Since 1.14. |
+| `focus` | `boolean?` | Whether to focus the composer after attaching. Defaults to true. Since 1.14. |
+
+### DialogConfirmSpec
+
+Options for `Dialog:ConfirmAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `title` | `string` | The dialog heading. Since 1.14. |
+| `body` | `string?` | Optional body text. Since 1.14. |
+| `confirmLabel` | `string?` | Label for the confirm button. Defaults to Confirm. Since 1.14. |
+| `cancelLabel` | `string?` | Label for the cancel button. Defaults to Cancel. Since 1.14. |
+| `destructive` | `boolean?` | Styles the confirm button as destructive. Since 1.14. |
+
+### DialogAlertSpec
+
+Options for `Dialog:AlertAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `title` | `string` | The dialog heading. Since 1.14. |
+| `body` | `string?` | Optional body text. Since 1.14. |
+| `okLabel` | `string?` | Label for the acknowledgement button. Defaults to OK. Since 1.14. |
+
+### DialogPromptSpec
+
+Options for `Dialog:PromptAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `title` | `string` | The dialog heading. Since 1.14. |
+| `body` | `string?` | Optional body text. Since 1.14. |
+| `initial` | `string?` | Initial text in the input field. Since 1.14. |
+| `placeholder` | `string?` | Placeholder text when the field is empty. Since 1.14. |
+| `confirmLabel` | `string?` | Label for the confirm button. Defaults to OK. Since 1.14. |
+| `cancelLabel` | `string?` | Label for the cancel button. Defaults to Cancel. Since 1.14. |
+| `secret` | `boolean?` | Masks entered characters for passwords, tokens, and secrets. Since 1.15. |
+
+### DialogSelectOption
+
+One choice in `Dialog:SelectAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `value` | `string` | The value returned when picked. Since 1.14. |
+| `label` | `string` | The primary label. Since 1.14. |
+| `description` | `string?` | Optional secondary description. Since 1.14. |
+| `group` | `string?` | Optional group heading shown above contiguous options with the same group. Since 1.15. |
+
+### DialogSelectSpec
+
+Options for `Dialog:SelectAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `title` | `string` | The dialog heading. Since 1.14. |
+| `body` | `string?` | Optional body text. Since 1.14. |
+| `options` | `{ DialogSelectOption }` | The choices to present. Since 1.14. |
+| `value` | `string?` | Initially selected option value. Since 1.14. |
+| `placeholder` | `string?` | Optional filter input placeholder; shows a live search box above the options list when set. Since 1.15. |
+
+### DiffSummary
+
+Read-only summary of a session's workspace changes.
+
+| Field | Type | Description |
+|---|---|---|
+| `sessionId` | `string?` | The session whose changes are reported, or nil when no session is active. Since 1.14. |
+| `status` | `DiffStatus` | How the change read stands. Since 1.14. |
+| `source` | `DiffSource` | What the diff compares. Since 1.14. |
+| `files` | `number` | Number of changed files. Since 1.14. |
+| `added` | `number` | Total added lines. Since 1.14. |
+| `removed` | `number` | Total removed lines. Since 1.14. |
+| `dirty` | `boolean` | Whether any changed files exist. Since 1.14. |
+
+### EditorSelection
+
+An editor's active selection range in 0-based UTF-8 byte offsets.
+
+| Field | Type | Description |
+|---|---|---|
+| `start` | `number` | 0-based start UTF-8 byte offset (inclusive). Since 1.14. |
+| `stop` | `number` | 0-based end UTF-8 byte offset (exclusive). Since 1.14. |
+
+### WsConnectOptions
+
+Options for `WebSocket:Connect`.
+
+| Field | Type | Description |
+|---|---|---|
+| `headers` | `{ [string]: string }?` | Additional HTTP headers sent on the upgrade handshake. Since 1.14. |
+| `protocols` | `{ string }?` | WebSocket subprotocols requested via `Sec-WebSocket-Protocol`. Since 1.14. |
+
+### WsMessage
+
+A frame received on a `WebSocketHandle`.
+
+| Field | Type | Description |
+|---|---|---|
+| `text` | `string?` | UTF-8 payload when `binary` is false. Since 1.14. |
+| `bytes` | `buffer?` | Raw payload bytes when `binary` is true. Since 1.14. |
+| `binary` | `boolean` | True for a binary frame, false for a text frame. Since 1.14. |
+
+### WsClosed
+
+Close details fired by `WebSocketHandle.Closed`.
+
+| Field | Type | Description |
+|---|---|---|
+| `code` | `number` | WebSocket close status code (e.g. 1000 for normal closure, 1006 for abnormal close). Since 1.14. |
+| `reason` | `string` | Close reason text, if any. Since 1.14. |
+
+### WsError
+
+Error details fired by `WebSocketHandle.Error`.
+
+| Field | Type | Description |
+|---|---|---|
+| `message` | `string` | Human-readable error description. Since 1.14. |
+
+### WebSocketHandle
+
+A live client WebSocket connection supervised by the host. Automatically closed when the owning plugin half reloads or stops.
+
+| Member | Type | Description |
+|---|---|---|
+| `:Send` | `(data: string \| buffer) -> boolean` | Queues a text frame (for a string) or binary frame (for a buffer). Returns false when closing, closed, or full. Since 1.14. |
+| `:Close` | `(code: number?, reason: string?) -> ()` | Initiates a clean WebSocket close handshake (defaults to code 1000). Since 1.14. |
+| `:State` | `() -> WsState` | The connection's current lifecycle phase. Since 1.14. |
+| `.Opened` | `Signal<()>` | Fires once when the WebSocket handshake completes. Since 1.14. |
+| `.Message` | `Signal<WsMessage>` | Fires for each incoming text or binary frame. Since 1.14. |
+| `.Closed` | `Signal<WsClosed>` | Fires once when the connection closes. Since 1.14. |
+| `.Error` | `Signal<WsError>` | Fires when a connection or transport error occurs. Since 1.14. |
+
+### WriteFileOptions
+
+Options for `Workspace:WriteFileAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `createDirs` | `boolean?` | Create missing parent directories inside the workspace before writing. Since 1.14. |
+
+### WriteFileResult
+
+Outcome of `Workspace:WriteFileAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `ok` | `boolean` | True when the file was written atomically. Since 1.14. |
+| `error` | `string?` | Why the write failed or was refused. Since 1.14. |
+
+### DirEntry
+
+One directory entry returned by `Workspace:ListDirAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `name` | `string` | File or directory name. Since 1.14. |
+| `path` | `string` | Workspace-relative path using `/` separators. Since 1.14. |
+| `isDir` | `boolean` | True when the entry is a directory. Since 1.14. |
+| `size` | `number` | File size in bytes (0 for directories). Since 1.14. |
+| `modified` | `number` | Last modified timestamp in milliseconds since Unix epoch. Since 1.14. |
+
+### StatResult
+
+Metadata returned by `Workspace:StatAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `exists` | `boolean` | True when the path exists inside the active workspace. Since 1.14. |
+| `isDir` | `boolean` | True when the path is a directory. Since 1.14. |
+| `size` | `number` | File size in bytes. Since 1.14. |
+| `modified` | `number` | Last modified timestamp in milliseconds since Unix epoch. Since 1.14. |
+
+### SearchFilesOptions
+
+Options for `Workspace:SearchFilesAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `limit` | `number?` | Maximum number of matching paths to return (defaults to 100). Since 1.14. |
+
+### PickFileOptions
+
+Options for `Workspace:PickFileAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `title` | `string?` | Native dialog title. Since 1.14. |
+| `multiple` | `boolean?` | Allow choosing multiple files. Since 1.14. |
+| `extensions` | `{ string }?` | Allowed file extensions without leading dots (e.g. `{ "json", "txt" }`). Since 1.14. |
+
+### PickDirectoryOptions
+
+Options for `Workspace:PickDirectoryAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `title` | `string?` | Native dialog title. Since 1.14. |
+
+### WatchHandle
+
+An active filesystem watcher confined to the active workspace. Automatically closed when the owning plugin half reloads or stops.
+
+| Member | Type | Description |
+|---|---|---|
+| `:Close` | `() -> ()` | Stops watching the path and releases OS resources. Since 1.14. |
+| `.Changed` | `Signal<string>` | Fires with the workspace-relative path when a change is observed on disk. Since 1.14. |
+
+### ServerPluginFeatures
+
+Capabilities declared by a server-managed plugin.
+
+| Field | Type | Description |
+|---|---|---|
+| `server` | `boolean` | Runs server-side hooks or tools. Since 1.14. |
+| `tui` | `boolean` | Contributes TUI surfaces. Since 1.14. |
+| `rpc` | `boolean` | Exposes RPC endpoints. Since 1.14. |
+| `gui` | `boolean` | Contributes desktop/web GUI plugins. Since 1.14. |
+
+### ServerPluginInfo
+
+One server plugin entry returned by `Plugins:ListAsync` or `Plugins:CheckUpdatesAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | `string` | Plugin identifier. Since 1.14. |
+| `label` | `string` | Display label. Since 1.14. |
+| `source` | `string` | Origin kind (`builtin`, `package`, `local`, `sdk`, or server-provided kind). Since 1.14. |
+| `target` | `string?` | Package target specifier to pass to `Plugins:UpdateAsync`, when sourced from a package. Since 1.14. |
+| `version` | `string?` | Installed package version, when sourced from a package. Since 1.14. |
+| `outdated` | `boolean` | True when a newer package version is available. Since 1.14. |
+| `updating` | `boolean?` | True while the server is updating this package. Since 1.14. |
+| `state` | `string` | Runtime status (`active`, `failed`, or server-provided status). Since 1.14. |
+| `error` | `string?` | Failure description when `state` is `failed`. Since 1.14. |
+| `features` | `ServerPluginFeatures` | Capabilities declared by the plugin. Since 1.14. |
+
+### EmbedCreateOptions
+
+Options for `Embeds:CreateAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `url` | `string?` | Initial URL (`https://`, loopback `http://127.0.0.1` / `http://localhost`, `about:blank`, or `data:text/html`). |
+| `html` | `string?` | Inline HTML document rendered inside an isolated private context. |
+| `title` | `string?` | Initial title shown before the document sets one. |
+| `width` | `number?` | Initial logical viewport width in points. |
+| `height` | `number?` | Initial logical viewport height in points. |
+| `backgroundColor` | `Color?` | Optional background color (semantic token or hex) painted behind the embed surface before first load. Since 1.15. |
+| `css` | `string?` | Optional initial CSS injected into the embed once its document loads. Since 1.15. |
+
+### EmbedState
+
+Current state of an embedded web surface returned by `Embeds:State`.
+
+| Field | Type | Description |
+|---|---|---|
+| `status` | `"loading" \| "ready" \| "error" \| "unavailable" \| "closed"` | Embed lifecycle phase. |
+| `url` | `string` | Current document URL. |
+| `title` | `string` | Current document title. |
+| `loading` | `boolean` | Whether a navigation or reload is currently in progress. |
+| `canGoBack` | `boolean` | Whether back history navigation is available. |
+| `canGoForward` | `boolean` | Whether forward history navigation is available. |
+| `error` | `string?` | Last policy refusal or page load error, when present. |
+
+### UiEmbedProps
+
+`ui.embed` props. Renders a plugin-owned isolated web surface inside any panel, dialog, slot or auxiliary window.
+
+Also takes every field of [`UiLayoutProps`](#uilayoutprops).
+
+| Field | Type | Description |
+|---|---|---|
+| `embed` | `string` | Opaque embed id returned by `Embeds:CreateAsync`. |
+| `radius` | `number?` | Corner radius in points. |
+| `label` | `string?` | Accessible name for the embedded web surface. |
+
+### WindowProps
+
+Props passed to a contributed window's `render(view, props)` callback.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | `string` | Window contribution id. |
+| `title` | `string` | Current window title. |
+| `focused` | `boolean` | Whether this auxiliary window currently holds OS focus. |
+| `width` | `number` | Current logical content width in points. |
+| `height` | `number` | Current logical content height in points. |
+
+### WindowSpec
+
+A floating or auxiliary Rune window contributed with `ctx:AddWindow`.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | `string` | Window id within the plugin. |
+| `title` | `string` | Initial window title and accessible name. |
+| `width` | `number` | Initial logical content width in points. |
+| `height` | `number` | Initial logical content height in points. |
+| `minWidth` | `number?` | Minimum logical content width in points. |
+| `minHeight` | `number?` | Minimum logical content height in points. |
+| `resizable` | `boolean?` | Whether the user can resize the window. Defaults to `true`. |
+| `alwaysOnTop` | `boolean?` | Keep the window above normal windows. Defaults to `false`. |
+| `frameless` | `boolean?` | Borderless window without OS titlebar chrome. Defaults to `false`. |
+| `transparent` | `boolean?` | Transparent window background for HUDs and floating islands. Defaults to `false`. |
+| `clickThrough` | `boolean?` | Passes pointer events through the window to windows underneath (passive HUD overlays). Defaults to `false`. Since 1.15. |
+| `render` | `(view: View, props: WindowProps) -> UiNode?` | Draws the auxiliary window's content. |
+| `onClose` | `(() -> ())?` | Runs when the auxiliary window closes. |
+
+### WindowOpenOptions
+
+Optional placement and chrome overrides for `Windows:Open`.
+
+| Field | Type | Description |
+|---|---|---|
+| `title` | `string?` | Overrides the window title when opening. |
+| `x` | `number?` | Outer X position in logical desktop points. |
+| `y` | `number?` | Outer Y position in logical desktop points. |
+| `width` | `number?` | Initial logical content width in points. |
+| `height` | `number?` | Initial logical content height in points. |
+| `alwaysOnTop` | `boolean?` | Overrides always-on-top state when opening. |
+| `clickThrough` | `boolean?` | Overrides click-through passthrough when opening. Since 1.15. |
+
+### WindowInfo
+
+Status entry for one contributed window returned by `Windows:List`.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | `string` | Window contribution id. |
+| `title` | `string` | Current window title. |
+| `open` | `boolean` | Whether the window is currently open. |
+| `focused` | `boolean` | Whether the window currently holds OS focus. |
+
+### TurnSummary
+
+One ordered user or assistant turn returned by `Timeline:Turns`.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | `string` | Stable turn identifier. Since 1.15. |
+| `messageId` | `string` | Message id anchoring this turn in the session transcript. Since 1.15. |
+| `role` | `TurnRole` | Whether this turn is a user prompt or an assistant reply. Since 1.15. |
+| `text` | `string` | Plain text summary of the turn. Since 1.15. |
+| `timestamp` | `number` | Epoch timestamp in milliseconds, or 0 when unknown. Since 1.15. |
+| `steps` | `number` | Number of steps in this turn. Since 1.15. |
+| `completed` | `boolean` | Whether this turn has finished. Since 1.15. |
+
+### TimelineScrollOptions
+
+Options for `Timeline:ScrollToMessage`.
+
+| Field | Type | Description |
+|---|---|---|
+| `highlight` | `boolean?` | When true, briefly pulse-highlights the target message after scrolling. Since 1.15. |
+
+### GhostTextOptions
+
+Options for `Composer:SetGhostText`.
+
+| Field | Type | Description |
+|---|---|---|
+| `kind` | `GhostTextKind?` | Visual style for the ghost text. Defaults to `"suggestion"`. Since 1.15. |
+
+### ComposerFileAttachmentSpec
+
+File line-range attachment passed to `Composer:AttachFile`.
+
+| Field | Type | Description |
+|---|---|---|
+| `path` | `string` | Workspace-relative or absolute file path. Since 1.15. |
+| `startLine` | `number?` | Optional 1-based starting line number. Since 1.15. |
+| `stopLine` | `number?` | Optional 1-based ending line number. Since 1.15. |
+| `comment` | `string?` | Optional comment attached to the file reference. Since 1.15. |
+| `preview` | `string?` | Optional short snippet preview shown on the attachment card. Since 1.15. |
+| `origin` | `string?` | Origin label (`"file"` or `"review"`). Since 1.15. |
+
+### ComposerNoteAttachmentSpec
+
+Structured note attachment passed to `Composer:AttachNote`.
+
+| Field | Type | Description |
+|---|---|---|
+| `text` | `string` | Note comment body sent to the model. Since 1.15. |
+| `title` | `string?` | Optional short card title. Since 1.15. |
+| `href` | `string?` | Optional link target revealed when clicking the card. Since 1.15. |
+| `origin` | `string?` | Optional origin identifier (defaults to the plugin id). Since 1.15. |
+
+### ComposerAttachmentPatch
+
+Fields updated by `Composer:UpdateAttachment`.
+
+| Field | Type | Description |
+|---|---|---|
+| `comment` | `string?` | Replacement comment text. Since 1.15. |
+| `preview` | `string?` | Replacement preview snippet. Since 1.15. |
+
+### DraftComment
+
+An inline draft comment stored on the active session (`Comments:List`).
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | `string` | Unique draft comment id. Since 1.15. |
+| `file` | `string` | Workspace-relative file path. Since 1.15. |
+| `startLine` | `number` | 1-based starting line number. Since 1.15. |
+| `stopLine` | `number` | 1-based ending line number. Since 1.15. |
+| `comment` | `string` | Draft comment body. Since 1.15. |
+| `side` | `CommentSide?` | Diff side (`"old"` or `"new"`), when attached to a diff. Since 1.15. |
+
+### DraftCommentSpec
+
+Input for `Comments:Add`.
+
+| Field | Type | Description |
+|---|---|---|
+| `file` | `string` | Workspace-relative file path. Since 1.15. |
+| `startLine` | `number` | 1-based starting line number. Since 1.15. |
+| `stopLine` | `number` | 1-based ending line number. Since 1.15. |
+| `comment` | `string` | Draft comment body. Since 1.15. |
+| `side` | `CommentSide?` | Optional diff side (`"old"` or `"new"`). Since 1.15. |
+
+### CustomDiffFile
+
+One file entry passed to `Diff:FromFiles`.
+
+| Field | Type | Description |
+|---|---|---|
+| `path` | `string` | Display file path. Since 1.15. |
+| `before` | `string?` | Original file text before changes. Since 1.15. |
+| `after` | `string?` | Modified file text after changes. Since 1.15. |
+| `status` | `CustomDiffFileStatus?` | Optional explicit file status; inferred from `before` and `after` when omitted. Since 1.15. |
+
+### CliCommand
+
+The host-resolved OpenCode CLI command and leading arguments (`App:CliCommand`).
+
+| Field | Type | Description |
+|---|---|---|
+| `program` | `string` | Executable path or command name. Since 1.15. |
+| `args` | `{ string }` | Leading arguments to pass before subcommands. Since 1.15. |
+
+### ServerEndpointInfo
+
+A server's network endpoint without credentials (`Servers:Endpoint`).
+
+| Field | Type | Description |
+|---|---|---|
+| `key` | `string` | The server's key (`local`, `<plugin>:<id>`, or address). Since 1.15. |
+| `url` | `string` | The server's base URL (never includes credentials). Since 1.15. |
+| `sameMachine` | `boolean` | True when the server runs on this machine and shares its local filesystem. Since 1.15. |
+
+### PairingCode
+
+A short-lived device pairing code returned by `Server:PairAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `code` | `string` | Single-use pairing code. Since 1.15. |
+| `expiresIn` | `number` | Lifetime of the code in seconds. Since 1.15. |
+
+### CreateDirOptions
+
+Options for `Workspace:CreateDirAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `recursive` | `boolean?` | Create missing parent directories inside the workspace. Since 1.15. |
+
+### DeleteFileOptions
+
+Options for `Workspace:DeleteFileAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `recursive` | `boolean?` | Recursively delete a directory and its contents. Since 1.15. |
+
+### RenameFileOptions
+
+Options for `Workspace:RenameFileAsync`.
+
+| Field | Type | Description |
+|---|---|---|
+| `overwrite` | `boolean?` | Allow overwriting an existing file at the destination path. Since 1.15. |
+
+### WorkspaceRemoved
+
+Payload of `Workspace.Removed` when a workspace or project is removed.
+
+| Field | Type | Description |
+|---|---|---|
+| `server` | `string` | The server key that owned the workspace. Since 1.15. |
+| `directory` | `string` | The removed workspace directory path. Since 1.15. |
+
+### ImageLoadOptions
+
+Options for `Images:Load` and `Images:LoadWorkspace`.
+
+| Field | Type | Description |
+|---|---|---|
+| `maxSize` | `number?` | Optional maximum width or height in pixels; larger raster images are downscaled off the UI thread. Since 1.15. |
 
 ## plugin.toml
 

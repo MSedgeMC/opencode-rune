@@ -84,6 +84,7 @@ impl Server {
         let a = self.agent();
         let sent = match (method, body) {
             ("GET", _) => self.dress(a.get(url), headers, timeout).call(),
+            ("HEAD", _) => self.dress(a.head(url), headers, timeout).call(),
             ("DELETE", None) => self.dress(a.delete(url), headers, timeout).call(),
             ("DELETE", Some(b)) => self.dress(a.delete(url).force_send_body(), headers, timeout).header("Content-Type", "application/json").send(b),
             ("PATCH", b) => self.dress(a.patch(url), headers, timeout).header("Content-Type", "application/json").send(b.unwrap_or(&b"{}"[..])),
@@ -96,7 +97,9 @@ impl Server {
         let (status, content_type, location) = (resp.status().as_u16(), header("content-type").unwrap_or_default(), header("location"));
         // An error's body is only its explanation: a little of it is enough.
         let length = header("content-length").and_then(|s| s.parse::<u64>().ok());
-        let body = if status >= 300 {
+        let body = if method == "HEAD" {
+            Vec::new()
+        } else if status >= 300 {
             let mut bytes = Vec::new();
             // The status remains authoritative even if its explanation is oversized or cut short.
             resp.body_mut().as_reader().take(64 << 10).read_to_end(&mut bytes).ok();
@@ -163,6 +166,13 @@ impl Server {
         let first_byte = answer.first_byte;
         let (value, bytes, parsing) = answer.json("GET", path)?;
         Ok((value, crate::client::ReadTiming { first_byte, bytes, parsing }))
+    }
+
+    /// Raw bytes from `path` up to `limit` bytes (for explicit binary viewers such as Office
+    /// documents whose payloads exceed the 16 MiB inline `/api/fs/read/` cap; matches official
+    /// `packages/app/src/workspaces/files/artifact.ts` `MAX_MEDIA_BYTES`).
+    pub fn get_bytes_with_limit(&self, path: &str, limit: u64) -> Result<Vec<u8>, WireError> {
+        self.exchange_with_limit("GET", path, None, Some(Duration::from_secs(60)), &[], limit)?.bytes("GET", path)
     }
 
     pub(crate) fn dress<B>(&self, mut req: ureq::RequestBuilder<B>, headers: &[(&str, &str)], timeout: Option<Duration>) -> ureq::RequestBuilder<B> {

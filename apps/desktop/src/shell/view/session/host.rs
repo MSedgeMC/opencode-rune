@@ -34,6 +34,9 @@ impl session_view::TimelineHost for App {
     fn smooth_timeline(&self) -> bool {
         self.settings.smooth_timeline() && !*self.appearance_state.reduced_motion
     }
+    fn timeline_highlighted_row(&self, session: &str) -> Option<&str> {
+        plugin_host::services::timeline::highlighted_row(self, session)
+    }
     fn timeline_detail(&self) -> session_view::detail::Detail {
         self.settings.timeline_detail
     }
@@ -63,6 +66,9 @@ impl session_view::TimelineHost for App {
     }
     fn full_codemode(&self, session: &str) -> bool {
         crate::session::meta::flags::full_codemode(self, session)
+    }
+    fn flatten_code_mode(&self) -> bool {
+        self.settings.new_code_mode_timeline()
     }
     fn wrap_code_blocks(&self) -> bool {
         self.settings.wrap_code_blocks
@@ -396,5 +402,11 @@ impl session_view::TimelineHost for App {
     }
     fn turn_tail_extra(&self, p: &palette::Pal, session: &str, lane: bool) -> Option<rune::El> {
         background::hint(self, p, session, lane)
+    }
+    fn message_footer(&self, p: &palette::Pal, info: &session_view::timeline::MessageFooterInfo<'_>) -> Vec<rune::El> {
+        plugin_host::message_footer_slots(self, p, info)
+    }
+    fn message_footer_version(&self) -> u64 {
+        plugin_host::message_footer_version(self)
     }
 }

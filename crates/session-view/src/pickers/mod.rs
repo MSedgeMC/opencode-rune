@@ -14,6 +14,7 @@ pub mod dialog;
 pub mod drawer;
 pub mod effort;
 pub mod flyout;
+pub mod go_meter;
 mod host;
 pub mod hover;
 pub mod manage;
@@ -23,6 +24,7 @@ pub mod prefs;
 pub mod speed;
 pub use opencode_search::model_search as search;
 pub mod view;
+pub mod workspace;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -37,9 +39,11 @@ use crate::popover::Highlight;
 pub use choices::{Choice, DRAFT};
 pub use effort::Effort;
 pub use flyout::EffortFlyout;
+pub use go_meter::{GoMeterStatus, GoRow, GoUsage, GoWindow, GoWindowKind};
 pub use host::PickerHost;
 pub use hover::ModelHover;
 pub use prefs::ModelPrefs;
+pub use workspace::{CONSOLE_INTEGRATION, WorkspaceAccount, WorkspaceHeaderInfo, WorkspaceRole};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind { Agent, Model, Effort, Speed, Project }
@@ -78,6 +82,17 @@ impl Kind {
     }
 }
 
+/// Normalizes a model variant (`""` and `"default"` both mean no variant chosen).
+pub fn normalized_variant(variant: &str) -> &str {
+    if variant == "default" { "" } else { variant }
+}
+
+/// Whether two model refs name the same provider, model id, and effort variant
+/// (`packages/core/src/session/session.ts` `switchModel`: `variant ?? "default"`).
+pub fn same_model(a: &ModelRef, b: &ModelRef) -> bool {
+    a.id == b.id && a.provider == b.provider && normalized_variant(&a.variant) == normalized_variant(&b.variant)
+}
+
 /// An agent and its model. `effort` says whether the model's `variant` was chosen or is the one
 /// the model inherits.
 #[derive(Clone, Debug, PartialEq)]
@@ -107,7 +122,11 @@ impl Selections {
     /// whichever effort the prompt went out with.
     pub fn submitted(&self, scope: &str, agent: Option<&str>, model: Option<&ModelRef>) -> Option<Arc<Selection>> {
         let pick = self.0.get(scope)?;
-        let holds = |m: &ModelRef| m.id == pick.model.id && m.provider == pick.model.provider && (pick.effort == Effort::Inherited || m.variant == pick.model.variant);
+        let holds = |m: &ModelRef| {
+            m.id == pick.model.id
+                && m.provider == pick.model.provider
+                && (pick.effort == Effort::Inherited || normalized_variant(&m.variant) == normalized_variant(&pick.model.variant))
+        };
         ((agent.is_some() || model.is_some())
             && agent.is_none_or(|a| a == pick.agent)
             && model.is_none_or(holds))
@@ -139,6 +158,10 @@ pub struct Item {
     pub note: String,
     pub free: bool,
     pub latest: bool,
+    /// Whether this row's section heads or follows inside the Console OpenCode group (`opencode#66848`).
+    pub workspace: Option<WorkspaceRole>,
+    /// Optional workspace disambiguation badge when a managed provider is also connected directly.
+    pub workspace_badge: Option<String>,
 }
 
 impl Item {
@@ -149,6 +172,7 @@ impl Item {
 
 pub const FAVORITES: &str = "Favorites";
 pub const RECENT: &str = "Recent";
+pub const FREE: &str = "Free";
 
 #[derive(Default)]
 pub struct Pickers {
@@ -159,10 +183,17 @@ pub struct Pickers {
     /// `/api/provider`'s ids in its order: the connected providers (`global-sync/utils.ts`
     /// `normalizeProviderList`).
     pub provider_order: Vec<String>,
+    /// Each provider's `integrationID` from `/api/provider`, used to group Console workspace
+    /// providers together (`providers/catalog/console.ts` `consoleProviderGroup`).
+    pub provider_integrations: HashMap<String, String>,
+    /// Open popover menu from the model picker's OpenCode header (Account switcher or Go usage).
+    pub header_menu: workspace::HeaderMenu,
     /// The `model` the config names (`/api/config`, `configured.ts`).
     pub configured: Option<ModelRef>,
     /// Context windows in tokens by `provider:id`, from the fixture or the server's `/api/model`.
     pub limits: HashMap<String, u64>,
+    /// Input token prices per 1M tokens by `provider:id` (`model.cost.input`, `usage/limits.ts`, `opencode#66845`).
+    pub input_costs: HashMap<String, f64>,
     /// The `provider:id` of models whose tokens cost money (any `cost` tier above 0).
     pub paid: HashSet<String>,
     pub agents: Vec<String>,
@@ -174,6 +205,9 @@ pub struct Pickers {
     pub(crate) active: Highlight,
     /// Picks by session id ("draft" for a new session), until the server runs with them.
     pub selections: Selections,
+    /// Last model this client asked the server to switch each session to, until a matching
+    /// `session.model.selected` echoes it (`packages/app/src/composer/submit.ts` `switched`).
+    pub(crate) last_switched: HashMap<String, ModelRef>,
     /// The model each agent last had, by session ("draft" for a new one) then agent, so
     /// switching back to an agent brings its model back ([`choices`]).
     pub(crate) choices: HashMap<String, HashMap<String, Choice>>,
@@ -193,17 +227,6 @@ pub struct Pickers {
     pub composer_hovered: bool,
 }
 
-/// `items` with each group's rows together, groups in the order they first appear: the server
-/// needn't list a provider's models side by side, and a group gets one heading.
-fn grouped(mut items: Vec<Item>) -> Vec<Item> {
-    let mut order: Vec<String> = Vec::new();
-    for i in &items {
-        if !order.contains(&i.group) { order.push(i.group.clone()); }
-    }
-    items.sort_by_key(|i| order.iter().position(|g| *g == i.group));
-    items
-}
-
 fn wall_ms() -> i64 {
     // session-view does not depend on opencode-platform; rune::time::SystemTime is wasm32-safe for model release age checks.
     #[allow(clippy::disallowed_methods)]
@@ -211,6 +234,27 @@ fn wall_ms() -> i64 {
 }
 
 impl Pickers {
+    /// Records that this client sent `switchModel` for `session` to `model`
+    /// (`packages/app/src/composer/submit.ts` `switched`).
+    pub fn note_switched(&mut self, session: &str, model: ModelRef) {
+        self.last_switched.insert(session.to_owned(), model);
+    }
+
+    /// Clears `last_switched` for `session` once the server echoes that same model.
+    pub fn confirm_switched(&mut self, session: &str, model: &ModelRef) {
+        if self.last_switched.get(session).is_some_and(|last| same_model(last, model)) {
+            self.last_switched.remove(session);
+        }
+    }
+
+    /// Resolves `pick` with its model's inherited effort when none was explicitly chosen.
+    pub fn resolve_selection(&self, mut pick: Selection, draft: bool) -> Selection {
+        if pick.effort == Effort::Inherited {
+            pick.model.variant = self.inherited_effort(&pick.agent, &pick.model.key(), draft);
+        }
+        pick
+    }
+
     /// A session need not name its agent, so a pick and the server's confirmation compare
     /// through the same default.
     pub fn effective_agent<'a>(&'a self, agent: &'a str) -> &'a str {
@@ -260,6 +304,10 @@ impl Pickers {
             let (id, name) = (p["id"].as_str()?, p["name"].as_str()?);
             (!name.is_empty() && name != id).then(|| (id.to_owned(), name.to_owned()))
         }).collect();
+        self.provider_integrations = providers.as_array().into_iter().flatten().filter_map(|p| {
+            let (id, integration) = (p["id"].as_str()?, p["integrationID"].as_str()?);
+            (!integration.is_empty()).then(|| (id.to_owned(), integration.to_owned()))
+        }).collect();
         if self.providers.is_empty() {
             return;
         }
@@ -267,6 +315,35 @@ impl Pickers {
         for m in &mut self.models {
             m.group = self.providers.get(&m.provider).cloned().unwrap_or_else(|| m.provider.clone());
         }
+    }
+
+    /// Console workspace provider ids detected across all listed models' providers
+    /// (`packages/app/src/providers/catalog/console.ts` `consoleProviderGroup`,
+    /// `packages/app/src/providers/models/picker-sections.ts`). Computed over every listed model
+    /// so a search that hides `"opencode"` still keeps the workspace's providers together.
+    pub(crate) fn console_provider_ids(&self) -> HashSet<String> {
+        let mut by_id: HashMap<&str, &str> = HashMap::new();
+        for m in self.models.iter().filter(|m| m.speed.is_none()) {
+            by_id.entry(m.provider.as_str()).or_insert(m.group.as_str());
+        }
+        let Some(root_name) = by_id.get("opencode").copied() else {
+            return HashSet::new();
+        };
+        if self.provider_integrations.get("opencode").map(String::as_str) != Some("opencode") {
+            return HashSet::new();
+        }
+        let Some(workspace) = root_name.strip_suffix(" / OpenCode").map(str::trim).filter(|w| !w.is_empty()) else {
+            return HashSet::new();
+        };
+        let prefix = format!("{workspace} / ");
+        by_id
+            .into_iter()
+            .filter(|(id, name)| {
+                self.provider_integrations.get(*id).map(String::as_str) == Some("opencode")
+                    && name.starts_with(&prefix)
+            })
+            .map(|(id, _)| id.to_owned())
+            .collect()
     }
 
     /// The server's `/api/model` and `/api/agent` lists: variants are `{ id }` objects there.
@@ -355,6 +432,9 @@ impl Pickers {
             }
             // Desktop's `showCost`: any tier's input, output or cache costs something.
             let costs = m["cost"].as_array().cloned().unwrap_or_else(|| vec![m["cost"].clone()]);
+            if let (Some(id), Some(input)) = (m["id"].as_str(), costs.iter().find(|c| c.get("tier").is_none()).or(costs.first()).and_then(|c| c["input"].as_f64())) {
+                self.input_costs.insert(format!("{provider}:{id}"), input);
+            }
             let paid = costs.iter().any(|c| [&c["input"], &c["output"], &c["cache"]["read"], &c["cache"]["write"]].iter().any(|v| v.as_f64().is_some_and(|x| x > 0.0)));
             if let (Some(id), true) = (m["id"].as_str(), paid) {
                 self.paid.insert(format!("{provider}:{id}"));

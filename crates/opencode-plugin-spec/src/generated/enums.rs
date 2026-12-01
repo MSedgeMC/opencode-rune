@@ -118,6 +118,8 @@ string_enum! {
         ServerAdd = "server.add",
         /// The menu of each server row in Settings › Servers. `run` receives the row's server key.
         ServerRow = "server.row",
+        /// A timeline message's action and context menu. `when`, `enabled`, and `run` receive the message id (and optional context table `{ sessionId, messageId, role, text }`).
+        SessionMessage = "session.message",
     }
 }
 
@@ -156,6 +158,20 @@ string_enum! {
         SessionPanelNew = "session.panel.new",
         /// Below the launchers of the side panel's New tab view, before Recently closed.
         SessionPanelNewList = "session.panel.new.list",
+        /// Rendered in the Home view above the session list. Receives `{ server?, directory? }`.
+        HomeMain = "home.main",
+        /// Rendered directly below the new-session (draft) composer. Receives `{ server?, directory? }`.
+        NewSessionComposerAfter = "new-session.composer.after",
+        /// Rendered beneath each assistant turn in the session timeline. Receives `{ sessionId, messageId, model?, provider?, inputTokens, outputTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens, cost, steps, completed }`.
+        SessionMessageFooter = "session.message.footer",
+        /// Custom rows appended to a timeline message's action and context menu. Receives `{ sessionId, messageId, role, text }`.
+        SessionMessageMenu = "session.message.menu",
+        /// Rendered as a custom section in the left navigation sidebar. Receives `{ server?, directory? }`.
+        SidebarSection = "sidebar.section",
+        /// Compact action area in the left navigation sidebar header. Receives `{ server?, directory? }`.
+        SidebarHeader = "sidebar.header",
+        /// A full-window overlay layer drawn above window chrome (for splash screens, HUDs and visual effects). Receives `{ server?, directory?, sessionId? }`.
+        WindowOverlay = "window.overlay",
     }
 }
 
@@ -354,6 +370,8 @@ string_enum! {
         Outline = "outline",
         /// A destructive action.
         Danger = "danger",
+        /// Primary form submission button.
+        Submit = "submit",
     }
 }
 
@@ -502,6 +520,8 @@ string_enum! {
         Branch = "branch",
         /// One session turn's changes.
         Turn = "turn",
+        /// An in-memory custom diff created with `Diff:FromFiles` or `Diff:FromPatch`.
+        Custom = "custom",
     }
 }
 
@@ -682,6 +702,18 @@ string_enum! {
         Select = "select",
         /// A virtual list's visible rows changed. `first` and `last` hold them.
         VisibleRows = "visible-rows",
+        /// A pointer button went down on a `ui.surface`.
+        PointerDown = "pointer-down",
+        /// The pointer moved over or dragged a `ui.surface`.
+        PointerMove = "pointer-move",
+        /// A pointer button went up on a `ui.surface`.
+        PointerUp = "pointer-up",
+        /// A wheel or trackpad scroll over a `ui.surface`.
+        Scroll = "scroll",
+        /// A key went down while a `ui.surface` had keyboard focus.
+        KeyDown = "key-down",
+        /// A key went up while a `ui.surface` had keyboard focus.
+        KeyUp = "key-up",
     }
 }
 
@@ -708,10 +740,48 @@ string_enum! {
         Large = "large",
         /// Long documents and settings-like panels: 880 by 680 points.
         XLarge = "x-large",
+        /// Full-viewport dialog inset 16 points from each window edge.
+        Fullscreen = "fullscreen",
         /// Deprecated: the same as `normal`.
         Small = "small",
         /// Deprecated: the same as `normal`.
         Medium = "medium",
+    }
+}
+
+string_enum! {
+    /// How `Layout:OpenPanel` places or activates a panel tab.
+    pub enum OpenPanelMode {
+        /// Opens or focuses the tab, replacing any preview tab. The default.
+        Open = "open",
+        /// Opens the tab as a transient preview tab.
+        Preview = "preview",
+        /// Appends the tab without replacing a preview tab.
+        Append = "append",
+        /// Adds the tab at the strip's end if missing without replacing a preview tab, selects it, and shows its pane.
+        Select = "select",
+    }
+}
+
+string_enum! {
+    /// Where a dragged item lands relative to a `ui.dropZone`.
+    pub enum DropPlacement {
+        /// Near the leading/top edge of the drop zone.
+        Before = "before",
+        /// Inside the middle area of the drop zone.
+        Inside = "inside",
+        /// Near the trailing/bottom edge of the drop zone.
+        After = "after",
+    }
+}
+
+string_enum! {
+    /// Orientation of a `ui.splitPane`.
+    pub enum SplitDirection {
+        /// Side-by-side panes split by a vertical divider. The default.
+        Horizontal = "horizontal",
+        /// Stacked top-and-bottom panes split by a horizontal divider.
+        Vertical = "vertical",
     }
 }
 
@@ -846,5 +916,157 @@ string_enum! {
         Standard = "standard",
         /// Short, with a unit, lowercased: `12k`, `3m`.
         Compact = "compact",
+    }
+}
+
+string_enum! {
+    /// Whether a window tab holds a session or a new-session draft.
+    pub enum TabKind {
+        /// A session tab.
+        Session = "session",
+        /// A new-session draft tab.
+        Draft = "draft",
+    }
+}
+
+string_enum! {
+    /// Where a plugin WebSocket connection stands.
+    pub enum WsState {
+        /// Dialing the server and performing the WebSocket handshake.
+        Connecting = "connecting",
+        /// Connected and ready to send and receive frames.
+        Open = "open",
+        /// Close handshake in flight.
+        Closing = "closing",
+        /// Disconnected.
+        Closed = "closed",
+    }
+}
+
+string_enum! {
+    /// Whether a timeline turn summary represents a user prompt or an assistant reply.
+    pub enum TurnRole {
+        /// A user prompt.
+        User = "user",
+        /// An assistant turn.
+        Assistant = "assistant",
+    }
+}
+
+string_enum! {
+    /// Visual style for inline composer ghost text.
+    pub enum GhostTextKind {
+        /// Inline completion suggestion.
+        Suggestion = "suggestion",
+        /// Subtle keyboard or usage hint.
+        Hint = "hint",
+        /// Transient status cue.
+        Status = "status",
+    }
+}
+
+string_enum! {
+    /// How submitting the active composer currently delivers a prompt.
+    pub enum ComposerDelivery {
+        /// Starts or sends a prompt immediately.
+        Send = "send",
+        /// Steers an active run.
+        Steer = "steer",
+        /// Queues behind an active run.
+        Queue = "queue",
+    }
+}
+
+string_enum! {
+    /// Assistive technology announcement priority for `App:Announce`.
+    pub enum AnnouncePoliteness {
+        /// Speaks when the screen reader finishes its current utterance.
+        Polite = "polite",
+        /// Interrupts immediately for urgent status updates.
+        Assertive = "assertive",
+    }
+}
+
+string_enum! {
+    /// Which side of a diff a draft line comment attaches to.
+    pub enum CommentSide {
+        /// The before (deleted/original) side of a diff.
+        Old = "old",
+        /// The after (added/modified) side of a diff.
+        New = "new",
+    }
+}
+
+string_enum! {
+    /// File change status for entries passed to `Diff:FromFiles`.
+    pub enum CustomDiffFileStatus {
+        /// Newly created file.
+        Added = "added",
+        /// Modified existing file.
+        Modified = "modified",
+        /// Removed file.
+        Deleted = "deleted",
+        /// Renamed file.
+        Renamed = "renamed",
+    }
+}
+
+string_enum! {
+    /// Output encoding returned by `AudioCaptureHandle:StopAsync`.
+    pub enum AudioCaptureFormat {
+        /// RIFF/WAVE 16-bit signed PCM container.
+        Wav = "wav",
+        /// Raw little-endian 16-bit signed PCM samples.
+        Pcm16 = "pcm16",
+    }
+}
+
+string_enum! {
+    /// Which notification preference and sound category a plugin notification follows.
+    pub enum NotificationVariant {
+        /// Follows the user's Agent notification and sound preferences.
+        Default = "default",
+        /// Follows the user's Errors notification and sound preferences.
+        Error = "error",
+    }
+}
+
+string_enum! {
+    /// Why a plugin half is being disposed (`ctx.Disposing`).
+    pub enum DisposeReason {
+        /// The application is quitting.
+        Quit = "quit",
+        /// The plugin is reloading.
+        Reload = "reload",
+        /// The plugin was disabled, put to sleep, or lost trust.
+        Disable = "disable",
+        /// The host window closed.
+        WindowClose = "window-close",
+    }
+}
+
+string_enum! {
+    /// Detailed activity status of a session, distinguishing waiting-for-input from active work.
+    pub enum SessionStatus {
+        /// No active run and no pending prompts or failures.
+        Idle = "idle",
+        /// A turn or subagent in this session is running.
+        Busy = "busy",
+        /// A permission request is waiting for user approval.
+        WaitingPermission = "waiting-permission",
+        /// A question or form is waiting for user input.
+        WaitingQuestion = "waiting-question",
+        /// The last run failed.
+        Error = "error",
+    }
+}
+
+string_enum! {
+    /// How `Http:FetchAsync` returns the response body.
+    pub enum HttpResponseType {
+        /// Decode the body as UTF-8 text (default, up to 16 MiB).
+        Text = "text",
+        /// Return the raw body as a Luau `buffer` in `bytes` (up to 64 MiB).
+        Bytes = "bytes",
     }
 }

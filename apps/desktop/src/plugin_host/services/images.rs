@@ -19,7 +19,15 @@ use crate::plugin_host::vm::Vmx;
 
 pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     let plugin = vmx.half.id.clone();
-    method(lua, t, "Load", move |_, src: String| with_app("Images:Load", |app| Ok(load_src(app, &plugin, &src))))?;
+    method(lua, t, "Load", move |_, (src, opts_val): (String, Option<Value>)| {
+        let max_size = decode_max_size(opts_val)?;
+        with_app("Images:Load", |app| Ok(load_src_scaled(app, &plugin, &src, max_size)))
+    })?;
+    let plugin = vmx.half.id.clone();
+    method(lua, t, "LoadWorkspace", move |_, (path, opts_val): (String, Option<Value>)| {
+        let max_size = decode_max_size(opts_val)?;
+        with_app("Images:LoadWorkspace", |app| Ok(load_workspace_image(app, &plugin, &path, max_size)))
+    })?;
     let plugin = vmx.half.id.clone();
     method(lua, t, "State", move |lua, id: u32| {
         cx::read(Dep::Image(plugin.clone(), id));
@@ -27,7 +35,7 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
             let images = app.plugins.shared.images.borrow();
             let load = images.get(&plugin, id);
             record(lua, 4, |o| match load {
-                Some(Load::Loaded { size: [w, h], .. }) => {
+                Some(Load::Loaded { size: [w, h], .. } | Load::Surface { size: [w, h], .. }) => {
                     o.str(c"status", "loaded");
                     o.num(c"width", f64::from(*w));
                     o.num(c"height", f64::from(*h));
@@ -47,7 +55,7 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     let plugin = vmx.half.id.clone();
     method(lua, t, "VideoFailed", move |_, src: String| {
         cx::read(Dep::Video(plugin.clone(), src.clone()));
-        with_app("Images:VideoFailed", |app| Ok(app.plugins.shared.images.borrow().video_failed(&plugin, &src)))
+        with_app("Images:VideoFailed", |app| Ok(app.plugins.shared.videos.borrow().inline_failed(&plugin, &src)))
     })?;
     let plugin = vmx.half.id.clone();
     method(lua, t, "FromEncoded", move |_, data: Value| {
@@ -58,11 +66,34 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     method(lua, t, "FromSvg", move |_, svg: String| with_app("Images:FromSvg", |app| Ok(handed(app.plugins.shared.images.borrow_mut().add_svg(&plugin, &svg)))))?;
     let plugin = vmx.half.id.clone();
     method(lua, t, "FromRgba", move |_, (pixels, width, height): (Value, u32, u32)| {
-        let bytes = bytes_of(&pixels).ok_or_else(|| mlua::Error::runtime("Images:FromRgba takes a buffer"))?;
+        let bytes = bytes_of(&pixels).ok_or_else(|| mlua::Error::runtime("Images:FromRgba takes a buffer or a string"))?;
         if width == 0 || height == 0 {
             return Ok(None);
         }
         with_app("Images:FromRgba", |app| Ok(handed(app.plugins.shared.images.borrow_mut().add(&plugin, &bytes, width, height))))
+    })?;
+    let plugin = vmx.half.id.clone();
+    let vm = vmx.vm.clone();
+    method(lua, t, "CreateSurface", move |_, (width, height): (u32, u32)| {
+        if width == 0 || height == 0 {
+            return Ok(None);
+        }
+        let vm_id = Some(vm.get());
+        with_app("Images:CreateSurface", |app| {
+            Ok(handed(app.plugins.shared.images.borrow_mut().create_surface(&plugin, vm_id, width, height)))
+        })
+    })?;
+    let plugin = vmx.half.id.clone();
+    let vm = vmx.vm.clone();
+    method(lua, t, "UpdateRgba", move |_, (id, pixels, width, height): (u32, Value, u32, u32)| {
+        let bytes = bytes_of(&pixels).ok_or_else(|| mlua::Error::runtime("Images:UpdateRgba takes a buffer or a string"))?;
+        if width == 0 || height == 0 {
+            return Ok(false);
+        }
+        let vm_id = Some(vm.get());
+        with_app("Images:UpdateRgba", |app| {
+            Ok(app.plugins.shared.images.borrow_mut().update_rgba(&plugin, vm_id, id, bytes, width, height))
+        })
     })?;
     let plugin = vmx.half.id.clone();
     method(lua, t, "Release", move |_, id: u32| {
@@ -86,9 +117,24 @@ fn bytes_of(v: &Value) -> Option<Vec<u8>> {
     }
 }
 
+fn decode_max_size(opts_val: Option<Value>) -> mlua::Result<Option<u32>> {
+    match opts_val {
+        None | Some(Value::Nil) => Ok(None),
+        Some(Value::Table(t)) => {
+            let max = t.raw_get::<Option<i64>>("maxSize")?;
+            Ok(max.filter(|&n| n > 0).map(|n| u32::try_from(n).unwrap_or(8192)))
+        }
+        Some(_) => Err(mlua::Error::runtime("ImageLoadOptions: expected table")),
+    }
+}
+
 /// Plugin `plugin`'s image from `src` (`Images:Load`): the web, the window's server, a data URL
 /// or a file of the plugin's folder.
 pub fn load_src(app: &App, plugin: &str, src: &str) -> u32 {
+    load_src_scaled(app, plugin, src, None)
+}
+
+fn load_src_scaled(app: &App, plugin: &str, src: &str, max_size: Option<u32>) -> u32 {
     let src = src.trim();
     let lower = src.get(..8).unwrap_or(src).to_ascii_lowercase();
     let (key, source): (String, Box<dyn FnOnce() -> Option<Source>>) = if lower.starts_with("https://") || lower.starts_with("http://") {
@@ -111,7 +157,33 @@ pub fn load_src(app: &App, plugin: &str, src: &str) -> u32 {
         let path = src.replace('\\', "/");
         (format!("file:{path}"), Box::new(move || plugin_file(origin?, &path)))
     };
-    app.plugins.shared.images.borrow_mut().load(plugin, key, source)
+    app.plugins.shared.images.borrow_mut().load_scaled(plugin, key, max_size, source)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_workspace_image(app: &App, plugin: &str, path: &str, max_size: Option<u32>) -> Option<u32> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let root = super::workspace::resolve_local_workspace_root().ok()?;
+    let norm_path = trimmed.replace('\\', "/");
+    let key = format!("ws:{root}:{norm_path}");
+    let rel = trimmed.to_owned();
+    let id = app
+        .plugins
+        .shared
+        .images
+        .borrow_mut()
+        .load_scaled(plugin, key, max_size, move || {
+            Some(Source::WorkspaceFile { root, path: rel })
+        });
+    handed(id)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_workspace_image(_app: &App, _plugin: &str, _path: &str, _max_size: Option<u32>) -> Option<u32> {
+    None
 }
 
 /// File `path` of a plugin's folder: relative, and inside it.
@@ -126,28 +198,7 @@ fn plugin_file(origin: Origin, path: &str) -> Option<Source> {
     }
 }
 
-/// `ui.video(props)`: the video playing muted on a loop while it shows. As a page's `<video>`,
-/// its box shows what's behind it until the first frame, and stays that way if it can't play.
-pub fn video_node(a: &mut NodeArgs) -> Result<El, String> {
-    cx::with_app(|app| {
-        let plugin = cx::rendering().ok_or("ui.video draws only while a plugin renders")?;
-        let src = a.string("src").filter(|s| s.starts_with("https://") || s.starts_with("http://")).ok_or("give it an http or https src")?.to_owned();
-        let fit = if a.string("fit") == Some("cover") { SurfaceFit::Fill } else { SurfaceFit::Fit };
-        let radius = a.number("radius").unwrap_or(0.0) as f32;
-        cx::read(Dep::Video(plugin.clone(), src.clone()));
-        let player = app.plugins.shared.images.borrow_mut().player(&plugin, &src);
-        let failed = matches!(player.state(), rune::PlayerState::Failed(_));
-        let mut out = if failed { el().role("img") } else { el().role("img").video(&player, fit) };
-        if let Some(label) = a.string("label") {
-            out = out.label(label.to_owned());
-        }
-        if radius > 0.0 {
-            out = out.radius(radius).clip_rounded(radius);
-        }
-        Ok(out)
-    })
-    .ok_or_else(|| "ui.video draws only in a window".to_owned())?
-}
+
 
 /// `ui.image(props, fallback?)`: the image fitted in its box over its placeholder, the fallback
 /// in its place once it failed, and the image viewer on a press with `preview`.
@@ -186,16 +237,16 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
         if let Some(c) = placeholder {
             out = out.fill(c);
         }
-        let image = state.and_then(Load::image);
+        let pixels = state.and_then(Load::pixels);
         out = if placeholder.is_some() {
             // Transparent pixels still show the placeholder underneath. Decode completion is not input.
-            match image {
-                Some(image) => out.child(draw(el().key("image").w_full().h_full().transition(Transition::none()), image.pixels())),
+            match pixels {
+                Some(pixels) => out.child(draw(el().key("image").w_full().h_full().transition(Transition::none()), pixels)),
                 None => out,
             }
         } else {
-            match image {
-                Some(image) => draw(out, image.pixels()),
+            match pixels {
+                Some(pixels) => draw(out, pixels),
                 None => out,
             }
         };

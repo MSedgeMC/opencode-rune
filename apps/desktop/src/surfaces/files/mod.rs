@@ -103,7 +103,9 @@ impl FilesHost for App {
     }
 
     fn fixture_root(&self) -> Option<&Value> {
-        Some(&self.fixture_run.fixture)
+        matches!(*self.source, Source::Fixture)
+            .then_some(&*self.fixture_run.fixture)
+            .filter(|v| !v.is_null())
     }
 
     fn server_label(&self) -> String {
@@ -213,6 +215,28 @@ impl FilesHost for App {
         App::active_file_tab(self)
     }
 
+    fn files_tree_shown_session(&self) -> Option<String> {
+        if self.narrow() {
+            if !self.narrow_view().starts_with("file") {
+                return None;
+            }
+            let sid = self.active_session_id()?;
+            let ws = self.kernel.slots.get(&FILES).sessions.get(sid);
+            let (opened, active) = self.session_open_file_tabs(sid);
+            let has_selected = active
+                .as_deref()
+                .is_some_and(|act| opened.iter().any(|id| id == act))
+                || !opened.is_empty();
+            let browsing = ws.is_some_and(|w| w.narrow == crate::files::narrow::NarrowFiles::Browse)
+                || !has_selected;
+            return browsing.then(|| sid.to_owned());
+        }
+        let (sid, path) = self.active_file_tab()?;
+        let pane_w = crate::plugin_host::native::sidebar::current_panel_width(self);
+        let opened = self.workspace_panes.panel_sidebar.is_opened(pane_w) || path.is_none();
+        opened.then_some(sid)
+    }
+
     fn session_open_file_tabs(&self, sid: &str) -> (Vec<String>, Option<String>) {
         let side = self.kernel.slots.get(&crate::panels::SIDE);
         // A subagent's file tabs are its root's strip's.
@@ -266,6 +290,12 @@ impl FilesHost for App {
         remove_open_tab: bool,
         tx: &mut Tx,
     ) {
+        if tab_key != data::OPEN_TAB_KEY
+            && self.workspace_panes.panel_sidebar.narrow_pane
+                == crate::plugin_host::native::sidebar::NarrowPane::Sidebar
+        {
+            self.workspace_panes.panel_sidebar.close_narrow();
+        }
         let saved_focus = (self.composer.focused, self.kernel.slots.get(&crate::panels::SIDE).focus.mode());
         let strip = self.panel_root(sid).to_owned();
         if remove_open_tab && let Some(st) = self.kernel.slots.get_mut(&crate::panels::SIDE).sessions.get_mut(&strip) {
@@ -377,6 +407,10 @@ impl App {
 
     pub fn ensure_workspace_files(&mut self, session_id: &str) {
         ensure_workspace_files(self, session_id);
+    }
+
+    pub fn refresh_workspace_tree(&mut self, session_id: &str, force: bool) {
+        refresh_workspace_tree(self, session_id, force);
     }
 
     pub fn toggle_workspace_dir(&mut self, dir_path: &str) {

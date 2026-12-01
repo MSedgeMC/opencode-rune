@@ -25,16 +25,26 @@ fn hash(v: impl Hash) -> u64 {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SessionInputs {
     server: opencode_kit::servers::ServerKey,
-    shared: [Stamp; 5],
+    shared: [Stamp; 8],
     transcript: Stamp,
 }
 
 impl SessionInputs {
     fn read(app: &App) -> Self {
+        let slots = &app.kernel.slots;
         Self {
             // Polling a parked server checks out and restores these cells within one turn.
             server: crate::servers::runtime::active(app).clone(),
-            shared: [Stamp::of(&app.sessions), Stamp::of(&app.projects), Stamp::of(&app.running), Stamp::of(&app.inboxes), Stamp::of(&app.context_windows)],
+            shared: [
+                Stamp::of(&app.sessions),
+                Stamp::of(&app.projects),
+                Stamp::of(&app.running),
+                Stamp::of(&app.inboxes),
+                Stamp::of(&app.context_windows),
+                Stamp::of(&app.requests),
+                Stamp::of(&app.pending),
+                Stamp(slots.cell_id(&crate::permission::PERMISSION_SENT), slots.version(&crate::permission::PERMISSION_SENT)),
+            ],
             transcript: Stamp::of(&app.transcripts),
         }
     }
@@ -118,6 +128,66 @@ pub fn fire_watched(app: &App, i: usize, vm: u64) -> bool {
             }
             continue;
         }
+        if name == "App.HostWindowClosed" {
+            let (seq, counts) = super::app_meta::host_window_closed_since(half.host_window_closed_seq.get());
+            half.host_window_closed_seq.set(seq);
+            for remaining in counts {
+                fired |= super::super::fire_named(app, i, &name, Data::Integer(remaining as i64));
+            }
+            continue;
+        }
+        if name == "Workspace.Removed" {
+            let (seq, items) = super::app_meta::workspace_removed_since(half.workspace_removed_seq.get());
+            half.workspace_removed_seq.set(seq);
+            for (server, directory) in items {
+                fired |= super::super::fire_named(
+                    app,
+                    i,
+                    &name,
+                    map([("server", Data::String(server)), ("directory", Data::String(directory))]),
+                );
+            }
+            continue;
+        }
+        if name == "Composer.TextChanged" {
+            let text = rune::Tracked::untracked(&app.composer).text.as_str();
+            let v = hash((text.len(), text));
+            let was = half.seen.borrow_mut().insert(name.clone(), v);
+            if was.is_some_and(|w| w != v) {
+                fired |= super::super::fire_named(app, i, &name, Data::String(text.to_owned()));
+            }
+            continue;
+        }
+        if name == "Embeds.Changed" || name == "Windows.Changed" {
+            let prefix = if name == "Embeds.Changed" { "Embeds.Changed:" } else { "Windows.Changed:" };
+            let items = if name == "Embeds.Changed" {
+                super::super::native::embeds::changes(app, &half.id)
+            } else {
+                super::super::aux_windows::changes(app, &half.id)
+            };
+            let mut seen = half.seen.borrow_mut();
+            let gone: Vec<String> = seen
+                .keys()
+                .filter_map(|k| k.strip_prefix(prefix))
+                .filter(|id| !items.iter().any(|(x, _)| x == id))
+                .map(str::to_owned)
+                .collect();
+            let mut moved: Vec<String> = Vec::new();
+            for id in gone {
+                seen.remove(&format!("{prefix}{id}"));
+                moved.push(id);
+            }
+            for (id, v) in items {
+                if seen.insert(format!("{prefix}{id}"), v) != Some(v) {
+                    moved.push(id);
+                }
+            }
+            drop(seen);
+            for id in moved {
+                fired |= super::super::fire_named(app, i, &name, Data::String(id));
+            }
+            continue;
+        }
         let Some((v, payload)) = observe(app, &half.id, &name) else { continue };
         let was = half.seen.borrow_mut().insert(name.clone(), v);
         if was.is_some_and(|w| w != v) {
@@ -142,11 +212,47 @@ fn observe(app: &App, plugin: &str, name: &str) -> Option<(u64, Data)> {
             let kind = app.composer_ext.pickers.open().map(crate::pickers::Kind::key);
             Some((hash(kind), kind.map_or(Data::Nil, |k| Data::String(k.to_owned()))))
         }
+        "Composer.TextChanged" => {
+            let text = rune::Tracked::untracked(&app.composer).text.as_str();
+            Some((hash((text.len(), text)), Data::Nil))
+        }
+        "Composer.FocusChanged" => {
+            let focused = app.has_composer() && !app.settings_open() && rune::Tracked::untracked(&app.composer).focused;
+            Some((u64::from(focused), Data::Bool(focused)))
+        }
+        "Timeline.Changed" => Some((super::timeline::turns_version(app), Data::Nil)),
+        "Timeline.ActiveMessageChanged" => {
+            let msg = super::timeline::active_message(app);
+            Some((hash(&msg), msg.map_or(Data::Nil, Data::String)))
+        }
+        "Comments.Changed" => {
+            let sid = app.active_session_id().unwrap_or_default();
+            Some((hash((sid, super::comments::version(app, sid))), Data::Nil))
+        }
+        "Tabs.Changed" => Some((super::tabs::tabs_version(app), Data::Nil)),
+        "Diff.Changed" => {
+            let sid = app.active_session_id().unwrap_or_default();
+            let v = (
+                sid,
+                super::super::native::diff::totals_version(app, sid),
+                super::super::native::diff::meta_version(app, sid),
+                super::super::native::diff::version(app, sid).0,
+            );
+            Some((hash(v), Data::Nil))
+        }
         "Theme.Changed" => {
             let p = crate::palette::pal(app.plugins.dark.get());
             Some((hash((p.theme, p.generation, p.dark)), map([("scheme", Data::String(if p.dark { "dark" } else { "light" }.into()))])))
         }
         "I18n.Changed" | "App.LocaleChanged" => Some((hash(opencode_i18n::locale().id()), Data::String(opencode_i18n::locale().id().to_owned()))),
+        "App.ReducedMotionChanged" => {
+            let on = *app.appearance_state.reduced_motion;
+            Some((u64::from(on), Data::Bool(on)))
+        }
+        "App.VisibilityChanged" => {
+            let visible = super::app_meta::window_visible(app);
+            Some((u64::from(visible), Data::Bool(visible)))
+        }
         // The event connection of the server the window works against (the routed tab's): it
         // fires as that connection drops or comes back, and with the new one's state as the
         // window moves to another server.
@@ -183,6 +289,11 @@ fn observe(app: &App, plugin: &str, name: &str) -> Option<(u64, Data)> {
                 Some((hash(&text), Data::String(text)))
             } else if let Some(store) = n.strip_prefix("Store.").and_then(|s| s.strip_suffix(".Changed")) {
                 Some((store_version(plugin, store), Data::Nil))
+            } else if let Some(name) = n.strip_prefix("MemoryStore.").and_then(|s| s.strip_suffix(".Changed")) {
+                let payload = super::store::memory_value(plugin, name).unwrap_or(Data::Nil);
+                Some((super::store::memory_version(plugin, name), Data::List(vec![payload])))
+            } else if let Some(id) = n.strip_prefix("Diff.custom.").and_then(|s| s.strip_suffix(".Changed")).and_then(|s| s.parse::<u64>().ok()) {
+                Some((super::super::native::custom_diff::version(app, id), Data::Nil))
             } else if let Some(session) = n.strip_prefix("Diff.").and_then(|s| s.strip_suffix(".Changed")) {
                 Some((hash(super::super::native::diff::version(app, session)), Data::Nil))
             } else {
@@ -233,6 +344,26 @@ pub fn baseline(app: &App, half: &crate::plugin_host::Half, name: &str) {
         }
         return;
     }
+    if name == "Embeds.Changed" {
+        for (id, v) in super::super::native::embeds::changes(app, &half.id) {
+            seen.entry(format!("Embeds.Changed:{id}")).or_insert(v);
+        }
+        return;
+    }
+    if name == "Windows.Changed" {
+        for (id, v) in super::super::aux_windows::changes(app, &half.id) {
+            seen.entry(format!("Windows.Changed:{id}")).or_insert(v);
+        }
+        return;
+    }
+    if name == "App.HostWindowClosed" {
+        half.host_window_closed_seq.set(super::app_meta::host_window_closed_seq());
+        return;
+    }
+    if name == "Workspace.Removed" {
+        half.workspace_removed_seq.set(super::app_meta::workspace_removed_seq());
+        return;
+    }
     if let Some((v, _)) = observe(app, &half.id, name) {
         seen.entry(name.to_owned()).or_insert(v);
     }
@@ -241,11 +372,15 @@ pub fn baseline(app: &App, half: &crate::plugin_host::Half, name: &str) {
 /// A session as `Data`, the record `Sessions:Get` returns.
 pub fn session_data(app: &App, id: &str) -> Data {
     let Some(info) = app.session(id) else { return Data::Nil };
+    let busy = app.subtree_running(&info.id);
+    let t = rune::Tracked::untracked(&app.transcripts).get(&info.id);
+    let status = super::session::session_status_for(app, info, busy, super::session::has_assistant_failure(t));
     map([
         ("id", Data::String(info.id.clone())),
         ("directory", Data::String(info.directory.clone())),
         ("title", Data::String(info.title.clone())),
-        ("busy", Data::Bool(app.subtree_running(&info.id))),
+        ("busy", Data::Bool(busy)),
+        ("status", Data::String(status.to_owned())),
         ("version", Data::Integer((session_version(app, id) >> 11) as i64)),
         ("cost", Data::Number(app.session_cost(id))),
     ])
