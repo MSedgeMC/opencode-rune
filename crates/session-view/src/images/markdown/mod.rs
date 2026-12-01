@@ -1,7 +1,12 @@
 //! Pictures for markdown in replies, as Desktop reads them: an image's file through the server
 //! (`readLocalImage`: a relative path in the session's directory, an absolute one in its own),
 //! a web image and an external link's favicon (`markdown.tsx`'s `markExternalLinkFavicons`)
-//! from the web. Each is fetched once on a worker thread and decoded by Rune's image cache.
+//! from the web. Each is fetched on a bounded worker pool and decoded by Rune's image cache, and
+//! local files revalidate cleanly via `If-None-Match` / `304 Not Modified` (matching official
+//! `packages/server/src/handlers/fs.ts:124-137`) when invalidated by file edits, mutating tools,
+//! reconnects, or session reopen.
+
+mod slot;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -11,28 +16,36 @@ use std::sync::{Arc, Mutex};
 
 use rune::{Image, ImageCache, Pixels, Waker};
 
-use super::cache::{FAVICON_MAX_PT, MD_MAX_PT, dimensions, display_scale, live_weight, load_thumb, md_effective_pt, scaled_weight};
+use super::cache::{FAVICON_MAX_PT, MD_MAX_PT, dimensions, display_scale, load_thumb, md_effective_pt, scaled_weight};
+use slot::{
+    FetchOutcome, Landed, Picture, Slot, SlotEffect, SlotEvent, Source, normalized_file_path, source_in_directory,
+    source_matches_file, step_slot,
+};
 
 /// Maximum decoded CPU pixel bytes kept in `MdStore`.
 pub(super) const MD_PIXEL_BUDGET: usize = 32 << 20;
 /// Tighter decoded pixel budget kept when resting (leaves room for active viewport markdown images).
 pub(super) const MD_REST_PIXEL_BUDGET: usize = 24 << 20;
-/// Maximum encoded bytes kept in `MdStore` across `Decoding` and `Held` slots.
+/// Maximum encoded bytes kept in `MdStore` across active and `Held` slots.
 pub(super) const MD_BYTES_BUDGET: usize = 24 << 20;
 /// Maximum simultaneous markdown image fetch+decode worker tasks (bounds peak RAM).
 const MAX_READERS: usize = 4;
 
 /// Reads a file through the server: `(directory, path)` to its bytes.
 pub type FileFetch = Arc<dyn Fn(&str, &str) -> Result<Vec<u8>, String> + Send + Sync>;
+
+/// Outcome of a conditional file fetch (`If-None-Match`).
+pub enum FileFetchResult {
+    /// File has not changed (`304 Not Modified`); keep the cached bytes and decoded pixels.
+    NotModified { etag: Option<String> },
+    /// Fresh bytes from the server (with optional `ETag` for future conditional revalidation).
+    Modified { bytes: Vec<u8>, etag: Option<String> },
+}
+
+/// Conditional file read: `(directory, path, if_none_match)` to `FileFetchResult`.
+pub type ConditionalFileFetch = Arc<dyn Fn(&str, &str, Option<&str>) -> Result<FileFetchResult, String> + Send + Sync>;
 /// Fetches a URL from the web.
 pub type WebFetch = Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>;
-
-/// What a source is fetched from.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum Source {
-    File { directory: String, path: String },
-    Web(String),
-}
 
 fn source_mime(source: &Source) -> &'static str {
     let name = match source {
@@ -49,18 +62,6 @@ fn source_mime(source: &Source) -> &'static str {
     }
 }
 
-/// Where a source's picture is.
-enum Slot {
-    Fetching,
-    /// The decoding/decoded scaled picture and its encoded bytes (kept intact so lightbox/copy/drag
-    /// always work; current-frame entries are protected from eviction).
-    Decoding { image: Image, bytes: Arc<[u8]>, size: Option<[u32; 2]>, weight: usize, last_used: u64, last_frame: u64 },
-    /// Its encoded bytes only: let go of its decoded CPU pixels (`rest` / LRU).
-    /// The next ask decodes them again, with no fetch.
-    Held { bytes: Arc<[u8]>, size: Option<[u32; 2]>, last_used: u64 },
-    Failed(String),
-}
-
 /// Where a site's favicon stands (`site-icon.tsx`'s `loading | loaded | failed`).
 pub enum SiteIcon {
     Loading,
@@ -71,7 +72,7 @@ pub enum SiteIcon {
 /// Where pictures are fetched from: the live server's file reads and the web.
 #[derive(Clone)]
 struct Fetches {
-    files: FileFetch,
+    files: ConditionalFileFetch,
     web: WebFetch,
 }
 
@@ -79,11 +80,18 @@ struct Fetches {
 /// copy before it connects, so images wait for the host's waker and fetches; the worker starts
 /// with the first image asked for, and a new fetch (a reconnect, another server) or waker
 /// starts a new one, the old one finishing what it was asked first.
-type ReadWork = (Source, f32, f32);
+struct ReadWork {
+    source: Source,
+    attempt: u64,
+    etag: Option<String>,
+    max_pt: f32,
+    scale: f32,
+}
+
 type ReadPool = Arc<Mutex<(VecDeque<ReadWork>, usize)>>;
 
 enum Enqueue {
-    /// Fetcher has no waker or fetch callback yet; leave slot absent so it retries once wired.
+    /// Fetcher has no waker or fetch callback yet; leave slot ready to retry once wired.
     Unready,
     Queued,
     Failed,
@@ -124,14 +132,7 @@ fn step(state: Fetcher, event: FetcherEvent) -> Fetcher {
     }
 }
 
-struct Landed {
-    image: Image,
-    bytes: Arc<[u8]>,
-    size: Option<[u32; 2]>,
-    weight: usize,
-}
-
-type FetchedEntry = (Source, Result<Landed, String>);
+type FetchedEntry = (Source, u64, Result<FetchOutcome, String>);
 
 /// The pictures markdown in replies shows, shared by every reply's view (`Rc`, so a view's
 /// closures can hold it).
@@ -141,12 +142,13 @@ pub struct MdStore {
     cache: RefCell<Option<Arc<ImageCache>>>,
     tick: Cell<u64>,
     frame: Cell<u64>,
+    attempts: Cell<u64>,
     slots: RefCell<HashMap<Source, Slot>>,
     /// What the readers fetched, already decoding (or a failure), waiting for the view.
     fetched: Arc<Mutex<Vec<FetchedEntry>>>,
     /// A fetch or decode finished since the host last polled: the view must run again.
     landed: Arc<AtomicBool>,
-    /// Counts fetches and decodes that finished, for the rows that draw pictures to rebuild.
+    /// Counts fetches, decodes, and invalidations, for the rows that draw pictures to rebuild.
     version: Arc<AtomicU64>,
 }
 
@@ -161,14 +163,88 @@ impl MdStore {
 
     /// Where files and web pictures come from (the live server, the web); without them every
     /// image shows its alt text and every link its globe. Pictures that failed are asked for
-    /// again, as the new server may have them.
+    /// again, as the new server may have them, and cached local files revalidate on next view.
     pub fn set_fetch(&self, files: FileFetch, web: WebFetch) {
+        let conditional: ConditionalFileFetch =
+            Arc::new(move |dir, path, _etag| files(dir, path).map(|bytes| FileFetchResult::Modified { bytes, etag: None }));
+        self.set_conditional_fetch(conditional, web);
+    }
+
+    /// Like [`Self::set_fetch`], but passes the cached `ETag` (`If-None-Match`) on revalidation
+    /// so unchanged files return `304 Not Modified` without re-downloading bytes.
+    pub fn set_conditional_fetch(&self, files: ConditionalFileFetch, web: WebFetch) {
         self.send(FetcherEvent::Fetch(Fetches { files, web }));
         self.slots.borrow_mut().retain(|_, slot| !matches!(slot, Slot::Failed(_)));
+        self.invalidate_matching(|s| matches!(s, Source::File { .. }), true);
         self.changed();
     }
 
-    /// Rows that showed alt text while pictures couldn't be fetched build again.
+    /// Marks cached local markdown image(s) matching `path` (resolved against `directory` when
+    /// relative) stale so the next render re-fetches fresh bytes without flashing blank. Returns
+    /// `true` when at least one cached entry was invalidated.
+    pub fn invalidate_file(&self, directory: Option<&str>, path: &str) -> bool {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let target = normalized_file_path(directory.unwrap_or(""), trimmed);
+        self.invalidate_matching(|s| source_matches_file(s, &target), true)
+    }
+
+    /// Marks every cached local markdown image inside `directory` stale, preserving `ETag`s so
+    /// unchanged files revalidate with `304 Not Modified`. Returns `true` if any entry changed.
+    pub fn invalidate_directory(&self, directory: &str) -> bool {
+        let trimmed = directory.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let dir = normalized_file_path(trimmed, "");
+        self.invalidate_matching(|s| source_in_directory(s, &dir), false)
+    }
+
+    /// Marks every cached local markdown image stale (never web images or favicons), preserving
+    /// `ETag`s so unchanged files revalidate with `304 Not Modified`.
+    pub fn invalidate_all_files(&self) -> bool {
+        self.invalidate_matching(|s| matches!(s, Source::File { .. }), false)
+    }
+
+    fn invalidate_matching(&self, predicate: impl Fn(&Source) -> bool, clear_etag: bool) -> bool {
+        self.land();
+        let keys: Vec<Source> = self.slots.borrow().keys().filter(|k| predicate(k)).cloned().collect();
+        if keys.is_empty() {
+            return false;
+        }
+        let mut any_changed = false;
+        let mut slots = self.slots.borrow_mut();
+        for key in keys {
+            let Some(slot) = slots.remove(&key) else { continue };
+            let (next, effect) = step_slot(slot, SlotEvent::Invalidate { clear_etag });
+            if matches!(effect, SlotEffect::Changed) {
+                any_changed = true;
+            }
+            if let Some(next) = next {
+                slots.insert(key, next);
+            }
+        }
+        drop(slots);
+        if any_changed {
+            self.changed();
+            self.wake();
+        }
+        any_changed
+    }
+
+    fn wake(&self) {
+        let waker = match &*self.fetcher.borrow() {
+            Fetcher::Unset { waker, .. } => waker.clone(),
+            Fetcher::Ready { waker, .. } | Fetcher::Running { waker, .. } => Some(waker.clone()),
+        };
+        if let Some(w) = waker {
+            w();
+        }
+    }
+
+    /// Rows that showed alt text or stale pictures build again.
     fn changed(&self) {
         self.version.fetch_add(1, Ordering::AcqRel);
         self.landed.store(true, Ordering::Release);
@@ -179,7 +255,7 @@ impl MdStore {
         *fetcher = step(std::mem::take(&mut *fetcher), event);
     }
 
-    /// Changes whenever a picture lands or decodes: a memoized row that draws pictures keys on it.
+    /// Changes whenever a picture lands, decodes, or invalidates: a memoized row keys on it.
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::Acquire)
     }
@@ -193,6 +269,12 @@ impl MdStore {
         let t = self.tick.get().wrapping_add(1);
         self.tick.set(t);
         t
+    }
+
+    fn next_attempt(&self) -> u64 {
+        let a = self.attempts.get().wrapping_add(1).max(1);
+        self.attempts.set(a);
+        a
     }
 
     pub(super) fn begin_frame(&self) {
@@ -215,18 +297,12 @@ impl MdStore {
 
     /// Header natural dimensions of markdown image `src`, if known.
     pub(super) fn natural_size(&self, directory: Option<&str>, src: &str) -> Option<[u32; 2]> {
-        match self.slots.borrow().get(&image_source(directory, src)?)? {
-            Slot::Decoding { size, .. } | Slot::Held { size, .. } => *size,
-            Slot::Fetching | Slot::Failed(_) => None,
-        }
+        self.land();
+        self.slots.borrow().get(&image_source(directory, src)?)?.natural_size()
     }
 
     fn failure(&self, source: &Source) -> Option<String> {
-        match self.slots.borrow().get(source)? {
-            Slot::Failed(reason) => Some(reason.clone()),
-            Slot::Decoding { image, .. } => image.error().map(|e| e.to_string()),
-            _ => None,
-        }
+        self.slots.borrow().get(source)?.failure()
     }
 
     pub(super) fn read_image(&self, directory: Option<&str>, src: &str) -> Result<Option<Image>, String> {
@@ -240,10 +316,8 @@ impl MdStore {
 
     /// Markdown image `src`'s encoded bytes, once they've landed.
     pub fn bytes(&self, directory: Option<&str>, src: &str) -> Option<Arc<[u8]>> {
-        match self.slots.borrow().get(&image_source(directory, src)?)? {
-            Slot::Decoding { bytes, .. } | Slot::Held { bytes, .. } => Some(bytes.clone()),
-            Slot::Fetching | Slot::Failed(_) => None,
-        }
+        self.land();
+        self.slots.borrow().get(&image_source(directory, src)?)?.bytes()
     }
 
     /// The favicon to draw before a link to `url`, once it has decoded: Google's favicon
@@ -278,44 +352,83 @@ impl MdStore {
         self.land();
         let now = self.next_tick();
         let cur_frame = self.frame.get();
-        let held = match self.slots.borrow_mut().get_mut(&source) {
-            Some(Slot::Decoding { image, last_used, last_frame, .. }) => {
-                *last_used = now;
-                *last_frame = cur_frame;
-                return Some(image.clone());
+        let existing = self.slots.borrow_mut().remove(&source);
+        if let Some(slot) = existing {
+            let attempt = self.next_attempt();
+            let (next, effect) = step_slot(slot, SlotEvent::Access { now, cur_frame, next_attempt: attempt });
+            match effect {
+                SlotEffect::Show(image) => {
+                    if let Some(next) = next {
+                        self.slots.borrow_mut().insert(source, next);
+                    }
+                    return Some(image);
+                }
+                SlotEffect::ShowAndEnqueue { image, attempt, etag } => {
+                    let scale = display_scale();
+                    let next = match self.enqueue(source.clone(), attempt, etag, max_pt, scale) {
+                        Enqueue::Queued => next,
+                        Enqueue::Unready | Enqueue::Failed => next.map(|s| match s {
+                            Slot::Reloading { previous, .. } => Slot::Stale(previous),
+                            other => other,
+                        }),
+                    };
+                    if let Some(next) = next {
+                        self.slots.borrow_mut().insert(source, next);
+                    }
+                    return Some(image);
+                }
+                SlotEffect::DecodeHeld { bytes, size, etag } => {
+                    let scale = display_scale();
+                    let eff_pt = md_effective_pt(size, max_pt);
+                    let Some(cache) = self.cache() else {
+                        if let Some(next) = next {
+                            self.slots.borrow_mut().insert(source, next);
+                        }
+                        return None;
+                    };
+                    let (image, max_px) = load_thumb(&cache, bytes.clone(), source_mime(&source), size, eff_pt, scale);
+                    let weight = scaled_weight(size, max_px);
+                    self.slots.borrow_mut().insert(
+                        source.clone(),
+                        Slot::Decoding(Picture { image: image.clone(), bytes, size, etag, weight, last_used: now, last_frame: cur_frame }),
+                    );
+                    self.trim_pinned(MD_PIXEL_BUDGET, MD_BYTES_BUDGET, Some(&source));
+                    return Some(image);
+                }
+                SlotEffect::None | SlotEffect::Changed | SlotEffect::Enqueue { .. } => {
+                    if let Some(next) = next {
+                        self.slots.borrow_mut().insert(source, next);
+                    }
+                    return None;
+                }
             }
-            Some(Slot::Fetching | Slot::Failed(_)) => return None,
-            Some(Slot::Held { bytes, size, .. }) => Some((bytes.clone(), *size)),
-            None => None,
-        };
-        if let Some((bytes, size)) = held {
-            let scale = display_scale();
-            let eff_pt = md_effective_pt(size, max_pt);
-            let cache = self.cache()?;
-            let (image, max_px) = load_thumb(&cache, bytes.clone(), source_mime(&source), size, eff_pt, scale);
-            let weight = scaled_weight(size, max_px);
-            self.slots.borrow_mut().insert(source.clone(), Slot::Decoding { image: image.clone(), bytes, size, weight, last_used: now, last_frame: cur_frame });
-            self.trim_pinned(MD_PIXEL_BUDGET, MD_BYTES_BUDGET, Some(&source));
-            return Some(image);
         }
         let scale = display_scale();
-        match self.enqueue(source.clone(), max_pt, scale) {
+        let attempt = self.next_attempt();
+        match self.enqueue(source.clone(), attempt, None, max_pt, scale) {
             Enqueue::Unready => {}
-            Enqueue::Queued => { self.slots.borrow_mut().insert(source, Slot::Fetching); }
-            Enqueue::Failed => { self.slots.borrow_mut().insert(source, Slot::Failed("Image reader stopped".into())); }
+            Enqueue::Queued => {
+                self.slots.borrow_mut().insert(source, Slot::Fetching { attempt });
+            }
+            Enqueue::Failed => {
+                self.slots.borrow_mut().insert(source, Slot::Failed("Image reader stopped".into()));
+            }
         }
         None
     }
 
-    /// Drops all decoded CPU pixels, keeping encoded bytes within `MD_BYTES_BUDGET`.
+    /// Drops all decoded CPU pixels, keeping non-stale encoded bytes within `MD_BYTES_BUDGET`.
     pub fn rest(&self) {
         self.land();
-        for slot in self.slots.borrow_mut().values_mut() {
-            if let Slot::Decoding { image, bytes, size, last_used, .. } = slot {
-                let sz = (*size).or_else(|| image.size());
-                *slot = Slot::Held { bytes: bytes.clone(), size: sz, last_used: *last_used };
+        let mut slots = self.slots.borrow_mut();
+        slots.retain(|_, s| !matches!(s, Slot::Stale(_)));
+        for slot in slots.values_mut() {
+            if let Slot::Decoding(p) = slot {
+                let sz = p.size.or_else(|| p.image.size());
+                *slot = Slot::Held { bytes: p.bytes.clone(), size: sz, etag: p.etag.clone(), last_used: p.last_used };
             }
         }
+        drop(slots);
         self.trim_pinned(0, MD_BYTES_BUDGET, None);
     }
 
@@ -327,55 +440,49 @@ impl MdStore {
     /// `pin` or entries touched in the current render frame.
     fn trim_pinned(&self, pixel_budget: usize, bytes_budget: usize, pin: Option<&Source>) {
         let mut slots = self.slots.borrow_mut();
-        let mut pixels: usize = slots
-            .values()
-            .map(|s| match s { Slot::Decoding { image, weight, .. } => live_weight(image, *weight), _ => 0 })
-            .sum();
+        let mut pixels: usize = slots.values().map(Slot::pixel_weight).sum();
         let cur_frame = (self.frame.get() > 0).then(|| self.frame.get());
         while pixels > pixel_budget {
             let oldest = slots
                 .iter()
                 .filter(|(k, _)| pin != Some(*k))
-                .filter_map(|(k, s)| match s {
-                    Slot::Decoding { last_used, last_frame, .. } if cur_frame != Some(*last_frame) => Some((k.clone(), *last_used)),
-                    _ => None,
-                })
+                .filter_map(|(k, s)| s.evictable_pixels(cur_frame).map(|t| (k.clone(), t)))
                 .min_by_key(|(_, t)| *t)
                 .map(|(k, _)| k);
             let Some(k) = oldest else { break };
-            if let Some(slot) = slots.get_mut(&k)
-                && let Slot::Decoding { image, bytes, size, weight, last_used, .. } = slot
-            {
-                pixels = pixels.saturating_sub(live_weight(image, *weight));
-                let sz = (*size).or_else(|| image.size());
-                *slot = Slot::Held { bytes: bytes.clone(), size: sz, last_used: *last_used };
+            match slots.remove(&k) {
+                Some(Slot::Decoding(p)) => {
+                    pixels = pixels.saturating_sub(p.pixel_weight());
+                    let sz = p.size.or_else(|| p.image.size());
+                    slots.insert(k, Slot::Held { bytes: p.bytes, size: sz, etag: p.etag, last_used: p.last_used });
+                }
+                Some(Slot::Stale(p)) => {
+                    // Never demote stale bytes into Held: drop them so the next view fetches fresh.
+                    pixels = pixels.saturating_sub(p.pixel_weight());
+                }
+                Some(other) => {
+                    slots.insert(k, other);
+                    break;
+                }
+                None => break,
             }
         }
-        let mut bytes_total: usize = slots
-            .values()
-            .map(|s| match s { Slot::Decoding { bytes, .. } | Slot::Held { bytes, .. } => bytes.len(), _ => 0 })
-            .sum();
+        let mut bytes_total: usize = slots.values().map(Slot::encoded_bytes).sum();
         while bytes_total > bytes_budget {
             let oldest = slots
                 .iter()
                 .filter(|(k, _)| pin != Some(*k))
-                .filter_map(|(k, s)| match s {
-                    Slot::Held { last_used, .. } => Some((k.clone(), false, *last_used)),
-                    Slot::Decoding { last_used, last_frame, .. } if cur_frame != Some(*last_frame) => Some((k.clone(), true, *last_used)),
-                    _ => None,
-                })
+                .filter_map(|(k, s)| s.evictable_bytes(cur_frame).map(|(active, t)| (k.clone(), active, t)))
                 .min_by_key(|(_, active, t)| (*active, *t))
                 .map(|(k, _, _)| k);
             let Some(k) = oldest else { break };
-            if let Some(removed) = slots.remove(&k)
-                && let Slot::Decoding { bytes, .. } | Slot::Held { bytes, .. } = removed
-            {
-                bytes_total = bytes_total.saturating_sub(bytes.len());
+            if let Some(removed) = slots.remove(&k) {
+                bytes_total = bytes_total.saturating_sub(removed.encoded_bytes());
             }
         }
     }
 
-    /// Takes what the readers fetched: each picture already decoding.
+    /// Takes what the readers fetched: each picture already decoding, or `304 Not Modified`.
     fn land(&self) {
         let fetched = std::mem::take(&mut *self.fetched.lock().unwrap_or_else(|e| e.into_inner()));
         if fetched.is_empty() {
@@ -383,14 +490,36 @@ impl MdStore {
         }
         let now = self.next_tick();
         let cur_frame = self.frame.get();
+        let scale = display_scale();
         let mut last = None;
-        for (source, read) in fetched {
-            let slot = match read {
-                Ok(l) => Slot::Decoding { image: l.image, bytes: l.bytes, size: l.size, weight: l.weight, last_used: now, last_frame: cur_frame },
-                Err(reason) => Slot::Failed(reason),
+        for (source, attempt, read) in fetched {
+            let Some(existing) = self.slots.borrow_mut().remove(&source) else { continue };
+            let next_attempt = self.next_attempt();
+            let (next, effect) = step_slot(
+                existing,
+                SlotEvent::Landed { attempt, result: read, now, cur_frame, next_attempt },
+            );
+            let next = match effect {
+                SlotEffect::Enqueue { attempt, etag } => {
+                    let max_pt = match source {
+                        Source::Web(ref url) if url.contains("/favicons") || url.ends_with("/favicon.ico") => FAVICON_MAX_PT,
+                        _ => MD_MAX_PT,
+                    };
+                    match self.enqueue(source.clone(), attempt, etag, max_pt, scale) {
+                        Enqueue::Queued => next,
+                        Enqueue::Unready | Enqueue::Failed => next.and_then(|s| match s {
+                            Slot::Reloading { previous, .. } => Some(Slot::Stale(previous)),
+                            Slot::Fetching { .. } => None,
+                            other => Some(other),
+                        }),
+                    }
+                }
+                _ => next,
             };
             last = Some(source.clone());
-            self.slots.borrow_mut().insert(source, slot);
+            if let Some(next) = next {
+                self.slots.borrow_mut().insert(source, next);
+            }
         }
         self.trim_pinned(MD_PIXEL_BUDGET, MD_BYTES_BUDGET, last.as_ref());
     }
@@ -413,7 +542,7 @@ impl MdStore {
 
     /// Queues `source` into a bounded worker pool (`MAX_READERS` concurrent fetches/decodes) so
     /// replies with dozens of markdown images never spike RAM with unbounded parallel reads.
-    fn enqueue(&self, source: Source, max_pt: f32, scale: f32) -> Enqueue {
+    fn enqueue(&self, source: Source, attempt: u64, etag: Option<String>, max_pt: f32, scale: f32) -> Enqueue {
         let state = match &*self.fetcher.borrow() {
             Fetcher::Running { fetch, waker, pool } => Some((fetch.clone(), waker.clone(), Some(pool.clone()))),
             Fetcher::Ready { fetch, waker } => Some((fetch.clone(), waker.clone(), None)),
@@ -428,7 +557,10 @@ impl MdStore {
                 pool
             }
         };
-        struct ActiveGuard { pool: ReadPool, armed: bool }
+        struct ActiveGuard {
+            pool: ReadPool,
+            armed: bool,
+        }
         impl Drop for ActiveGuard {
             fn drop(&mut self) {
                 if self.armed {
@@ -438,9 +570,9 @@ impl MdStore {
             }
         }
         let Some(cache) = self.cache() else { return Enqueue::Unready };
-        let key_for_rollback = source.clone();
+        let key_for_rollback = (source.clone(), attempt);
         let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
-        p.0.push_back((source, max_pt, scale));
+        p.0.push_back(ReadWork { source, attempt, etag, max_pt, scale });
         if p.1 >= MAX_READERS {
             return Enqueue::Queued;
         }
@@ -462,20 +594,29 @@ impl MdStore {
                         }
                     }
                 };
-                let (source, max_pt, scale) = next;
-                let bytes = match &source {
-                    Source::File { directory, path } => (fetch.files)(directory, path),
-                    Source::Web(url) => (fetch.web)(url),
+                let ReadWork { source, attempt, etag, max_pt, scale } = next;
+                let read = match &source {
+                    Source::File { directory, path } => (fetch.files)(directory, path, etag.as_deref()).map(|res| match res {
+                        FileFetchResult::NotModified { etag } => FetchOutcome::NotModified { etag },
+                        FileFetchResult::Modified { bytes, etag } => {
+                            let bytes: Arc<[u8]> = bytes.into();
+                            let size = dimensions(&bytes);
+                            let eff_pt = md_effective_pt(size, max_pt);
+                            let (image, max_px) = load_thumb(&cache, bytes.clone(), source_mime(&source), size, eff_pt, scale);
+                            let weight = scaled_weight(size, max_px);
+                            FetchOutcome::Modified(Landed { image, bytes, size, etag, weight })
+                        }
+                    }),
+                    Source::Web(url) => (fetch.web)(url).map(|bytes| {
+                        let bytes: Arc<[u8]> = bytes.into();
+                        let size = dimensions(&bytes);
+                        let eff_pt = md_effective_pt(size, max_pt);
+                        let (image, max_px) = load_thumb(&cache, bytes.clone(), source_mime(&source), size, eff_pt, scale);
+                        let weight = scaled_weight(size, max_px);
+                        FetchOutcome::Modified(Landed { image, bytes, size, etag: None, weight })
+                    }),
                 };
-                let read = bytes.map(|bytes| {
-                    let bytes: Arc<[u8]> = bytes.into();
-                    let size = dimensions(&bytes);
-                    let eff_pt = md_effective_pt(size, max_pt);
-                    let (image, max_px) = load_thumb(&cache, bytes.clone(), source_mime(&source), size, eff_pt, scale);
-                    let weight = scaled_weight(size, max_px);
-                    Landed { image, bytes, size, weight }
-                });
-                fetched.lock().unwrap_or_else(|e| e.into_inner()).push((source, read));
+                fetched.lock().unwrap_or_else(|e| e.into_inner()).push((source, attempt, read));
                 version.fetch_add(1, Ordering::AcqRel);
                 landed.store(true, Ordering::Release);
                 waker();
@@ -488,7 +629,7 @@ impl MdStore {
         let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
         p.1 = p.1.saturating_sub(1);
         if p.1 == 0 {
-            if let Some(pos) = p.0.iter().rposition(|(s, _, _)| *s == key_for_rollback) {
+            if let Some(pos) = p.0.iter().rposition(|w| w.source == key_for_rollback.0 && w.attempt == key_for_rollback.1) {
                 p.0.remove(pos);
             }
             Enqueue::Failed
