@@ -214,11 +214,6 @@ pub trait WidgetsHost {
     /// message, line?, column? }`), off the UI thread. With `ask` (the user's "Ask agent to fix
     /// it"), it goes to the agent too, and the job answers with [`asked`].
     fn post_report(&mut self, session: &str, message: &str, call: &str, error: Value, ask: bool);
-    /// Where the OS cursor is on screen, for a widget capturing the pointer; `None` where it
-    /// can't be read.
-    fn pointer_at(&self) -> Option<[f64; 2]>;
-    /// Puts the OS cursor back at `to` (from [`WidgetsHost::pointer_at`]).
-    fn warp_pointer(&mut self, to: [f64; 2]);
     /// Whether the window is OS full screen now; `None` without a window (a headless run).
     fn window_full_screen(&self) -> Option<bool>;
     /// Dev mode: a live widget's `fetch` may reach the local network (`allowLocalNetwork`).

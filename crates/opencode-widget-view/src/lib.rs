@@ -29,35 +29,14 @@ use rune_kit::Kit;
 
 pub use face::{CLOSE, CLOSE_INSET, EXPAND, PAD, Words, close_area, frame, placeholder, screen, summary};
 
-/// The button a press used, as DOM `button` numbers it.
-pub(crate) fn button(tx: &Tx) -> u8 {
-    match tx.button() {
-        rune::PointerButton::Primary => 0,
-        rune::PointerButton::Middle => 1,
-        _ => 2,
-    }
-}
-
-/// A canvas (2D or GPU) heard the pointer at `at`: with the pointer captured it goes to the host
-/// as captured input (true), and a press takes focus first.
-pub(crate) fn captured<S: 'static>(hooks: &Hooks<S>, s: &mut S, id: Option<&str>, kind: opencode_widget::PointerKind, at: [f32; 2], tx: &mut Tx) -> bool {
+/// A canvas (2D or GPU) heard the pointer: a press takes focus first, and with the pointer
+/// captured it is the host's (true), which hears it from the window's pointer lock.
+pub(crate) fn captured<S: 'static>(hooks: &Hooks<S>, s: &mut S, id: Option<&str>, kind: opencode_widget::PointerKind, tx: &mut Tx) -> bool {
     let Some(input) = hooks.input.clone() else { return false };
-    if !(hooks.local)(s).captured() {
-        if kind == opencode_widget::PointerKind::Down {
-            input(s, Input::Press, tx);
-        }
-        return (hooks.local)(s).captured() && kind == opencode_widget::PointerKind::Down;
+    if !(hooks.local)(s).captured() && kind == opencode_widget::PointerKind::Down {
+        input(s, Input::Press { id }, tx);
     }
-    input(s, Input::Captured { id, kind, at, button: button(tx) }, tx)
-}
-/// The pointer left a canvas: when captured, the host puts it back where capture began, so its
-/// moves reach the canvas again.
-pub(crate) fn left<S: 'static>(hooks: &Hooks<S>, s: &mut S, tx: &mut Tx) {
-    if let Some(input) = hooks.input.clone()
-        && (hooks.local)(s).captured()
-    {
-        input(s, Input::Left, tx);
-    }
+    (hooks.local)(s).captured()
 }
 pub use local::{DEBOUNCE_S, Local};
 
@@ -143,14 +122,8 @@ pub struct Recorded<S> {
 pub enum Input<'a> {
     /// A key pressed (`up`: released) while the widget or a control in it has focus.
     Key { event: &'a rune::KeyEvent, up: bool },
-    /// A press inside the widget: it takes focus, and a capture it asked for.
-    Press,
-    /// The pointer while captured, at `at` (logical points in the element that heard it):
-    /// moving, or a button going down or up.
-    Captured { id: Option<&'a str>, kind: opencode_widget::PointerKind, at: [f32; 2], button: u8 },
-    /// The captured pointer left the canvas that hears it: one move took it past the edge
-    /// before it drifted far enough to be put back.
-    Left,
+    /// A press inside the widget (on canvas node `id`): it takes focus, and a capture it asked for.
+    Press { id: Option<&'a str> },
 }
 
 /// Where the host takes [`Input`]; true when it took it.

@@ -51,7 +51,7 @@ pub(crate) fn view<S: 'static>(cx: &Cx<S>, path: &str, id: Option<&str>, height:
     // Hover tells `draw` where the pointer is; it isn't an event.
     let (lens, key, h, cid, live) = (hooks.local.clone(), path.to_owned(), hooks.clone(), id.map(str::to_owned), cx.live);
     b = b.on_pointer_move_local(move |s: &mut S, p, tx: &mut Tx| {
-        if crate::captured(&h, s, cid.as_deref(), PointerKind::Move, [p.x, p.y], tx) {
+        if crate::captured(&h, s, cid.as_deref(), PointerKind::Move, tx) {
             return;
         }
         let down = (lens)(s).canvas(&key).and_then(|c| c.pointer).is_some_and(|p| p.down);
@@ -68,11 +68,10 @@ pub(crate) fn view<S: 'static>(cx: &Cx<S>, path: &str, id: Option<&str>, height:
             h.send(s, WidgetEvent::hover(id.clone(), f64::from(p.x), f64::from(p.y), f64::from(size[0]), f64::from(size[1]), close), tx);
         }
     });
-    let (lens, key, h) = (hooks.local.clone(), path.to_owned(), hooks.clone());
-    b = b.on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
+    let (lens, key) = (hooks.local.clone(), path.to_owned());
+    b = b.on_hover_change(move |s: &mut S, inside, _tx: &mut Tx| {
         if !inside {
             (lens)(s).canvas_event(&key, Event::Pointer(None));
-            crate::left(&h, s, tx);
         }
     });
     let live = cx.live;
@@ -85,7 +84,7 @@ pub(crate) fn view<S: 'static>(cx: &Cx<S>, path: &str, id: Option<&str>, height:
             Phase::Move => PointerKind::Move,
             Phase::Up => PointerKind::Up,
         };
-        if crate::captured(&hooks, s, id.as_deref(), phase, [d.x, d.y], tx) {
+        if crate::captured(&hooks, s, id.as_deref(), phase, tx) {
             return;
         }
         let down = d.phase != Phase::Up;

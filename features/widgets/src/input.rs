@@ -10,20 +10,16 @@
 //! ```
 //!
 //! Focused, the widget's keys go to its widget template (`key` events), except Cmd chords (Ctrl off
-//! macOS), which the app keeps; Esc is never delivered. Captured, the cursor hides, presses
-//! arrive as `down`/`up` with their button and moves as relative `dx`, `dy`; the cursor is put
-//! back where capture began as it drifts (`WidgetsHost::warp_pointer`), or when one move took it
-//! off the canvas, so it stays over the widget. Releasing sends `up` for keys still held, `focus: false`, and `capture: false` if it
+//! macOS), which the app keeps; Esc is never delivered. Captured, the window locks and hides the
+//! pointer (`Tx::set_pointer_mode`): presses arrive as `down`/`up` with their button and moves as
+//! its raw relative `dx`, `dy`. Releasing sends `up` for keys still held, `focus: false`, and `capture: false` if it
 //! held the pointer.
 
-use opencode_widget::{Event, Key, PointerKind, WidgetEvent};
+use opencode_widget::{Event, Key, WidgetEvent};
 use opencode_widget_view::Input;
-use rune::Tx;
+use rune::{PointerMode, Tx};
 
 use crate::{WidgetsHost, advance, live};
-
-/// How far the hidden cursor may drift from where capture began before it is put back.
-const DRIFT: f32 = 24.0;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Focus {
@@ -35,9 +31,8 @@ pub enum Focus {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Capture {
     Off,
-    /// Held: the cursor's place on screen when granted, and where the element that hears it saw
-    /// it then and last.
-    On { home: Option<[f64; 2]>, at_home: Option<[f32; 2]>, last: Option<[f32; 2]> },
+    /// Held, by the canvas node whose press granted it (`""` for none).
+    On { node: String },
 }
 
 /// Sends `event` to widget `id`'s widget template: its `update`, or its live program.
@@ -146,78 +141,53 @@ pub fn take(host: &mut dyn WidgetsHost, id: &str, input: Input<'_>, tx: &mut Tx)
             tell(host, id, WidgetEvent::key(&key));
             true
         }
-        Input::Press => {
+        Input::Press { id: node } => {
             focus(host, id);
             let key = if host.widgets().screen.is(id) { format!("widget-screen-{id}") } else { format!("widget-{id}") };
             tx.focus(key, false);
             let wants = host.widgets().entries.get(id).is_some_and(|e| e.wants_capture());
-            let home = host.pointer_at();
             if let Focus::Focused { capture: c @ Capture::Off, .. } = &mut host.widgets_mut().focus
                 && wants
             {
-                *c = Capture::On { home, at_home: None, last: None };
+                *c = Capture::On { node: node.unwrap_or("").to_owned() };
+                // The lock takes the press's release: the press ends here, so Esc isn't spent ending it.
+                tx.cancel_pointer();
                 show(host, id);
                 tell(host, id, WidgetEvent::capture(true));
             }
             true
         }
-        Input::Captured { id: node, kind, at, button } => {
-            let node = node.unwrap_or("").to_owned();
-            let mut warp = None;
-            let event = {
-                let Focus::Focused { id: f, capture: Capture::On { home, at_home, last }, .. } = &mut host.widgets_mut().focus else { return false };
-                if f != id {
-                    return false;
-                }
-                match kind {
-                    PointerKind::Move => {
-                        let base = at_home.get_or_insert(at);
-                        let from = last.replace(at).unwrap_or(at);
-                        // Drifted off: back where capture began, which the next move counts from.
-                        if (at[0] - base[0]).abs() > DRIFT || (at[1] - base[1]).abs() > DRIFT {
-                            warp = *home;
-                            if warp.is_some() {
-                                *last = Some(*base);
-                            }
-                        }
-                        let (dx, dy) = (at[0] - from[0], at[1] - from[1]);
-                        if dx == 0.0 && dy == 0.0 {
-                            None
-                        } else {
-                            Some(WidgetEvent::captured_move(node, f64::from(dx), f64::from(dy)))
-                        }
-                    }
-                    PointerKind::Down => Some(WidgetEvent::captured_button(node, true, button)),
-                    PointerKind::Up => Some(WidgetEvent::captured_button(node, false, button)),
-                }
-            };
-            if let Some(to) = warp {
-                host.warp_pointer(to);
-            }
-            if let Some(event) = event {
-                tell(host, id, event);
-            }
-            true
-        }
-        // One move took the hidden cursor off the canvas, where its moves don't reach: back where
-        // capture began, which the next move counts from (that one move's motion is lost).
-        Input::Left => {
-            let Focus::Focused { id: f, capture: Capture::On { home, at_home, last }, .. } = &mut host.widgets_mut().focus else { return false };
-            if f != id {
-                return false;
-            }
-            let Some(to) = *home else { return true };
-            *last = *at_home;
-            host.warp_pointer(to);
-            true
-        }
+    }
+}
+
+/// Checks what the focused widget holds ([`check`]), and locks the pointer while it holds it
+/// captured: the motion and buttons the lock heard since go to it.
+pub(crate) fn poll(host: &mut dyn WidgetsHost, tx: &mut Tx) {
+    check(host, tx);
+    let Focus::Focused { id, capture: Capture::On { node }, .. } = host.widgets().focus.clone() else {
+        tx.set_pointer_mode(PointerMode::FREE);
+        return;
+    };
+    tx.set_pointer_mode(PointerMode::locked());
+    let [dx, dy] = tx.take_raw_pointer_motion();
+    if dx != 0.0 || dy != 0.0 {
+        tell(host, &id, WidgetEvent::captured_move(node.clone(), f64::from(dx), f64::from(dy)));
+    }
+    for b in tx.take_raw_pointer_buttons() {
+        // As DOM `button` numbers it.
+        let button = match b.button {
+            rune::PointerButton::Primary => 0,
+            rune::PointerButton::Middle => 1,
+            _ => 2,
+        };
+        tell(host, &id, WidgetEvent::captured_button(node.clone(), b.pressed, button));
     }
 }
 
 /// Lets go when the focused widget closed, went away, or its session isn't shown (unless it is
 /// full screen), when focus moved outside it, and gives the pointer back when the widget no
 /// longer asks for it.
-pub(crate) fn poll(host: &mut dyn WidgetsHost, tx: &mut Tx) {
+fn check(host: &mut dyn WidgetsHost, tx: &mut Tx) {
     let Focus::Focused { id, capture, .. } = host.widgets().focus.clone() else { return };
     let shown = host.widget_session().map(|s| s.0);
     let Some(e) = host.widgets().entries.get(&id) else {

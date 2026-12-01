@@ -285,7 +285,7 @@ fn keyboard<S: 'static>(look: &Look, local: &Local, hooks: &Hooks<S>, frame: El)
         .on_key_up(move |s: &mut S, ev, tx| up(s, crate::Input::Key { event: ev, up: true }, tx))
         .on_drag(move |s: &mut S, d: &mut rune::Drag, tx: &mut Tx| {
             if d.phase == rune::Phase::Down {
-                press(s, crate::Input::Press, tx);
+                press(s, crate::Input::Press { id: None }, tx);
             }
         });
     // A tiny hint: what the widget holds (the keyboard, or the pointer too) and the key that lets go.
