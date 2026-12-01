@@ -187,9 +187,8 @@ pub fn frame<S: 'static>(look: &Look, local: &Local, hooks: Option<&Hooks<S>>, f
     if let Some(h) = hooks {
         let lens = h.local.clone();
         frame = match look.band {
-            // Any of it near its viewport, as the official client's observer: `on_visible` wants
-            // half of it in the window, which a card taller than the window and narrower than
-            // half of it (a long table) never is, so its run stayed paused while on screen.
+            // Any of it near its viewport, as the official client's observer, rather than
+            // `on_visible`'s half of what the window can show of it.
             Some([top, bottom]) => frame.on_drawn_layout_tx(move |s: &mut S, [_, y, _, height], tx: &mut Tx| {
                 let on = y < bottom + crate::ROOT_MARGIN && y + height > top - crate::ROOT_MARGIN;
                 if (lens)(s).set_shown(on) {

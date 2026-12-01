@@ -86,7 +86,7 @@ pub struct Look<'a> {
     pub fullscreen: bool,
     /// Where its timeline's scroll viewport shows, `[top, bottom]` in window points: the widget
     /// counts as shown while any of it is within [`ROOT_MARGIN`] of it. `None` where there's no
-    /// such viewport: shown is half of it in the window (`El::on_visible`).
+    /// such viewport: shown is half of what the window can show of it (`El::on_visible`).
     pub band: Option<[f32; 2]>,
 }
 
