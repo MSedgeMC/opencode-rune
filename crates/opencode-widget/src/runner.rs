@@ -283,7 +283,7 @@ impl Program {
             DiagnosticKind::TimeoutExceeded => Error::Timeout(budget),
             DiagnosticKind::MemoryLimitExceeded => Error::Script { message: heap_exceeded(), location: None },
             DiagnosticKind::ParseError | DiagnosticKind::UnsupportedSyntax if d.location.is_none() => Error::Compile(d.message_lossy()),
-            _ => Error::Script { message: d.message_lossy(), location: d.location },
+            _ => Error::Script { message: widget_wire::failure_message(&d.message_lossy()).to_owned(), location: d.location },
         })?;
         Ok((rest, view))
     }

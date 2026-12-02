@@ -293,7 +293,7 @@ impl Link {
                 Err(d) if d.kind == DiagnosticKind::SliceExceeded => Ended::Failed(format!("The widget ran for more than {SLICE_MS} ms without awaiting, so it was stopped.")),
                 Err(d) => {
                     at = d.location;
-                    Ended::Failed(d.message_lossy())
+                    Ended::Failed(widget_wire::failure_message(&d.message_lossy()).to_owned())
                 }
             },
             Ok(RunOutcome::Suspended(_)) => Ended::Broke("the widget stopped".into()),

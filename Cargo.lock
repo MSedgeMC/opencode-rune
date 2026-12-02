@@ -7497,7 +7497,7 @@ dependencies = [
 [[package]]
 name = "widget-wire"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?rev=d8b0f68fcb1bfbafd4f55f8c656321930267aa59#d8b0f68fcb1bfbafd4f55f8c656321930267aa59"
+source = "git+https://github.com/anomalyco/opencode?rev=39104e393950aa647edc0726b4ac62158bb4a4d2#39104e393950aa647edc0726b4ac62158bb4a4d2"
 dependencies = [
  "psychoscript",
  "psychoscript-gpu",

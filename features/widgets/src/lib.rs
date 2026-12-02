@@ -627,14 +627,12 @@ pub fn draw_canvases(host: &mut dyn WidgetsHost, now: f64, tx: &mut Tx) -> bool 
     true
 }
 
-/// An interpreter message as the widget template's author reads it: its `(line N, col M)`, counted in
-/// the program, counted in the widget template's source instead (less the prelude's `offset` lines).
+/// An interpreter message as the widget template's author reads it: with `(line N, col M)` counted in
+/// the widget template's source (less the prelude's `offset` lines), in place of the program's if it has one.
 pub(crate) fn in_source(message: &str, location: Option<(u32, u32)>, offset: u32) -> String {
     let Some((line, column)) = location.filter(|(l, _)| *l > offset) else { return message.to_owned() };
-    match message.strip_suffix(&format!(" (line {line}, col {column})")) {
-        Some(head) => format!("{head} (line {}, col {column})", line - offset),
-        None => message.to_owned(),
-    }
+    let head = message.strip_suffix(&format!(" (line {line}, col {column})")).unwrap_or(message);
+    format!("{head} (line {}, col {column})", line - offset)
 }
 
 /// A client error widget `id` hit (`widgets.md`, Failures): this client's bug, never reported;

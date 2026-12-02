@@ -30,8 +30,9 @@ psychoscript = { version = "0.1", optional = true }
 # GPU canvases' replay (`widgets-gpu.md`): checks and replays a live program's WebGPU batches on wgpu.
 # From crates.io (0.1.0, PsychoScript `dev` 2ef493f), as `widget-wire` takes it.
 psychoscript-gpu = { version = "0.1", optional = true }
-# The `wgsl` shorthand (`widget_wire::shorthand`): opencode `widgets` d8b0f68f's `packages/widgets-rs`.
-widget-wire = { git = "https://github.com/anomalyco/opencode", rev = "d8b0f68fcb1bfbafd4f55f8c656321930267aa59", optional = true }
+# The `wgsl` shorthand (`widget_wire::shorthand`) and failures' messages (`widget_wire::failure_message`): opencode
+# `widgets-ps-align` 39104e39's `packages/widgets-rs` (temporary, until it is merged into `widgets`).
+widget-wire = { git = "https://github.com/anomalyco/opencode", rev = "39104e393950aa647edc0726b4ac62158bb4a4d2", optional = true }
 wgpu = { version = "30", default-features = false, optional = true }
 # `Device::poll` that returns a lost device as an error (`health::poll`): Rune's wait on the GPU.
 rune-staging = { workspace = true, optional = true }
