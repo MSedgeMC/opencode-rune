@@ -4845,9 +4845,9 @@ dependencies = [
 
 [[package]]
 name = "psychoscript"
-version = "0.1.3"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "adb662245d78ec40ac70e21589e0d6c593474d42f5683a97a0578448c7421195"
+checksum = "438ead6a81641761669e43aff4db3fd71c2454c4a718ab35bff61ed30579cb34"
 dependencies = [
  "fixed_decimal",
  "icu_calendar",
@@ -7497,7 +7497,7 @@ dependencies = [
 [[package]]
 name = "widget-wire"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/opencode?rev=39104e393950aa647edc0726b4ac62158bb4a4d2#39104e393950aa647edc0726b4ac62158bb4a4d2"
+source = "git+https://github.com/anomalyco/opencode?rev=dc52f0d11d119bba52ebc47661ee218d7cd89d8f#dc52f0d11d119bba52ebc47661ee218d7cd89d8f"
 dependencies = [
  "psychoscript",
  "psychoscript-gpu",
