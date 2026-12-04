@@ -98,6 +98,7 @@ mod tests {
     fn bare_server_address_cases() {
         assert_eq!(bare_server_address("localhost"), Some("http://localhost".to_owned()));
         assert_eq!(bare_server_address("mybox.ts.net"), Some("http://mybox.ts.net".to_owned()));
+        assert_eq!(bare_server_address("mybox.ts.net/"), Some("http://mybox.ts.net".to_owned()));
         assert_eq!(bare_server_address("[::1]:4096"), Some("http://[::1]:4096".to_owned()));
         assert_eq!(bare_server_address("pairing-code"), None);
         assert_eq!(bare_server_address("example.com/path"), None);
@@ -138,13 +139,21 @@ mod tests {
             })
         );
 
-        // opencode://pair deep link
+        // opencode://pair deep link (%20 decodes to space; literal '+' is preserved)
+        assert_eq!(
+            pairing_link("opencode://pair?code=c1&url=http%3A%2F%2F192.168.1.5%3A4096&name=My%20Box"),
+            Some(Link {
+                urls: vec!["http://192.168.1.5:4096".to_owned()],
+                code: "c1".to_owned(),
+                name: Some("My Box".to_owned()),
+            })
+        );
         assert_eq!(
             pairing_link("opencode://pair?code=c1&url=http%3A%2F%2F192.168.1.5%3A4096&name=My+Box"),
             Some(Link {
                 urls: vec!["http://192.168.1.5:4096".to_owned()],
                 code: "c1".to_owned(),
-                name: Some("My Box".to_owned()),
+                name: Some("My+Box".to_owned()),
             })
         );
     }

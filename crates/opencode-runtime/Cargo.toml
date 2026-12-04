@@ -14,5 +14,9 @@ rune.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 
+[dev-dependencies]
+http = "1"
+opencode-search = { path = "../opencode-search" }
+
 [lints]
 workspace = true
