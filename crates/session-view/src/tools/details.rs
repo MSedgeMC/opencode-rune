@@ -217,6 +217,24 @@ fn section<S: TimelineHost>(s: &S, p: &Pal, id: &str, part: &str, label: &'stati
         .child(crate::copied::glyph(s, &copy_key, 14.0, p.icon_muted));
     let head = row().key("head").w_full().h(24.0).gap(8.0).center_y().child(text(label).font(UI_MED).color(p.muted)).child(el().grow(1.0)).child(button);
     // `execute-details-source`: a plain `overflow: auto` box's bar (`message-part.css:1150-1153`).
-    let boxed = crate::scroller::scroller("source").build::<S>(p, col().w_full().max_h(360.0).padding(0.5).radius(8.0).border(0.5, p.border).clip_rounded(8.0), source);
+    // Lay the 0.5 pt border out on its whole device pixel (`border_layout`) and clip the scroll
+    // viewport concentrically inside it (`8.0 - ring`), matching `console::console`, so `source`'s
+    // opaque `code_bg` fill never overpaints the rounded border arcs at the four corners.
+    let ring = crate::scroller::border_width(0.5);
+    let inner = (8.0 - ring).max(0.0);
+    let scroll = crate::scroller::scroller(format!("source-{part}")).build::<S>(
+        p,
+        col().w_full().max_h(360.0).shrink().min_h(0.0).corners([inner; 4]).clip_corners([inner; 4]),
+        source,
+    );
+    let boxed = col()
+        .key("source-box")
+        .w_full()
+        .max_h(360.0 + 2.0 * ring)
+        .radius(8.0)
+        .border(0.5, p.border)
+        .border_layout()
+        .fill(p.code_bg)
+        .child(scroll);
     col().key(part.to_owned()).w_full().gap(6.0).child(head).child(boxed)
 }
