@@ -296,6 +296,19 @@ pub fn poll<S: ToastHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
     toast_timers(s, now, tx) || pulsed
 }
 
+/// The pointer came over the stack or left it: it spreads out under the pointer and closes up
+/// behind it, and no toast's timer runs meanwhile.
+pub fn hover<S: ToastHost>(s: &mut S, inside: bool, tx: &mut Tx) {
+    let now = s.clock();
+    let event = if inside { ToastEvent::PointerOver { now } } else { ToastEvent::PointerLeft { now } };
+    let was = s.toast().stack.stack();
+    step(s, event, Some(tx));
+    if s.toast().stack.stack() != was {
+        // Every toast moves and resizes on Sonner's curve (`toast.css`).
+        tx.motion_curve(MOVE);
+    }
+}
+
 /// The window went off screen or came back: toasts' timers pause while hidden, as Sonner pauses
 /// them while `document.hidden`.
 pub fn visibility<S: ToastHost>(s: &mut S, shown: bool, tx: &mut Tx) {

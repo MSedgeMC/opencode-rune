@@ -186,6 +186,11 @@ pub fn build() -> Kernel<App> {
     b.register_overlay(
         OverlayRegistration::<App>::new("overlay.status_toast")
             .with_render(crate::overlays::layer::TOAST, |s, cx| {
+                // The toast directions story draws the app's toasts on its own stage.
+                #[cfg(feature = "stories")]
+                if crate::stories::prototypes::toasts::on_stage(s) {
+                    return Vec::new();
+                }
                 let p = crate::palette::pal(s.dark(cx));
                 crate::status_toast::view(s, p).into_iter().collect()
             }),
@@ -282,6 +287,8 @@ pub fn build() -> Kernel<App> {
         .register_slot(&crate::popup::FALLBACK_SEQ);
     #[cfg(feature = "stories")]
     b.register_slot(&crate::stories::prototypes::status_activity::LAB);
+    #[cfg(feature = "stories")]
+    b.register_slot(&crate::stories::prototypes::toasts::LAB);
     let kernel = b.build();
     crate::shortcuts::validate(&kernel.commands);
     kernel
@@ -566,6 +573,11 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         crate::status_toast::poll(s, now, tx)
     })
     .after_all(&["session_state.poll", "tips.poll"]);
+    // The toast directions story's own stack (`Toasts/Directions`): its timers.
+    #[cfg(feature = "stories")]
+    b.schedule(stage::REACT_STATUS, "toast_directions.poll", |s, now, tx| {
+        crate::stories::prototypes::toasts::poll(s, now, tx)
+    });
 
     b.schedule(stage::REACT_SHELL, "layout_state.poll", |s, now, tx| {
         crate::layout_state::poll(s, now, tx)

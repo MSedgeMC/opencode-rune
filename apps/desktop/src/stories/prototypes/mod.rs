@@ -4,3 +4,4 @@ pub mod status_activity;
 pub mod justified;
 pub mod readability;
 pub mod timeline_real;
+pub mod toasts;

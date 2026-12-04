@@ -2,10 +2,10 @@
 //! clearance placement, card chrome, and action buttons.
 
 use rune::{Anim, Color, Edge, El, Icon, Shadow, Spring, SpringPair, TextStyle, Transition, Tx, col, el, icon, row, spacer, text};
-use rune_kit::{ToastEntry, ToastEvent};
+use rune_kit::ToastEntry;
 use crate::palette::{Elevate as _, Pal};
 
-use super::state::{dismiss_id, stack_key, step};
+use super::state::{dismiss_id, hover, stack_key};
 use super::{CONTENT_FADE, ComposerClearance, Entry, FADE, MOVE, STACK, Shown, ToastAction, ToastButton, ToastHost};
 
 const INSTANT: Anim = Anim::INSTANT;
@@ -90,16 +90,7 @@ pub fn view<S: ToastHost>(s: &S, p: &Pal) -> Option<El> {
         );
     }
     let bottom = toast_bottom(s, narrow, w, reach);
-    let stack = stack.h(reach.max(1.0)).on_hover_change(|s: &mut S, inside, tx: &mut Tx| {
-        let now = s.clock();
-        let event = if inside { ToastEvent::PointerOver { now } } else { ToastEvent::PointerLeft { now } };
-        let was = s.toast().stack.stack();
-        step(s, event, Some(tx));
-        if s.toast().stack.stack() != was {
-            // Every toast moves and resizes on Sonner's curve (`toast.css`).
-            tx.motion_curve(MOVE);
-        }
-    });
+    let stack = stack.h(reach.max(1.0)).on_hover_change(hover::<S>);
     Some(if narrow { stack.pin(Some(16.0), None, None, Some(bottom)).raise() } else { stack.pin(None, None, Some(32.0), Some(bottom)).raise() })
 }
 
