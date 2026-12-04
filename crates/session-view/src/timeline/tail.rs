@@ -438,7 +438,18 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
         None => status_pair.opacity(if working { 1.0 } else { 0.0 }).opacity_motion(INSTANT),
     };
     let hint = s.turn_tail_extra(p, session, hint_lane);
+    let anchored = retry.is_none() && s.turn_tail_extra_anchored();
     let hint = retry.or(hint);
+    // Anchored, the hint sits out of flow at the widest the words have been since it mounted:
+    // when its call returns and the words narrow, it stays where it was while it leaves.
+    let (hint, placed) = if anchored {
+        let heading_w = if heading_text.is_empty() { 0.0 } else { 8.0 + crate::working::width(&heading_text) };
+        let words_w = if drawn { crate::working::width(words) + heading_w } else { 0.0 };
+        let at = anchor(session, hint.is_some(), words_w);
+        (None, hint.map(|h| h.absolute(if at > 0.0 { at + 8.0 } else { 0.0 }, 0.0)))
+    } else {
+        (hint, None)
+    };
     let gap = if drawn && hint.is_some() { 8.0 } else { 0.0 };
     let status = row()
         .key("status")
@@ -455,7 +466,29 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
         )
         .child(status_pair)
         .children(hint)
+        .children(placed)
         .pin(Some(0.0), None, Some(0.0), Some(LANE - ROW_TOP - H))
         .ride_bottom(ROW_TOP);
     (status, drawn)
+}
+
+thread_local! {
+    /// The widest each session's status words have been since its hint mounted.
+    static HINT_ANCHORS: std::cell::RefCell<std::collections::HashMap<String, f32>> = Default::default();
+}
+
+/// Where an anchored hint sits after `session`'s words, `words_w` wide now: the widest they've
+/// been while the hint is `mounted`, so narrowing words never pull it along. Forgotten once
+/// the hint goes.
+fn anchor(session: &str, mounted: bool, words_w: f32) -> f32 {
+    HINT_ANCHORS.with(|cell| {
+        let mut anchors = cell.borrow_mut();
+        if !mounted {
+            anchors.remove(session);
+            return words_w;
+        }
+        let at = anchors.entry(session.to_owned()).or_insert(words_w);
+        *at = at.max(words_w);
+        *at
+    })
 }

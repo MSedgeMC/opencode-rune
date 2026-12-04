@@ -400,6 +400,9 @@ impl session_view::TimelineHost for App {
     fn turn_tail_extra(&self, p: &palette::Pal, session: &str, lane: bool) -> Option<rune::El> {
         background::hint(self, p, session, lane)
     }
+    fn turn_tail_extra_anchored(&self) -> bool {
+        self.appearance_state.background.motion != background::HintMotion::Current
+    }
     fn message_footer(&self, p: &palette::Pal, info: &session_view::timeline::MessageFooterInfo<'_>) -> Vec<rune::El> {
         plugin_host::message_footer_slots(self, p, info)
     }

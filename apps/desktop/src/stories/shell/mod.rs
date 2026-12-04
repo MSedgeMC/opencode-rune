@@ -1,5 +1,6 @@
 pub(crate) mod appearance;
 pub(crate) mod background;
+pub(crate) mod background_hint;
 pub(crate) mod frosted;
 pub(crate) mod history;
 pub(crate) mod menu;

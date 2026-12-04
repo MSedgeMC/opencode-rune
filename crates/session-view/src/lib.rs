@@ -476,6 +476,11 @@ pub trait TimelineHost: Sized + 'static {
     fn turn_tail_extra(&self, _p: &palette::Pal, _session: &str, _lane: bool) -> Option<El> {
         None
     }
+    /// Whether [`Self::turn_tail_extra`] keeps its place while the words beside it narrow, so
+    /// it never slides over them as it leaves (the storybook's Background hint options).
+    fn turn_tail_extra_anchored(&self) -> bool {
+        false
+    }
     /// Extra elements rendered beneath an assistant turn's footer (`session.message.footer`).
     fn message_footer(&self, _p: &palette::Pal, _info: &timeline::MessageFooterInfo<'_>) -> Vec<El> {
         Vec::new()
