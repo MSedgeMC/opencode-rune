@@ -73,38 +73,8 @@ impl<'a> Call<'a> {
     }
 
     #[inline]
-    pub fn payload(&self) -> &'a ToolPayload {
-        self.payload
-    }
-
-    #[inline]
     pub fn summary(&self) -> &'a ToolSummary {
         self.payload.summary()
-    }
-
-    #[inline]
-    pub fn input(&self) -> Value {
-        self.payload.input()
-    }
-
-    #[inline]
-    pub fn metadata(&self) -> Value {
-        self.payload.metadata()
-    }
-
-    #[inline]
-    pub fn is_shell_message(&self) -> bool {
-        self.payload.is_shell_message()
-    }
-
-    #[inline]
-    pub fn error_str(&self) -> Option<&'a str> {
-        self.payload.error()
-    }
-
-    #[inline]
-    pub fn repeat_count(&self) -> Option<u64> {
-        self.summary().repeat_count
     }
 
     #[inline]
@@ -232,7 +202,7 @@ pub fn shows_body<S: TimelineHost>(s: &S, cx: Ctx, c: &Call) -> bool {
 /// Like [`shows_body`], with `after_changes` indicating whether a flat `execute` call's Output
 /// row moved after its script file changes (`opencode#66509`).
 pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes: bool) -> bool {
-    let is_shell_msg = c.is_shell_message();
+    let is_shell_msg = c.summary().shell_message;
     let cx = if is_shell_msg { Ctx { live: true, ..cx } } else { cx };
     let stopped_shell = matches!(c.name, "shell" | "bash") && c.is_stopped();
     let script_error = c.is_script_error();
@@ -241,7 +211,7 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
     }
     match c.name {
         "shell" if is_shell_msg => {
-            let (st, exit) = (c.summary().meta_status(), c.summary().exit);
+            let (st, exit) = (c.summary().meta_status.as_deref(), c.summary().exit);
             let has_err = matches!(st, Some("timeout" | "killed"))
                 || (st == Some("exited") && exit.is_some_and(|e| e != 0));
             has_err || matches!(log::Excerpt::new(console::current_output(s, c)), log::Excerpt::Ends { .. }) || Display::of(s, cx, c, true).open()
@@ -263,7 +233,7 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
             Display::of(s, cx, c, opens).open()
         }
         name if crate::turns::codemode::split_tool_namespace(name).is_some() => {
-            let opens = codemode::mcp_expandable_summary(c.summary(), name, c.repeat_count(), lists::column(s, cx.session));
+            let opens = codemode::mcp_expandable_summary(c.summary(), name, c.summary().repeat_count, lists::column(s, cx.session));
             Display::of(s, cx, c, opens).open()
         }
         _ => false,
@@ -282,7 +252,7 @@ pub fn view<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
 pub fn view_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_changes: bool) -> El {
     // A shell command run from the composer runs whether or not its session does: its title
     // shimmers while the command runs (`SessionShellMessage` passes its own status).
-    let is_shell_msg = c.is_shell_message();
+    let is_shell_msg = c.summary().shell_message;
     let cx = if is_shell_msg { Ctx { live: true, ..cx } } else { cx };
     let build = || {
         // A command the user stopped shows as one that ran, its row saying it was stopped
@@ -309,7 +279,7 @@ pub fn view_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_chang
             crate::turns::codemode::CODEMODE_SEARCH_TOOL => codemode::codemode_search_tool(s, p, cx, c),
             crate::turns::codemode::CODEMODE_LLM_TOOL => codemode::codemode_llm_tool(s, p, cx, c),
             "edit" | "multiedit" | "write" | "patch" | "apply_patch" => files::group(s, p, cx, &[*c]),
-            "read" if c.repeat_count().is_some() => codemode::repeated_read_tool(s, p, cx, c),
+            "read" if c.summary().repeat_count.is_some() => codemode::repeated_read_tool(s, p, cx, c),
             "read" => lists::read(s, p, cx, c),
             "list" | "glob" | "grep" => lists::search(s, p, cx, c),
             "webfetch" => lists::webfetch(s, p, cx, c),
@@ -329,7 +299,7 @@ fn shell_message<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let call = if Display::of(s, cx, c, true).open() { call.self_start() } else { call.w_full() };
     let call = call.child(console::shell(s, p, cx, c));
     let sum = c.summary();
-    let error = match sum.meta_status() {
+    let error = match sum.meta_status.as_deref() {
         Some("timeout") => opencode_i18n::t!("ui.tool.shell.timeout").to_string(),
         Some("killed") => opencode_i18n::t!("ui.tool.shell.cancelled").to_string(),
         Some("exited") => match sum.exit.filter(|&e| e != 0) {
@@ -339,7 +309,7 @@ fn shell_message<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
         _ => return call,
     };
     let id = format!("{}-error", c.id);
-    let cmd = sum.command().filter(|x| !x.is_empty()).or_else(|| sum.meta_command()).unwrap_or("");
+    let cmd = sum.input.command.as_deref().filter(|x| !x.is_empty()).or_else(|| sum.meta_command()).unwrap_or("");
     let err_payload = ToolPayload::new(c.name, serde_json::json!({ "command": cmd }), opencode_kit::model::tool_error_metadata(&error));
     let failed = Call::from_payload(&id, c.name, &ToolStatus::Error, &err_payload);
     let wide = error::shut_width(s, cx.session, &failed).min(lists::column(s, cx.session));
@@ -369,7 +339,7 @@ fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_c
     (s.full_codemode(cx.session), flatten, after_changes, tag).hash(&mut h);
     for c in calls {
         (c.id, c.name, std::mem::discriminant(c.status), s.tool_row_action_version(c.id)).hash(&mut h);
-        (c.payload.input_hash(), c.payload.metadata_hash()).hash(&mut h);
+        (c.summary().input.input_hash, c.summary().metadata_hash).hash(&mut h);
         if flat && c.name == "execute" {
             execute::shown_calls(s, c.id).hash(&mut h);
         } else if flatten && let Some(sid) = c.summary().source_call_id() {
@@ -470,7 +440,7 @@ pub fn trigger<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, t
     if let Some((label, danger)) = t.tag {
         words = words.child(crate::activity::tag(p, &label, danger));
     }
-    if let Some(badge) = codemode::repeat_badge(p, c.repeat_count()) {
+    if let Some(badge) = codemode::repeat_badge(p, c.summary().repeat_count) {
         words = words.child(badge);
     }
     let mut button = row().key(id.clone()).h(28.0).gap(if t.compact { 6.0 } else { 0.0 }).center_y().shrink().min_w(0.0).frame_motion(INSTANT).child(words);

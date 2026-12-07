@@ -6,7 +6,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use opencode_kit::{client::{ReadTiming, Server}, model::WireMessagePage};
+use opencode_kit::{client::Server, model::WireMessagePage};
 use rune::time::Instant;
 
 use super::{Fetch, FetchOpts};
@@ -16,7 +16,7 @@ use super::{Fetch, FetchOpts};
 pub struct Early {
     path: String,
     /// The answer when it comes: none when the read failed (the reader then asks itself).
-    answer: Receiver<Option<(WireMessagePage, ReadTiming)>>,
+    answer: Receiver<Option<WireMessagePage>>,
     asked: Instant,
 }
 
@@ -33,7 +33,7 @@ impl Early {
         std::thread::Builder::new()
             .name("opencode-first-page".into())
             .spawn(move || {
-                out.send(server.read_message_page(&asked_path, true, false).ok()).ok();
+                out.send(server.read_early_message_page(&asked_path).ok()).ok();
             })
             .ok()?;
         Some(Early { path, answer, asked: Instant::now() })
@@ -58,8 +58,7 @@ pub(super) fn fetch(server: Server, early: Option<Early>) -> Fetch {
             }
         };
         // Its sender is gone when its thread is: a read that never answers ends with its timeout.
-        if let Some(Ok(Some((page, t)))) = taken.map(|early| early.answer.recv()) {
-            crate::telemetry::note_read(t.first_byte, t.bytes, t.parsing);
+        if let Some(Ok(Some(page))) = taken.map(|early| early.answer.recv()) {
             return Ok(page);
         }
         server.read_message_page(path, opts.explicit_open, opts.single_message).map(|(page, t)| {

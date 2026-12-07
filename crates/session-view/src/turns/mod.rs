@@ -243,7 +243,7 @@ pub fn ends_in_thought(messages: &[opencode_kit::model::Message], detail: &Detai
             match part {
                 Part::Text { text } if text.trim().is_empty() => {}
                 Part::Reasoning { .. } => return true,
-                Part::Tool { name, status, payload, .. } if rules::rule_summary(name, payload.summary()).hidden || (rules::stopped_summary(status, payload.summary()) && payload.summary().empty_input()) => {}
+                Part::Tool { name, status, payload, .. } if rules::rule_summary(name, payload.summary()).hidden || (rules::stopped_summary(status, payload.summary()) && payload.summary().input.empty_input) => {}
                 _ => return false,
             }
         }
@@ -468,7 +468,7 @@ pub fn fold_with_flags<'a>(
                     if rule.hidden {
                         continue;
                     }
-                    if rules::stopped_summary(status, sum) && sum.empty_input() {
+                    if rules::stopped_summary(status, sum) && sum.input.empty_input {
                         if script_diffs {
                             place_changes(&mut out, &mut group, &mut at, &mut key, detail, (mi, pi), (&a.id, id, name, status, payload));
                         }

@@ -22,25 +22,10 @@ use std::collections::HashMap;
 use std::time::Duration;
 use rune::time::Instant;
 
-use opencode_kit::model::{MessageStub, MessageStubKind};
+pub use opencode_kit::model::MessageStub as Stub;
+use opencode_kit::model::MessageStubKind as Kind;
 
 use crate::App;
-
-/// One server message as the window counts it.
-#[derive(Clone, Debug)]
-pub struct Stub {
-    id: String,
-    kind: Kind,
-    created: i64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    Assistant,
-    /// A `user` or `shell` message: a turn's start (`leadingTurnNeedsParent`).
-    Prompt,
-    Other,
-}
 
 /// Oldest server message position `(time.created, id)` in `stubs`, matching server pagination
 /// order (`opencode_kit::model::parse_messages`).
@@ -50,22 +35,6 @@ pub(crate) fn oldest_position(stubs: &[Stub]) -> Option<(i64, String)> {
         .filter(|s| !s.id.is_empty())
         .min_by(|a, b| (a.created, a.id.as_str()).cmp(&(b.created, b.id.as_str())))
         .map(|s| (s.created, s.id.clone()))
-}
-
-/// A page's wire message stubs converted into window stubs, in the page's order.
-pub fn stubs_from_wire(stubs: &[MessageStub]) -> Vec<Stub> {
-    stubs
-        .iter()
-        .map(|m| Stub {
-            id: m.id.clone(),
-            kind: match m.kind {
-                MessageStubKind::Assistant => Kind::Assistant,
-                MessageStubKind::Prompt => Kind::Prompt,
-                MessageStubKind::Other => Kind::Other,
-            },
-            created: m.created,
-        })
-        .collect()
 }
 
 /// Desktop's window of one session.

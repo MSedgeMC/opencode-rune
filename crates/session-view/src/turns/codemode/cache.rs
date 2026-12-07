@@ -104,7 +104,7 @@ pub(in crate::turns) fn flatten(
     if execute_block || *status == ToolStatus::Pending { return None; }
     let mut h = rustc_hash::FxHasher::default();
     std::mem::discriminant(status).hash(&mut h);
-    payload.metadata_hash().hash(&mut h);
+    payload.summary().metadata_hash.hash(&mut h);
     for file in files {
         let inline = file.media.is_none().then(|| (file.bytes.as_ptr() as usize, file.bytes.len()));
         (&file.mime, &file.name, &file.media, inline).hash(&mut h);

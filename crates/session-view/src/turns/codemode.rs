@@ -164,9 +164,10 @@ pub fn script_runtime_error_payload(status: &ToolStatus, payload: &ToolPayload) 
     if *status != ToolStatus::Error && summary.meta_error != Some(true) {
         return None;
     }
-    let raw = (*status == ToolStatus::Error)
-        .then(|| payload.error())
-        .flatten()
+    let raw = summary
+        .error
+        .as_deref()
+        .filter(|_| *status == ToolStatus::Error)
         .or_else(|| payload.output(status))?;
     clean_runtime_error(raw)
 }

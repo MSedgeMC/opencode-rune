@@ -26,9 +26,9 @@ pub fn calls_to<'a>(host: &'a dyn AgentRowsHost, parent: &str, child: &str) -> V
         for p in &a.parts {
             if let Part::Tool { id, name, payload, .. } = p
                 && matches!(name.as_str(), "task" | "subagent")
-                && payload.subagent_session() == Some(child)
+                && payload.summary().subagent_session() == Some(child)
             {
-                let began = payload.ran().or_else(|| host.agent_rows().called.get(id).copied());
+                let began = payload.summary().ran.or_else(|| host.agent_rows().called.get(id).copied());
                 out.push((id.as_str(), began));
             }
         }

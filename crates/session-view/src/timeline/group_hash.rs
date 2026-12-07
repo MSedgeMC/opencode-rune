@@ -301,7 +301,7 @@ fn detail_part_hash(p: &Part) -> u64 {
                 let inline = f.media.is_none().then(|| f.bytes.as_ptr() as usize);
                 (&f.mime, &f.name, &f.media, f.bytes.len(), inline).hash(&mut h);
             }
-            (payload.input_hash(), payload.metadata_hash()).hash(&mut h);
+            (payload.summary().input.input_hash, payload.summary().metadata_hash).hash(&mut h);
         }
         Part::Reasoning { text, started, completed } => (1u8, text, started, completed).hash(&mut h),
         Part::Text { text } => (2u8, text).hash(&mut h),
@@ -454,7 +454,7 @@ fn message_hash(m: &Message, edits: bool, trailing_from: Option<usize>) -> u64 {
                         name,
                         title,
                         std::mem::discriminant(status),
-                        sum.empty_input(),
+                        sum.input.empty_input,
                         sum.path(),
                         files.len(),
                         sum.draws_card(),
@@ -462,15 +462,15 @@ fn message_hash(m: &Message, edits: bool, trailing_from: Option<usize>) -> u64 {
                     )
                         .hash(&mut h);
                     (
-                        sum.command(),
-                        sum.input_background(),
-                        sum.shell_id(),
+                        sum.input.command.as_deref(),
+                        sum.input.input_background,
+                        sum.shell_id.as_deref(),
                         sum.meta_error,
-                        payload.error().map(str::len),
+                        sum.error.as_deref().map(str::len),
                         ob.len(),
                         &ob[..ob.len().min(16)],
                         &ob[ob.len().saturating_sub(16)..],
-                        sum.meta_status(),
+                        sum.meta_status.as_deref(),
                         sum.exit,
                         sum.loaded_len,
                         sum.files_len.map(|len| (len, sum.files.first().map(|f| f.file.as_ref()), sum.files.get(1).map(|f| f.file.as_ref()))),
@@ -481,7 +481,7 @@ fn message_hash(m: &Message, edits: bool, trailing_from: Option<usize>) -> u64 {
                             .for_each(|(i, f)| (i, f.file.as_ref(), f.is_card()).hash(&mut h));
                     }
                     if name == "execute" {
-                        (payload.input_hash(), payload.metadata_hash()).hash(&mut h);
+                        (payload.summary().input.input_hash, payload.summary().metadata_hash).hash(&mut h);
                     }
                 }
                 Part::Reasoning { text, started, completed } => (1u8, text, started, completed).hash(&mut h),

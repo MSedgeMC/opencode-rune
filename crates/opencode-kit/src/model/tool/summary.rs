@@ -215,49 +215,12 @@ pub struct ToolSummary {
 }
 
 impl ToolSummary {
-    #[inline]
-    pub fn input_hash(&self) -> u64 {
-        self.input.input_hash
-    }
-
-    #[inline]
-    pub fn empty_input(&self) -> bool {
-        self.input.empty_input
-    }
-
-    #[inline]
-    pub fn input_background(&self) -> Option<bool> {
-        self.input.input_background
-    }
-
-    #[inline]
-    pub fn has_code(&self) -> bool {
-        self.input.has_code
-    }
-
-    #[inline]
-    pub fn code_first_line(&self) -> Option<&str> {
-        self.input.code_first_line.as_deref()
-    }
-
     pub fn path(&self) -> Option<&str> {
         self.input.path()
     }
 
     pub fn raw_file_or_path(&self) -> Option<&str> {
         self.input.raw_file_or_path()
-    }
-
-    pub fn command(&self) -> Option<&str> {
-        self.input.command.as_deref()
-    }
-
-    pub fn description(&self) -> Option<&str> {
-        self.input.description.as_deref()
-    }
-
-    pub fn pattern(&self) -> Option<&str> {
-        self.input.pattern.as_deref()
     }
 
     pub fn include(&self) -> Option<&str> {
@@ -274,34 +237,6 @@ impl ToolSummary {
 
     pub fn llm_subtitle(&self) -> Option<&str> {
         self.input.llm_subtitle.as_deref()
-    }
-
-    pub fn url(&self) -> Option<&str> {
-        self.input.url.as_deref()
-    }
-
-    pub fn input_name(&self) -> Option<&str> {
-        self.input.input_name.as_deref()
-    }
-
-    pub fn input_id(&self) -> Option<&str> {
-        self.input.input_id.as_deref()
-    }
-
-    pub fn offset(&self) -> Option<i64> {
-        self.input.offset
-    }
-
-    pub fn limit(&self) -> Option<i64> {
-        self.input.limit
-    }
-
-    pub fn questions_len(&self) -> Option<usize> {
-        self.input.questions_len
-    }
-
-    pub fn custom_input(&self) -> Option<&CustomInputSummary> {
-        self.input.custom.as_deref()
     }
 
     /// Subtitle fallback order for `tools::lists::generic`: first non-empty of
@@ -347,22 +282,6 @@ impl ToolSummary {
             .as_deref()
             .filter(|s| !s.is_empty())
             .or_else(|| self.input_session_id())
-    }
-
-    pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
-    }
-
-    pub fn shell_id(&self) -> Option<&str> {
-        self.shell_id.as_deref()
-    }
-
-    pub fn job_id(&self) -> Option<&str> {
-        self.job_id.as_deref()
-    }
-
-    pub fn meta_status(&self) -> Option<&str> {
-        self.meta_status.as_deref()
     }
 
     pub fn meta_command(&self) -> Option<&str> {

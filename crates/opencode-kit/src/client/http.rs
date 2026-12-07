@@ -158,6 +158,21 @@ impl Server {
         explicit_open: bool,
         single_message: bool,
     ) -> Result<(crate::model::WireMessagePage, crate::client::ReadTiming), WireError> {
+        let timeout = if single_message { Duration::from_secs(60) } else { Duration::from_secs(30) };
+        self.read_message_page_within(path, explicit_open, single_message, timeout)
+    }
+
+    pub fn read_early_message_page(&self, path: &str) -> Result<crate::model::WireMessagePage, WireError> {
+        self.read_message_page_within(path, true, false, Duration::from_secs(15)).map(|(page, _)| page)
+    }
+
+    fn read_message_page_within(
+        &self,
+        path: &str,
+        explicit_open: bool,
+        single_message: bool,
+        timeout: Duration,
+    ) -> Result<(crate::model::WireMessagePage, crate::client::ReadTiming), WireError> {
         let caps;
         let headers: &[(&str, &str)] = if self.media_refs || explicit_open {
             caps = [("X-OpenCode-Capabilities", crate::client::MEDIA_CAPABILITY)];
@@ -166,7 +181,6 @@ impl Server {
             &[]
         };
         let limit = if single_message { SINGLE_MESSAGE_INLINE_LIMIT } else { MESSAGE_INLINE_LIMIT };
-        let timeout = if single_message { Duration::from_secs(60) } else { Duration::from_secs(30) };
         let answer = self.exchange_with_limit("GET", path, None, Some(timeout), headers, limit)?;
         let first_byte = answer.first_byte;
         let (page, bytes, parsing) = answer.decode_json("GET", path, crate::model::parse_wire_page)?;

@@ -134,7 +134,7 @@ pub fn script_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let sum = c.summary();
     let summary = script_summary_from(sum, c.status);
     let failed = script_runtime_error_payload(c.status, c.payload).is_some();
-    let has_code = sum.has_code();
+    let has_code = sum.input.has_code;
     let tag = failed.then(|| (opencode_i18n::t!("ui.toolErrorCard.failed").to_owned(), true));
     let view_code = (has_code && *c.status != ToolStatus::Pending)
         .then(|| super::execute::view_code_button::<S>(p, cx.session, c.id).ml(4.0));
@@ -185,7 +185,7 @@ pub fn mcp_expandable_summary(
     repeat: Option<u64>,
     available_w: f32,
 ) -> bool {
-    let Some(ci) = sum.custom_input() else { return false };
+    let Some(ci) = sum.input.custom.as_deref() else { return false };
     if ci.arg_count == 0 {
         return false;
     }
@@ -230,9 +230,9 @@ fn is_primitive_array(v: &Value) -> Option<&[Value]> {
 /// when args overflow or contain nested values.
 pub fn mcp_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let sum = c.summary();
-    let ci = sum.custom_input();
+    let ci = sum.input.custom.as_deref();
     let arg_count = ci.map_or(0, |x| x.arg_count);
-    let repeat = c.repeat_count();
+    let repeat = sum.repeat_count;
     let expandable = mcp_expandable_summary(sum, c.name, repeat, super::lists::column(s, cx.session));
     let d = Display::of(s, cx, c, expandable);
     let id = format!("tool-{}", c.id);
@@ -322,7 +322,7 @@ pub fn mcp_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
         return still(line);
     }
     disclosure(s, line, d, || {
-        let inp = c.input();
+        let inp = c.payload.input();
         let entries: Vec<(&String, &Value)> = inp.as_object().map(|m| m.iter().collect()).unwrap_or_default();
         let raw_json = serde_json::to_string_pretty(&inp).unwrap_or_else(|_| "{}".into());
         let copy_id = format!("codemode-params-{}", c.id);
@@ -433,7 +433,7 @@ pub fn mcp_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
 /// `Loaded <namespace> tools` when filtering by namespace, or `Searched tools <query>`.
 pub fn codemode_search_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let d = Display::of(s, cx, c, false);
-    let repeat = repeat_badge(p, c.repeat_count());
+    let repeat = repeat_badge(p, c.summary().repeat_count);
     let code_act = super::source_execute_code_action(s, p, cx.session, c);
     let sum = c.summary();
     if let Some(ns) = sum.namespace() {

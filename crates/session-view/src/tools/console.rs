@@ -19,7 +19,7 @@ pub const MAX_H: f32 = 240.0;
 pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let d = Display::of(s, cx, c, true);
     let sum = c.summary();
-    let command = sum.command().filter(|s| !s.is_empty()).or_else(|| sum.meta_command()).unwrap_or("");
+    let command = sum.input.command.as_deref().filter(|s| !s.is_empty()).or_else(|| sum.meta_command()).unwrap_or("");
     let out = current_output(s, c);
     // While open the command shows in the console, so the trigger drops it.
     let writing = command.is_empty() && d.phase == Phase::Pending;
@@ -67,10 +67,10 @@ fn outcome(c: &Call) -> Option<(String, bool)> {
         return Some((opencode_i18n::t!("ui.timeline.shell.stopped").to_owned(), false));
     }
     let sum = c.summary();
-    if sum.interrupted || sum.meta_status() == Some("killed") {
+    if sum.interrupted || sum.meta_status.as_deref() == Some("killed") {
         return Some((opencode_i18n::t!("ui.timeline.shell.stopped").to_owned(), false));
     }
-    if sum.timeout || sum.meta_status() == Some("timeout") {
+    if sum.timeout || sum.meta_status.as_deref() == Some("timeout") {
         return Some((opencode_i18n::t!("ui.timeline.shell.timedOut").to_owned(), true));
     }
     sum.exit
@@ -85,7 +85,7 @@ fn outcome(c: &Call) -> Option<(String, bool)> {
 /// any other reads once. None for a call with no shell.
 pub fn follow<'a>(c: &Call<'a>, running: impl Fn(&str) -> bool) -> Option<(&'a str, bool)> {
     let sum = c.summary();
-    let (id, st) = (sum.shell_id().filter(|s| !s.is_empty())?, sum.meta_status());
+    let (id, st) = (sum.shell_id.as_deref().filter(|s| !s.is_empty())?, sum.meta_status.as_deref());
     let saved = st.is_some_and(|s| matches!(s, "completed" | "exited" | "timeout" | "killed"));
     if saved || *c.status == opencode_kit::model::ToolStatus::Pending {
         return None;
@@ -250,7 +250,7 @@ fn section<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, part: Part,
             let copy_key = copy_key.clone();
             move |s: &mut S, tx: &mut Tx| {
                 let copied = with_call(s, &session, &id, |c| match field_name {
-                    "command" => c.summary().command().filter(|s| !s.is_empty()).or_else(|| c.summary().meta_command()).unwrap_or("").to_owned(),
+                    "command" => c.summary().input.command.as_deref().filter(|s| !s.is_empty()).or_else(|| c.summary().meta_command()).unwrap_or("").to_owned(),
                     _ => super::plain::clean(current_output(s, &c)).into_owned(),
                 });
                 if let Some(copied) = copied { tx.copy(copied); crate::copied::mark_copied(s, copy_key.clone(), tx); }

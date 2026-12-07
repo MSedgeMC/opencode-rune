@@ -13,12 +13,12 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json, value::RawValue};
 
 use super::lenient::{
-    CursorField, NonNullFlag, OptCowStr, OptStr, WireCompactionNative, WirePartNative,
-    WirePartTime, WireSourceUri, WireToolErrorStr, drain_map, drain_seq,
+    NonNullFlag, OptCowStr, OptStr, WireCompactionNative, WirePartNative, WireToolErrorStr,
+    drain_seq, lenient_arms, map_visitor, seq_visitor,
 };
 use crate::model::tool::hash::KeyStr;
 use crate::model::{
@@ -53,28 +53,9 @@ pub fn parse_wire_page(bytes: &[u8]) -> Result<WireMessagePage, serde_json::Erro
     crate::json::parse_utf8_with(bytes, parse_wire_page_str)
 }
 
-/// Convenience wrapper returning only the chronologically sorted [`Message`] list.
-pub fn parse_messages_slice(bytes: &[u8]) -> Result<Vec<Message>, serde_json::Error> {
-    parse_wire_page(bytes).map(|p| p.messages)
-}
-
 fn parse_wire_page_str(text: &str) -> Result<WireMessagePage, serde_json::Error> {
     let mut de = serde_json::Deserializer::from_str(text);
     de.deserialize_any(PageVisitor)
-}
-
-macro_rules! non_container_default {
-    ($ty:ty, $default:expr) => {
-        type Value = $ty;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("any JSON") }
-        fn visit_unit<E: de::Error>(self) -> Result<$ty, E> { Ok($default) }
-        fn visit_none<E: de::Error>(self) -> Result<$ty, E> { Ok($default) }
-        fn visit_bool<E: de::Error>(self, _: bool) -> Result<$ty, E> { Ok($default) }
-        fn visit_i64<E: de::Error>(self, _: i64) -> Result<$ty, E> { Ok($default) }
-        fn visit_u64<E: de::Error>(self, _: u64) -> Result<$ty, E> { Ok($default) }
-        fn visit_f64<E: de::Error>(self, _: f64) -> Result<$ty, E> { Ok($default) }
-        fn visit_str<E: de::Error>(self, _: &str) -> Result<$ty, E> { Ok($default) }
-    };
 }
 
 enum ContentEntry {
@@ -83,89 +64,80 @@ enum ContentEntry {
     File(Attachment),
 }
 
-impl<'de> de::Deserialize<'de> for ContentEntry {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            non_container_default!(ContentEntry, ContentEntry::None);
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<ContentEntry, A::Error> {
-                drain_seq(seq)?;
-                Ok(ContentEntry::None)
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ContentEntry, A::Error> {
-                let mut ty: Option<String> = None;
-                let mut text: Option<String> = None;
-                let mut mime: Option<String> = None;
-                let mut name: Option<String> = None;
-                let mut uri: Option<Cow<'de, str>> = None;
-                let mut data: Option<Cow<'de, str>> = None;
-                let mut source_uri: Option<String> = None;
-                let mut has_mention = false;
+map_visitor!('de, ContentEntry, ContentEntry::None, |map| {
+    let mut ty: Option<String> = None;
+    let mut text: Option<String> = None;
+    let mut mime: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut uri: Option<Cow<'de, str>> = None;
+    let mut data: Option<Cow<'de, str>> = None;
+    let mut file_source = false;
+    let mut has_mention = false;
 
-                while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-                    match k.as_ref() {
-                        "type" => ty = map.next_value::<OptStr>()?.0,
-                        "text" => text = map.next_value::<OptStr>()?.0,
-                        "mime" => mime = map.next_value::<OptStr>()?.0,
-                        "name" => name = map.next_value::<OptStr>()?.0,
-                        "uri" => uri = map.next_value::<OptCowStr<'de>>()?.0,
-                        "data" => data = map.next_value::<OptCowStr<'de>>()?.0,
-                        "source" => source_uri = map.next_value::<WireSourceUri>()?.0,
-                        "mention" => has_mention = map.next_value::<NonNullFlag>()?.0,
-                        _ => { map.next_value::<IgnoredAny>()?; }
-                    }
-                }
-                match ty.as_deref() {
-                    Some("text") => Ok(text.map_or(ContentEntry::None, ContentEntry::Text)),
-                    None | Some("file") => {
-                        if source_uri.as_deref().is_some_and(|u| u.starts_with("file:")) {
-                            return Ok(ContentEntry::None);
-                        }
-                        if has_mention {
-                            let m = mime.as_deref().unwrap_or("");
-                            if !m.starts_with("image/") && m != "application/pdf" {
-                                return Ok(ContentEntry::None);
-                            }
-                        }
-                        let name_s = name.unwrap_or_default();
-                        if let Some(hash) = uri.as_deref().and_then(media_hash) {
-                            return Ok(ContentEntry::File(Attachment {
-                                mime: mime.unwrap_or_default(),
-                                name: name_s,
-                                media: Some(hash.to_owned()),
-                                ..Default::default()
-                            }));
-                        }
-                        let decoded = match (data.as_deref(), uri.as_deref()) {
-                            (Some(d_b64), _) => base64_decode(d_b64).map(|b| (mime.unwrap_or_default(), b)),
-                            (None, Some(u)) => u.strip_prefix("data:").and_then(|rest| {
-                                let (head, d_b64) = rest.split_once(',')?;
-                                if !head.ends_with(";base64") {
-                                    return None;
-                                }
-                                let head_mime = head.split(';').next().unwrap_or("");
-                                let m = mime.unwrap_or_else(|| head_mime.to_owned());
-                                base64_decode(d_b64).map(|b| (m, b))
-                            }),
-                            _ => None,
-                        };
-                        Ok(match decoded {
-                            Some((m, bytes)) => ContentEntry::File(Attachment {
-                                mime: m,
-                                name: name_s,
-                                bytes: bytes.into(),
-                                media: None,
-                            }),
-                            None => ContentEntry::None,
-                        })
-                    }
-                    _ => Ok(ContentEntry::None),
+    while let Some(k) = map.next_key::<KeyStr<'de>>()? {
+        match k.as_ref() {
+            "type" => ty = map.next_value::<OptStr>()?.0,
+            "text" => text = map.next_value::<OptStr>()?.0,
+            "mime" => mime = map.next_value::<OptStr>()?.0,
+            "name" => name = map.next_value::<OptStr>()?.0,
+            "uri" => uri = map.next_value::<OptCowStr<'de>>()?.0,
+            "data" => data = map.next_value::<OptCowStr<'de>>()?.0,
+            "source" => {
+                file_source = map.next_value::<Value>()?["uri"]
+                    .as_str()
+                    .is_some_and(|u| u.starts_with("file:"));
+            }
+            "mention" => has_mention = map.next_value::<NonNullFlag>()?.0,
+            _ => { map.next_value::<IgnoredAny>()?; }
+        }
+    }
+    match ty.as_deref() {
+        Some("text") => Ok(text.map_or(ContentEntry::None, ContentEntry::Text)),
+        None | Some("file") => {
+            if file_source {
+                return Ok(ContentEntry::None);
+            }
+            if has_mention {
+                let m = mime.as_deref().unwrap_or("");
+                if !m.starts_with("image/") && m != "application/pdf" {
+                    return Ok(ContentEntry::None);
                 }
             }
+            let name_s = name.unwrap_or_default();
+            if let Some(hash) = uri.as_deref().and_then(media_hash) {
+                return Ok(ContentEntry::File(Attachment {
+                    mime: mime.unwrap_or_default(),
+                    name: name_s,
+                    media: Some(hash.to_owned()),
+                    ..Default::default()
+                }));
+            }
+            let decoded = match (data.as_deref(), uri.as_deref()) {
+                (Some(d_b64), _) => base64_decode(d_b64).map(|b| (mime.unwrap_or_default(), b)),
+                (None, Some(u)) => u.strip_prefix("data:").and_then(|rest| {
+                    let (head, d_b64) = rest.split_once(',')?;
+                    if !head.ends_with(";base64") {
+                        return None;
+                    }
+                    let head_mime = head.split(';').next().unwrap_or("");
+                    let m = mime.unwrap_or_else(|| head_mime.to_owned());
+                    base64_decode(d_b64).map(|b| (m, b))
+                }),
+                _ => None,
+            };
+            Ok(match decoded {
+                Some((m, bytes)) => ContentEntry::File(Attachment {
+                    mime: m,
+                    name: name_s,
+                    bytes: bytes.into(),
+                    media: None,
+                }),
+                None => ContentEntry::None,
+            })
         }
-        d.deserialize_any(V)
+        _ => Ok(ContentEntry::None),
     }
-}
+});
 
 #[derive(Default)]
 struct WireToolContent {
@@ -173,37 +145,24 @@ struct WireToolContent {
     files: Vec<Attachment>,
 }
 
-impl<'de> de::Deserialize<'de> for WireToolContent {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            non_container_default!(WireToolContent, WireToolContent::default());
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<WireToolContent, A::Error> {
-                drain_map(map)?;
-                Ok(WireToolContent::default())
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<WireToolContent, A::Error> {
-                let mut texts: Vec<String> = Vec::new();
-                let mut files: Vec<Attachment> = Vec::new();
-                while let Some(entry) = seq.next_element::<ContentEntry>()? {
-                    match entry {
-                        ContentEntry::Text(t) => texts.push(t),
-                        ContentEntry::File(f) => files.push(f),
-                        ContentEntry::None => {}
-                    }
-                }
-                files.shrink_to_fit();
-                let output = match texts.len() {
-                    0 => None,
-                    1 => texts.pop().map(String::into_boxed_str),
-                    _ => Some(texts.join("\n").into_boxed_str()),
-                };
-                Ok(WireToolContent { output, files })
-            }
+seq_visitor!('de, WireToolContent, WireToolContent::default(), |seq| {
+    let mut texts: Vec<String> = Vec::new();
+    let mut files: Vec<Attachment> = Vec::new();
+    while let Some(entry) = seq.next_element::<ContentEntry>()? {
+        match entry {
+            ContentEntry::Text(t) => texts.push(t),
+            ContentEntry::File(f) => files.push(f),
+            ContentEntry::None => {}
         }
-        d.deserialize_any(V)
     }
-}
+    files.shrink_to_fit();
+    let output = match texts.len() {
+        0 => None,
+        1 => texts.pop().map(String::into_boxed_str),
+        _ => Some(texts.join("\n").into_boxed_str()),
+    };
+    Ok(WireToolContent { output, files })
+});
 
 #[derive(Default)]
 struct WireToolState<'a> {
@@ -214,149 +173,108 @@ struct WireToolState<'a> {
     content: WireToolContent,
 }
 
-struct WireToolStateSeed;
-
-impl<'de> DeserializeSeed<'de> for WireToolStateSeed {
-    type Value = WireToolState<'de>;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            non_container_default!(WireToolState<'de>, WireToolState::default());
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-                drain_seq(seq)?;
-                Ok(WireToolState::default())
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut out = WireToolState::default();
-                while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-                    match k.as_ref() {
-                        "status" => out.status = map.next_value::<OptStr>()?.0,
-                        "input" => out.input_raw = Some(map.next_value::<&'de RawValue>()?),
-                        "metadata" => out.metadata_raw = Some(map.next_value::<&'de RawValue>()?),
-                        "error" => out.error = map.next_value::<WireToolErrorStr>()?.0,
-                        "content" => out.content = map.next_value::<WireToolContent>()?,
-                        _ => { map.next_value::<IgnoredAny>()?; }
-                    }
-                }
-                Ok(out)
-            }
+map_visitor!('de, WireToolState<'de>, WireToolState::default(), |map| {
+    let mut out = WireToolState::default();
+    while let Some(k) = map.next_key::<KeyStr<'de>>()? {
+        match k.as_ref() {
+            "status" => out.status = map.next_value::<OptStr>()?.0,
+            "input" => out.input_raw = Some(map.next_value::<&'de RawValue>()?),
+            "metadata" => out.metadata_raw = Some(map.next_value::<&'de RawValue>()?),
+            "error" => out.error = map.next_value::<WireToolErrorStr>()?.0,
+            "content" => out.content = map.next_value::<WireToolContent>()?,
+            _ => { map.next_value::<IgnoredAny>()?; }
         }
-        d.deserialize_any(V)
     }
-}
+    Ok(out)
+});
 
 struct PartItem(Option<(Part, Option<TextPhase>)>);
 
-impl<'de> de::Deserialize<'de> for PartItem {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct PartVisitor;
-        impl<'de> Visitor<'de> for PartVisitor {
-            non_container_default!(PartItem, PartItem(None));
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<PartItem, A::Error> {
-                drain_seq(seq)?;
-                Ok(PartItem(None))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PartItem, A::Error> {
-                let mut ty: Option<String> = None;
-                let mut id: Option<String> = None;
-                let mut name: Option<String> = None;
-                let mut text: Option<String> = None;
-                let mut time = WirePartTime::default();
-                let mut phase: Option<TextPhase> = None;
-                let mut state: Option<WireToolState<'de>> = None;
+map_visitor!('de, PartItem, PartItem(None), |map| {
+    let mut ty: Option<String> = None;
+    let mut id: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut text: Option<String> = None;
+    let mut time = Value::Null;
+    let mut phase: Option<TextPhase> = None;
+    let mut state: Option<WireToolState<'de>> = None;
 
-                while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-                    match k.as_ref() {
-                        "type" => ty = map.next_value::<OptStr>()?.0,
-                        "id" => id = map.next_value::<OptStr>()?.0,
-                        "name" => name = map.next_value::<OptStr>()?.0,
-                        "text" => text = map.next_value::<OptStr>()?.0,
-                        "time" => time = map.next_value::<WirePartTime>()?,
-                        "native" => {
-                            if ty.as_deref() == Some("reasoning") || ty.as_deref() == Some("tool") {
-                                map.next_value::<IgnoredAny>()?;
-                            } else {
-                                phase = map.next_value::<WirePartNative>()?.0;
-                            }
-                        }
-                        "state" => {
-                            if matches!(ty.as_deref(), Some("text" | "reasoning")) {
-                                map.next_value::<IgnoredAny>()?;
-                            } else {
-                                state = Some(map.next_value_seed(WireToolStateSeed)?);
-                            }
-                        }
-                        _ => { map.next_value::<IgnoredAny>()?; }
-                    }
-                }
-                match ty.as_deref() {
-                    Some("text") => Ok(PartItem(Some((Part::Text { text: text.unwrap_or_default() }, phase)))),
-                    Some("reasoning") => Ok(PartItem(Some((
-                        Part::Reasoning {
-                            text: text.unwrap_or_default(),
-                            started: time.created.lenient,
-                            completed: time.completed,
-                        },
-                        None,
-                    )))),
-                    Some("tool") => {
-                        let id = id.unwrap_or_default();
-                        let name = name.unwrap_or_default();
-                        let st = state.unwrap_or_default();
-                        let status = super::tool_status_str(st.status.as_deref().unwrap_or(""));
-                        let input_str = st.input_raw.map_or("null", RawValue::get);
-                        let meta_str = st.metadata_raw.map_or("null", RawValue::get);
-                        let ran = time.ran.or(time.created.strict_i64);
-                        let (title, payload) = ToolPayload::from_wire(
-                            &name,
-                            input_str,
-                            meta_str,
-                            st.content.output,
-                            st.error,
-                            ran,
-                        );
-                        Ok(PartItem(Some((
-                            Part::Tool { id, name, status, title, files: st.content.files, payload },
-                            None,
-                        ))))
-                    }
-                    _ => Ok(PartItem(None)),
+    while let Some(k) = map.next_key::<KeyStr<'de>>()? {
+        match k.as_ref() {
+            "type" => ty = map.next_value::<OptStr>()?.0,
+            "id" => id = map.next_value::<OptStr>()?.0,
+            "name" => name = map.next_value::<OptStr>()?.0,
+            "text" => text = map.next_value::<OptStr>()?.0,
+            "time" => time = map.next_value::<Value>()?,
+            "native" => {
+                if ty.as_deref() == Some("reasoning") || ty.as_deref() == Some("tool") {
+                    map.next_value::<IgnoredAny>()?;
+                } else {
+                    phase = map.next_value::<WirePartNative>()?.0;
                 }
             }
+            "state" => {
+                if matches!(ty.as_deref(), Some("text" | "reasoning")) {
+                    map.next_value::<IgnoredAny>()?;
+                } else {
+                    state = Some(map.next_value::<WireToolState<'de>>()?);
+                }
+            }
+            _ => { map.next_value::<IgnoredAny>()?; }
         }
-        d.deserialize_any(PartVisitor)
     }
-}
+    match ty.as_deref() {
+        Some("text") => Ok(PartItem(Some((Part::Text { text: text.unwrap_or_default() }, phase)))),
+        Some("reasoning") => Ok(PartItem(Some((
+            Part::Reasoning {
+                text: text.unwrap_or_default(),
+                started: i(&time["created"]),
+                completed: time["completed"].as_i64(),
+            },
+            None,
+        )))),
+        Some("tool") => {
+            let id = id.unwrap_or_default();
+            let name = name.unwrap_or_default();
+            let st = state.unwrap_or_default();
+            let status = super::tool_status_str(st.status.as_deref().unwrap_or(""));
+            let input_str = st.input_raw.map_or("null", RawValue::get);
+            let meta_str = st.metadata_raw.map_or("null", RawValue::get);
+            let ran = time["ran"].as_i64().or_else(|| time["created"].as_i64());
+            let (title, payload) = ToolPayload::from_preview(
+                &name,
+                input_str,
+                meta_str,
+                st.content.output,
+                None,
+                st.error,
+                ran,
+            );
+            Ok(PartItem(Some((
+                Part::Tool { id, name, status, title, files: st.content.files, payload },
+                None,
+            ))))
+        }
+        _ => Ok(PartItem(None)),
+    }
+});
 
 struct AssistantContent(Vec<Part>, Vec<(usize, TextPhase)>);
 
-impl<'de> de::Deserialize<'de> for AssistantContent {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            non_container_default!(AssistantContent, AssistantContent(Vec::new(), Vec::new()));
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<AssistantContent, A::Error> {
-                drain_map(map)?;
-                Ok(AssistantContent(Vec::new(), Vec::new()))
+seq_visitor!('de, AssistantContent, AssistantContent(Vec::new(), Vec::new()), |seq| {
+    let mut parts = Vec::new();
+    let mut phases = Vec::new();
+    while let Some(PartItem(item)) = seq.next_element()? {
+        if let Some((part, phase)) = item {
+            if let Some(p) = phase {
+                phases.push((parts.len(), p));
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<AssistantContent, A::Error> {
-                let mut parts = Vec::new();
-                let mut phases = Vec::new();
-                while let Some(PartItem(item)) = seq.next_element()? {
-                    if let Some((part, phase)) = item {
-                        if let Some(p) = phase {
-                            phases.push((parts.len(), p));
-                        }
-                        parts.push(part);
-                    }
-                }
-                phases.shrink_to_fit();
-                Ok(AssistantContent(parts, phases))
-            }
+            parts.push(part);
         }
-        d.deserialize_any(V)
     }
-}
+    phases.shrink_to_fit();
+    Ok(AssistantContent(parts, phases))
+});
 
 struct ParsedEnvelope {
     stub: MessageStub,
@@ -376,7 +294,7 @@ impl<'de> de::Deserialize<'de> for OptEnvelope {
 struct EnvVisitor;
 
 impl<'de> Visitor<'de> for EnvVisitor {
-    non_container_default!(OptEnvelope, OptEnvelope(None));
+    lenient_arms!(OptEnvelope, OptEnvelope(None));
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<OptEnvelope, A::Error> {
         drain_seq(seq)?;
         Ok(OptEnvelope(None))
@@ -396,7 +314,7 @@ impl<'de> Visitor<'de> for EnvVisitor {
             }
         }
 
-        let m = Value::Object(fields);
+        let mut m = Value::Object(fields);
         let ty_opt = m["type"].as_str();
         let kind = match ty_opt {
             Some("assistant") => MessageStubKind::Assistant,
@@ -444,13 +362,12 @@ impl<'de> Visitor<'de> for EnvVisitor {
                 }))
             }
             Some("compaction") => {
-                let mut m = m;
                 if comp_native && let Some(obj) = m.as_object_mut() {
                     obj.insert("native".into(), json!({ "messages": true }));
                 }
-                super::parse_message_owned(m)
+                super::parse_message(&m)
             }
-            Some(_) => super::parse_message_owned(m),
+            Some(_) => super::parse_message(&m),
         };
 
         Ok(OptEnvelope(Some(ParsedEnvelope { stub, sort_created, sort_id, message })))
@@ -463,7 +380,7 @@ impl<'de> de::Deserialize<'de> for DataField {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            non_container_default!(DataField, DataField(Vec::new(), Vec::new()));
+            lenient_arms!(DataField, DataField(Vec::new(), Vec::new()));
             fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<DataField, A::Error> {
                 let (m, s) = decode_data_seq(seq)?;
                 Ok(DataField(m, s))
@@ -516,7 +433,9 @@ impl<'de> Visitor<'de> for PageVisitor {
                     page.messages = messages;
                     page.stubs = stubs;
                 }
-                "cursor" => page.next_cursor = map.next_value::<CursorField>()?.0,
+                "cursor" => {
+                    page.next_cursor = map.next_value::<Value>()?["next"].as_str().map(str::to_owned);
+                }
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                 }

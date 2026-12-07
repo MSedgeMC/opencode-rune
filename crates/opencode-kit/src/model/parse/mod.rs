@@ -1,16 +1,15 @@
 //! Lenient JSON parsing for projects, sessions, message parts, and transcript pages.
 
-mod lenient;
+pub(in crate::model) mod lenient;
 mod wire;
 
-pub use wire::{MessageStub, MessageStubKind, WireMessagePage, parse_fixture_json, parse_messages_slice, parse_wire_page};
+pub use wire::{MessageStub, MessageStubKind, WireMessagePage, parse_fixture_json, parse_wire_page};
 
 use serde_json::Value;
 
 use super::{
     Assistant, BrowserGrant, Compaction, Message, ModelRef, Part, Project, Retry, SessionInfo,
-    StepError, Tokens, ToolPayload, ToolStatus, i, inbox, keep_tool_error, keep_tool_output,
-    keep_tool_output_owned, keep_tool_ran, model_of, notice, parse_attachments,
+    StepError, Tokens, ToolPayload, ToolStatus, i, inbox, model_of, notice, parse_attachments,
     parse_user_attachments, s, set_user_comments, set_user_created, set_user_files, strings, tool,
 };
 
@@ -69,19 +68,24 @@ fn parse_part(c: &Value) -> Option<Part> {
         },
         "tool" => {
             let name = s(&c["name"]);
-            let input = c["state"]["input"].clone();
-            let mut metadata = c["state"]["metadata"].clone();
-            keep_tool_error(&mut metadata, &c["state"]["error"]);
-            keep_tool_output(&mut metadata, &c["state"]["content"]);
-            keep_tool_ran(&mut metadata, &c["time"]);
-            let payload = ToolPayload::new(&name, input, metadata);
-            let title = payload.title(&name);
+            let state = &c["state"];
+            let content = &state["content"];
+            let err = state["error"]["message"].as_str().or_else(|| state["error"].as_str()).map(Box::from);
+            let ran = c["time"]["ran"].as_i64().or_else(|| c["time"]["created"].as_i64());
+            let (title, payload) = ToolPayload::from_values(
+                &name,
+                &state["input"],
+                &state["metadata"],
+                tool::extract_tool_output(content),
+                err,
+                ran,
+            );
             Part::Tool {
                 id: s(&c["id"]),
                 title,
                 name,
-                status: tool_status(&c["state"]["status"]),
-                files: parse_attachments(&c["state"]["content"]),
+                status: tool_status(&state["status"]),
+                files: parse_attachments(content),
                 payload,
             }
         }
@@ -184,151 +188,4 @@ pub fn parse_messages(v: &Value) -> Vec<Message> {
             .cmp(&(i(&b["time"]["created"]), b["id"].as_str()))
     });
     list.into_iter().filter_map(parse_message).collect()
-}
-
-fn take_str(v: Option<&mut Value>) -> String {
-    match v.map(Value::take) {
-        Some(Value::String(s)) => s,
-        _ => String::new(),
-    }
-}
-
-fn take_strings(v: Option<&mut Value>) -> Vec<String> {
-    let Some(arr) = v.and_then(Value::as_array_mut) else { return Vec::new() };
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr.drain(..) {
-        if let Value::String(s) = item {
-            out.push(s);
-        }
-    }
-    out.shrink_to_fit();
-    out
-}
-
-fn parse_part_owned(mut c: Value) -> Option<Part> {
-    let ty = c["type"].as_str()?;
-    Some(match ty {
-        "text" => Part::Text { text: take_str(c.get_mut("text")) },
-        "reasoning" => {
-            let started = i(&c["time"]["created"]);
-            let completed = c["time"]["completed"].as_i64();
-            Part::Reasoning { text: take_str(c.get_mut("text")), started, completed }
-        }
-        "tool" => {
-            let id = take_str(c.get_mut("id"));
-            let name = take_str(c.get_mut("name"));
-            let status = tool_status(&c["state"]["status"]);
-            let mut input = Value::Null;
-            let mut metadata = Value::Null;
-            let mut files = Vec::new();
-            if let Some(st) = c.get_mut("state") {
-                input = st.get_mut("input").map(Value::take).unwrap_or(Value::Null);
-                metadata = st.get_mut("metadata").map(Value::take).unwrap_or(Value::Null);
-                keep_tool_error(&mut metadata, &st["error"]);
-                if let Some(content) = st.get_mut("content") {
-                    files = parse_attachments(content);
-                    keep_tool_output_owned(&mut metadata, content);
-                }
-            }
-            keep_tool_ran(&mut metadata, &c["time"]);
-            let payload = ToolPayload::new(&name, input, metadata);
-            let title = payload.title(&name);
-            Part::Tool { id, title, name, status, files, payload }
-        }
-        _ => return None,
-    })
-}
-
-/// Owned variant of [`parse_message`].
-pub fn parse_message_owned(mut m: Value) -> Option<Message> {
-    let ty = m["type"].as_str()?;
-    Some(match ty {
-        "user" => {
-            let id = take_str(m.get_mut("id"));
-            inbox::forget_inbox_payload(&id);
-            let files = parse_user_attachments(&m["files"]);
-            if !files.is_empty() {
-                set_user_files(&id, files);
-            }
-            let text = take_str(m.get_mut("text"));
-            let (text, aligned) = quoted_text(&id, text, &m["metadata"]);
-            crate::mention::record(&id, &text, &m);
-            if !aligned {
-                crate::mention::set_user_mentions(&id, Vec::new());
-            }
-            if let Some(at) = m["time"]["created"].as_i64() {
-                set_user_created(&id, at);
-            }
-            Message::User { text, id }
-        }
-        "assistant" => {
-            let id = take_str(m.get_mut("id"));
-            let completed = m["time"]["completed"].as_i64();
-            let created = i(&m["time"]["created"]);
-            let first_token = m["time"]["firstToken"].as_i64();
-            let streamed = m["time"]["streamed"].as_i64();
-            let cost = m["cost"].as_f64().unwrap_or(0.0);
-            let tokens = m["tokens"].is_object().then(|| Tokens::parse(&m["tokens"]));
-            let failure = StepError::parse(&m["error"]);
-            let error = match m.get_mut("error").and_then(|e| e.get_mut("message")).map(Value::take) {
-                Some(Value::String(s)) => Some(s),
-                _ => None,
-            };
-            let retry = Retry::parse(&m["retry"]);
-            let model = model_of(&m["model"]);
-            let agent = match m.get_mut("agent").map(Value::take) {
-                Some(Value::String(s)) if !s.is_empty() => Some(s),
-                _ => None,
-            };
-            let changed = take_strings(m.get_mut("snapshot").and_then(|sn| sn.get_mut("files")));
-            let raw_content = m
-                .get_mut("content")
-                .and_then(Value::as_array_mut)
-                .map(std::mem::take)
-                .unwrap_or_default();
-            let mut parts = Vec::with_capacity(raw_content.len());
-            let mut text_phases = Vec::new();
-            for c in raw_content {
-                let phase = super::TextPhase::parse(&c["native"]["phase"]);
-                if let Some(part) = parse_part_owned(c) {
-                    if matches!(part, Part::Text { .. }) && let Some(phase) = phase {
-                        text_phases.push((parts.len(), phase));
-                    }
-                    parts.push(part);
-                }
-            }
-            text_phases.shrink_to_fit();
-            Message::Assistant(Assistant {
-                id,
-                completed,
-                parts: parts.into(),
-                text_phases,
-                cost,
-                tokens,
-                error,
-                failure,
-                retry,
-                created,
-                first_token,
-                streamed,
-                model,
-                agent,
-                changed,
-            })
-        }
-        _ => return parse_message(&m),
-    })
-}
-
-/// Owned variant of [`parse_messages`].
-pub fn parse_messages_owned(mut v: Value) -> Vec<Message> {
-    let mut list = v.get_mut("data").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
-    drop(v);
-    list.sort_by(|a, b| {
-        (i(&a["time"]["created"]), a["id"].as_str())
-            .cmp(&(i(&b["time"]["created"]), b["id"].as_str()))
-    });
-    let mut out: Vec<Message> = list.into_iter().filter_map(parse_message_owned).collect();
-    out.shrink_to_fit();
-    out
 }

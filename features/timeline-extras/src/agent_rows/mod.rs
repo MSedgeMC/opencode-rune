@@ -191,7 +191,7 @@ pub fn step_of(name: &str, input: &Value) -> String {
 pub fn step_of_summary(name: &str, sum: &opencode_kit::model::ToolSummary) -> String {
     let base;
     let target = match name {
-        "shell" | "bash" => sum.description().or_else(|| sum.command()),
+        "shell" | "bash" => sum.input.description.as_deref().or(sum.input.command.as_deref()),
         "read" | "write" | "edit" => match sum.raw_file_or_path() {
             Some(p) => {
                 base = opencode_kit::path::basename(p).to_owned();
@@ -199,10 +199,10 @@ pub fn step_of_summary(name: &str, sum: &opencode_kit::model::ToolSummary) -> St
             }
             None => None,
         },
-        "grep" | "glob" => sum.pattern(),
-        "task" | "subagent" => sum.description(),
-        "webfetch" => sum.url(),
-        "skill" => sum.input_name(),
+        "grep" | "glob" => sum.input.pattern.as_deref(),
+        "task" | "subagent" => sum.input.description.as_deref(),
+        "webfetch" => sum.input.url.as_deref(),
+        "skill" => sum.input.input_name.as_deref(),
         _ => None,
     };
     format_step_target(name, target)

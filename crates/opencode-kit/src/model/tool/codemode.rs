@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use serde_json::{Map, Value};
 
 use super::ToolStatus;
-use super::hash::{ObjectHasher, hash_str};
+use super::calls_scan::scan_input_json;
 use super::summary::{InputScanResult, truncate_line};
 
 /// Maximum distinct (post-dedup) inner calls flattened into synthetic timeline rows.
@@ -66,30 +66,24 @@ pub(super) fn inner_status(s: &str) -> Option<ToolStatus> {
 
 pub(crate) fn shared_raw_json(s: &str) -> Arc<str> {
     static EMPTY_OBJ: OnceLock<Arc<str>> = OnceLock::new();
-    if s == "{}" {
-        return Arc::clone(EMPTY_OBJ.get_or_init(|| Arc::from("{}")));
+    static NULL_STR: OnceLock<Arc<str>> = OnceLock::new();
+    match s {
+        "{}" => Arc::clone(EMPTY_OBJ.get_or_init(|| Arc::from("{}"))),
+        "null" => Arc::clone(NULL_STR.get_or_init(|| Arc::from("null"))),
+        _ => Arc::from(s),
     }
-    Arc::from(s)
 }
 
-/// One collapsed inner call (`1..=FLATTEN_THRESHOLD` distinct calls) retained in compact raw JSON
-/// form (`Arc<str>`, independent of the parent metadata allocation so synthetic rows never pin the
-/// parent `execute` metadata buffer).
+/// One collapsed inner call (`1..=FLATTEN_THRESHOLD` distinct calls) retained as normalized compact
+/// JSON (`Arc<str>`, independent of the parent `execute` metadata buffer and discarding unpicked
+/// fields such as `Bun.write` file bodies).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollapsedCallSummary {
     pub tool: Box<str>,
-    pub raw_tool: Box<str>,
     pub status: ToolStatus,
     pub count: u64,
-    pub norm_input_hash: u64,
-    pub raw_input: Arc<str>,
+    pub norm_input: Arc<str>,
     pub input_summary: InputScanResult,
-}
-
-impl CollapsedCallSummary {
-    pub fn materialize_input(&self) -> Value {
-        normalize_execute_input_str(&self.raw_tool, &self.raw_input)
-    }
 }
 
 /// Counts for `ScriptTool`'s collapsed subtitle (`script_summary` in `session-view`).
@@ -138,109 +132,26 @@ pub struct ExecuteSummary {
 }
 
 #[derive(Default)]
-pub(super) struct InnerInputMeta {
+pub(super) struct InnerQuickInput {
     pub(super) is_object: bool,
     pub(super) method: Option<Box<str>>,
-    pub(super) has_method_key: bool,
-    pub(super) method_hash: u64,
-    pub(super) has_path_key: bool,
-    pub(super) path_non_null: bool,
-    pub(super) path_hash: u64,
-    pub(super) path_str: Option<Box<str>>,
-    pub(super) has_pattern_key: bool,
-    pub(super) pattern_non_null: bool,
-    pub(super) pattern_hash: u64,
-    pub(super) pattern_str: Option<Box<str>>,
-    pub(super) has_url_key: bool,
-    pub(super) url_hash: u64,
-    pub(super) label_trimmed: Option<Box<str>>,
-    pub(super) prompt_first_line: Option<Box<str>>,
-    pub(super) obj_without_desc: Option<ObjectHasher>,
-    pub(super) scan: InputScanResult,
+    pub(super) command: Option<Box<str>>,
+    pub(super) file_path: Option<Box<str>>,
+    pub(super) raw_path: Option<Box<str>>,
 }
 
-pub(super) fn first_trimmed_line(text: &str) -> Option<Box<str>> {
+impl InnerQuickInput {
+    fn path(&self) -> Option<&str> {
+        self.file_path
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.raw_path.as_deref().filter(|s| !s.is_empty()))
+    }
+}
+
+fn first_trimmed_line(text: &str) -> Option<String> {
     let line = text.trim().lines().next().unwrap_or("").trim();
-    (!line.is_empty()).then(|| truncate_line(line).into_boxed_str())
-}
-
-fn normalized_summary_and_hash(raw_tool: &str, m: &InnerInputMeta) -> (InputScanResult, u64) {
-    if !m.is_object {
-        let h = ObjectHasher::new().finish();
-        return (InputScanResult { input_hash: h, empty_input: true, ..Default::default() }, h);
-    }
-    match raw_tool {
-        "Bun" => match m.method.as_deref() {
-            Some("file" | "write") => {
-                let mut oh = ObjectHasher::new();
-                if m.has_path_key {
-                    oh.insert("path", m.path_hash);
-                }
-                let h = oh.finish();
-                let out = InputScanResult {
-                    input_hash: h,
-                    empty_input: !m.has_path_key,
-                    raw_path: m.path_str.clone(),
-                    ..Default::default()
-                };
-                (out, h)
-            }
-            Some("Glob" | "glob") => {
-                let mut oh = ObjectHasher::new();
-                let (has_pat, pat_hash, pat_str) = if m.pattern_non_null {
-                    (true, m.pattern_hash, m.pattern_str.clone())
-                } else if m.path_non_null {
-                    (true, m.path_hash, m.path_str.clone())
-                } else {
-                    (false, 0, None)
-                };
-                if has_pat {
-                    oh.insert("pattern", pat_hash);
-                }
-                let h = oh.finish();
-                let out = InputScanResult {
-                    input_hash: h,
-                    empty_input: !has_pat,
-                    pattern: pat_str,
-                    ..Default::default()
-                };
-                (out, h)
-            }
-            _ => (m.scan.clone(), m.scan.input_hash),
-        },
-        "fetch" => {
-            let mut oh = ObjectHasher::new();
-            if m.has_url_key {
-                oh.insert("url", m.url_hash);
-            }
-            if m.has_method_key {
-                oh.insert("method", m.method_hash);
-            }
-            let h = oh.finish();
-            let out = InputScanResult {
-                input_hash: h,
-                empty_input: !m.has_url_key && !m.has_method_key,
-                url: m.scan.url.clone(),
-                ..Default::default()
-            };
-            (out, h)
-        }
-        "agent" => {
-            let override_desc = m.label_trimmed.clone().or_else(|| m.prompt_first_line.clone());
-            if let (Some(desc), Some(mut oh)) = (override_desc, m.obj_without_desc.clone()) {
-                oh.insert("description", hash_str(&desc));
-                let h = oh.finish();
-                let mut out = m.scan.clone();
-                out.input_hash = h;
-                out.empty_input = false;
-                out.description = Some(desc);
-                (out, h)
-            } else {
-                (m.scan.clone(), m.scan.input_hash)
-            }
-        }
-        _ => (m.scan.clone(), m.scan.input_hash),
-    }
+    (!line.is_empty()).then(|| truncate_line(line))
 }
 
 #[derive(Default)]
@@ -265,6 +176,7 @@ pub(crate) struct ExecuteSummaryBuilder {
     group_tools: Vec<Box<str>>,
     seen_group_tools: HashSet<Box<str>>,
     pub(super) collapsed: Option<Vec<CollapsedCallSummary>>,
+    last_raw: Option<(Box<str>, Box<str>)>,
 }
 
 impl ExecuteSummaryBuilder {
@@ -326,7 +238,7 @@ impl ExecuteSummaryBuilder {
         &mut self,
         raw_tool: Option<&str>,
         raw_status: Option<&str>,
-        meta: Option<InnerInputMeta>,
+        quick: Option<InnerQuickInput>,
         raw_input_json: Option<&str>,
     ) {
         self.script.total += 1;
@@ -336,14 +248,14 @@ impl ExecuteSummaryBuilder {
         let Some(tool_str) = raw_tool else { return };
         self.has_any_tool_str = true;
         let Some(status) = raw_status.and_then(inner_status) else { return };
-        let meta = meta.unwrap_or_default();
+        let quick = quick.unwrap_or_default();
         if tool_str == "shell"
             && status == ToolStatus::Running
-            && let Some(cmd) = meta.scan.command.as_deref()
+            && let Some(cmd) = quick.command.as_deref()
         {
             self.running_shell_commands.push(cmd.into());
         }
-        let norm_tool = normalize_codemode_tool_name(tool_str, meta.method.as_deref());
+        let norm_tool = normalize_codemode_tool_name(tool_str, quick.method.as_deref());
         if norm_tool == "shell" && status == ToolStatus::Running {
             self.has_running_shell = true;
         }
@@ -363,37 +275,49 @@ impl ExecuteSummaryBuilder {
                 }
             }
         }
-        self.record_group_call(tool_str, meta.method.as_deref(), meta.scan.path());
+        self.record_group_call(tool_str, quick.method.as_deref(), quick.path());
 
         let Some(list) = &mut self.collapsed else { return };
-        let (norm_scan, norm_hash) = normalized_summary_and_hash(tool_str, &meta);
-        let in_str = if meta.is_object { raw_input_json.unwrap_or("{}") } else { "{}" };
-        if let Some(prev) = list.last_mut()
-            && prev.tool.as_ref() == norm_tool.as_ref()
-            && prev.norm_input_hash == norm_hash
-            && ((prev.raw_tool.as_ref() == tool_str && prev.raw_input.as_ref() == in_str)
-                || prev.materialize_input() == normalize_execute_input_str(tool_str, in_str))
-        {
+        let in_str = if quick.is_object { raw_input_json.unwrap_or("{}") } else { "{}" };
+        let merge_status = |prev: &mut CollapsedCallSummary| {
             prev.count += 1;
             prev.status = if prev.status == ToolStatus::Running || status == ToolStatus::Running {
                 ToolStatus::Running
             } else {
-                status
+                status.clone()
             };
+        };
+        if let Some((lt, li)) = &self.last_raw
+            && lt.as_ref() == tool_str
+            && li.as_ref() == in_str
+            && let Some(prev) = list.last_mut()
+        {
+            merge_status(prev);
+            return;
+        }
+        let norm_val = normalize_execute_input_str(tool_str, in_str);
+        if let Some(prev) = list.last_mut()
+            && prev.tool.as_ref() == norm_tool.as_ref()
+            && crate::json::from_str::<Value>(&prev.norm_input).ok().as_ref() == Some(&norm_val)
+        {
+            merge_status(prev);
+            self.last_raw = (in_str.len() <= 1024).then(|| (tool_str.into(), in_str.into()));
             return;
         }
         if list.len() >= FLATTEN_THRESHOLD {
             self.collapsed = None;
+            self.last_raw = None;
             return;
         }
+        let norm_raw = serde_json::to_string(&norm_val).unwrap_or_else(|_| "{}".into());
+        let input_summary = scan_input_json(&norm_tool, &norm_raw);
+        self.last_raw = (in_str.len() <= 1024).then(|| (tool_str.into(), in_str.into()));
         list.push(CollapsedCallSummary {
             tool: norm_tool.into_owned().into_boxed_str(),
-            raw_tool: tool_str.into(),
             status,
             count: 1,
-            norm_input_hash: norm_hash,
-            raw_input: shared_raw_json(in_str),
-            input_summary: norm_scan,
+            norm_input: shared_raw_json(&norm_raw),
+            input_summary,
         });
     }
 
@@ -424,12 +348,12 @@ impl ExecuteSummaryBuilder {
     }
 }
 
-pub fn normalize_execute_input_str(raw_tool: &str, raw_input: &str) -> Value {
+fn normalize_execute_input_str(raw_tool: &str, raw_input: &str) -> Value {
     let parsed = crate::json::from_str::<Value>(raw_input).ok();
     normalize_execute_input_value(raw_tool, parsed.as_ref().filter(|v| v.is_object()))
 }
 
-pub fn normalize_execute_input_value(raw_tool: &str, raw_input: Option<&Value>) -> Value {
+fn normalize_execute_input_value(raw_tool: &str, raw_input: Option<&Value>) -> Value {
     let Some(input) = raw_input.filter(|v| v.is_object()) else {
         return Value::Object(Map::new());
     };
@@ -451,7 +375,7 @@ pub fn normalize_execute_input_value(raw_tool: &str, raw_input: Option<&Value>) 
     }
     if raw_tool == "agent" {
         let label = input["label"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-        let prompt = input["prompt"].as_str().and_then(|t| first_trimmed_line(t).map(String::from));
+        let prompt = input["prompt"].as_str().and_then(first_trimmed_line);
         let mut agent_input = input.clone();
         if let Some(desc) = label.or(prompt)
             && let Some(m) = agent_input.as_object_mut()

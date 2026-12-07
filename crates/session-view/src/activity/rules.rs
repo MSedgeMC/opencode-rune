@@ -88,7 +88,7 @@ pub fn rule_bg(name: &str, background: bool) -> Rule {
 /// Call `name`'s rule (`toolRule`). A shell the agent started in the background reports back
 /// like a subagent, so it lays out as an event.
 pub fn rule_summary(name: &str, summary: &ToolSummary) -> Rule {
-    rule_bg(name, summary.input_background() == Some(true))
+    rule_bg(name, summary.input.input_background == Some(true))
 }
 
 pub fn stopped_msg(status: &ToolStatus, message: Option<&str>) -> bool {
@@ -98,7 +98,7 @@ pub fn stopped_msg(status: &ToolStatus, message: Option<&str>) -> bool {
 
 /// Whether the user stopped a call, by stopping the turn or cancelling its command (`toolStopped`).
 pub fn stopped_summary(status: &ToolStatus, summary: &ToolSummary) -> bool {
-    stopped_msg(status, summary.error())
+    stopped_msg(status, summary.error.as_deref())
 }
 
 /// The changes a script made to files, in order, one per change (`scriptChanges`,

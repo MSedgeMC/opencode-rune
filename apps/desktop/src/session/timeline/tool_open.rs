@@ -231,8 +231,8 @@ pub fn action(s: &App, p: &Pal, session: &str, call: &session_view::tools::Call)
     let directory = s.session(session).map(|i| i.directory.as_str()).unwrap_or("");
     let sum = call.summary();
     let path = relative(sum.raw_file_or_path()?, directory)?;
-    let offset = sum.offset().and_then(|n| u64::try_from(n).ok()).map(|n| n.max(1) as u32);
-    let limit = sum.limit().and_then(|n| u64::try_from(n).ok());
+    let offset = sum.input.offset.and_then(|n| u64::try_from(n).ok()).map(|n| n.max(1) as u32);
+    let limit = sum.input.limit.and_then(|n| u64::try_from(n).ok());
     let lines = offset.map(|a| (a, limit.map_or(a, |n| a + (n.max(1) as u32) - 1)));
     let t = Target::File { path, lines };
     let step = id.to_owned();

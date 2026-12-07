@@ -120,7 +120,7 @@ pub fn read_group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -> E
 }
 
 pub(super) fn read_args_summary(sum: &opencode_kit::model::ToolSummary) -> Vec<String> {
-    [("offset", sum.offset()), ("limit", sum.limit())]
+    [("offset", sum.input.offset), ("limit", sum.input.limit)]
         .into_iter()
         .filter_map(|(k, v)| v.map(|n| format!("{k}={n}")))
         .collect()
@@ -141,7 +141,7 @@ pub fn search<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     };
     let mut args = Vec::new();
     if c.name != "list" {
-        args.extend(sum.pattern().filter(|x| !x.is_empty()).map(|x| format!("pattern={x}")));
+        args.extend(sum.input.pattern.as_deref().filter(|x| !x.is_empty()).map(|x| format!("pattern={x}")));
     }
     if c.name == "grep" {
         args.extend(sum.include().map(|x| format!("include={x}")));
@@ -155,7 +155,7 @@ pub fn search<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
 /// A web fetch: "Webfetch" and its URL, a link that opens in the browser. It has nothing to open.
 pub fn webfetch<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let d = Display::of(s, cx, c, false);
-    let url = c.summary().url().filter(|u| !u.is_empty()).filter(|_| d.phase != super::Phase::Pending);
+    let url = c.summary().input.url.as_deref().filter(|u| !u.is_empty()).filter(|_| d.phase != super::Phase::Pending);
     let t = Trigger { title: opencode_i18n::t!("ui.tool.fetch").into(), link: url.map(|u| webfetch_link::<S>(p, u).key("subtitle")), ..Default::default() };
     still(trigger(s, p, cx, c, d, t, Press::None, None))
 }
@@ -294,7 +294,7 @@ pub fn skill_group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -> 
     let (before, after) = template.split_once("{{name}}").unwrap_or((opencode_i18n::t!("ui.tool.loaded"), ""));
     let after = after.replace("{{count}}", &names.len().to_string());
     let item = loaded_item(s, p, before.trim(), &names, Some(after.trim()).filter(|a| !a.is_empty()));
-    let repeat = (calls.len() == 1).then(|| first.repeat_count()).flatten();
+    let repeat = (calls.len() == 1).then(|| first.summary().repeat_count).flatten();
     let badge = super::codemode::repeat_badge(p, repeat);
     if badge.is_none() && code_act.is_none() {
         return item.w_full().key(format!("tool-{}", first.id));
@@ -351,7 +351,9 @@ pub fn generic<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let sum = c.summary();
     let subtitle = sum.generic_subtitle().map(str::to_owned);
     let args = sum
-        .custom_input()
+        .input
+        .custom
+        .as_deref()
         .map(|ci| ci.generic_args.iter().map(ToString::to_string).collect())
         .unwrap_or_default();
     let t = Trigger { title: opencode_i18n::t!("ui.basicTool.called", tool = c.name).into(), subtitle, args, ..Default::default() };

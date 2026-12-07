@@ -313,7 +313,7 @@ impl Transcript {
                 let shell_id = shell["id"].as_str().filter(|id| !id.is_empty())?;
                 let (at, failed, step) = self.messages.iter_mut().enumerate().rev().find_map(|(i, m)| match m {
                     Message::Note { failed, step, .. }
-                        if step.parts.iter().any(|p| matches!(p, Part::Tool { payload, .. } if payload.summary().shell_id() == Some(shell_id))) =>
+                        if step.parts.iter().any(|p| matches!(p, Part::Tool { payload, .. } if payload.summary().shell_id.as_deref() == Some(shell_id))) =>
                     {
                         Some((i, failed, step))
                     }
@@ -323,9 +323,9 @@ impl Transcript {
                 *failed = status == "timeout" || (status == "exited" && shell["exit"].as_i64().is_some_and(|e| e != 0));
                 step.completed = Some(now);
                 step.parts.update_first(|part| {
-                    if let Part::Tool { name, status: tool_status, payload, .. } = part {
+                    if let Part::Tool { status: tool_status, payload, .. } = part {
                         *tool_status = if status == "running" { ToolStatus::Running } else { ToolStatus::Completed };
-                        payload.update_metadata(name, |metadata| {
+                        payload.update_metadata(|metadata| {
                             metadata["status"] = status.into();
                             metadata["exit"] = shell["exit"].clone();
                             metadata["truncated"] = d["output"]["truncated"].clone();
@@ -537,7 +537,6 @@ impl Transcript {
             "session.tool.input.started" | "session.tool.called" => {
                 let (msg_at, a) = self.assistant_at(&mid)?;
                 let id = s(&d["id"]);
-                let input = d["input"].clone();
                 let found_idx = a.parts.iter().position(|p| matches!(p, Part::Tool { id: tid, .. } if *tid == id));
                 match found_idx {
                     Some(pi) => {
@@ -546,20 +545,15 @@ impl Transcript {
                                 if let Part::Tool { name, status, title, payload, .. } = part {
                                     *status = ToolStatus::Running;
                                     // `packages/client/src/solid/data.ts:1254-1261`: record when the tool began running.
-                                    *title = payload.set_called(name, input, now);
+                                    *title = payload.set_called(name, &d["input"], now);
                                 }
                             });
                         }
                     }
                     None => {
                         let name = s(&d["name"]);
-                        let metadata = if ty == "session.tool.called" {
-                            serde_json::json!({ tool::TOOL_RAN: now })
-                        } else {
-                            Value::Null
-                        };
-                        let payload = ToolPayload::new(&name, input, metadata);
-                        let title = payload.title(&name);
+                        let ran = (ty == "session.tool.called").then_some(now);
+                        let (title, payload) = ToolPayload::from_values(&name, &d["input"], &Value::Null, None, None, ran);
                         a.push_part(Part::Tool {
                             id,
                             title,

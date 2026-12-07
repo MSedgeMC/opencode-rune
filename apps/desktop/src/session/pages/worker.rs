@@ -70,7 +70,7 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<PageResult>, wake: &W
     {
         let publish = |wire: WireMessagePage, mut read: crate::telemetry::Read, asked: usize| {
             let parsing = Instant::now();
-            let stubs = if job.one { Vec::new() } else { crate::context_window::stubs_from_wire(&wire.stubs) };
+            let stubs = if job.one { Vec::new() } else { wire.stubs };
             let cursor = wire.next_cursor;
             let messages = wire.messages;
             let preparing = Instant::now();

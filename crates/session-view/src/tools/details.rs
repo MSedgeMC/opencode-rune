@@ -688,7 +688,7 @@ fn format_execute_output(output: &str) -> (String, Option<usize>) {
 fn is_viewable_execute(part: &Part) -> Option<&str> {
     match part {
         Part::Tool { id, name, status, payload, .. }
-            if name == "execute" && *status != ToolStatus::Pending && payload.summary().has_code() =>
+            if name == "execute" && *status != ToolStatus::Pending && payload.summary().input.has_code =>
         {
             Some(id.as_str())
         }

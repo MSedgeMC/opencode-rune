@@ -409,7 +409,7 @@ pub fn catch_up(s: &mut App) {
             for p in &a.parts {
                 if let Part::Tool { name, status: ToolStatus::Running | ToolStatus::Pending, payload, .. } = p
                     && matches!(name.as_str(), "task" | "subagent")
-                    && let Some(child) = payload.subagent_session()
+                    && let Some(child) = payload.summary().subagent_session()
                 {
                     kids.push(child.to_owned());
                 }

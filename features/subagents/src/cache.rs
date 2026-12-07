@@ -49,7 +49,7 @@ fn scan_subagent_calls(messages: &[Message], from: usize, out: &mut Vec<CachedSu
         for p in &a.parts {
             if let Part::Tool { name, title, payload, .. } = p
                 && matches!(name.as_str(), "task" | "subagent")
-                && let Some(child) = payload.subagent_session()
+                && let Some(child) = payload.summary().subagent_session()
             {
                 let agent = payload.summary().agent_or_subagent_type();
                 out.push(CachedSubagentCall {
@@ -57,7 +57,7 @@ fn scan_subagent_calls(messages: &[Message], from: usize, out: &mut Vec<CachedSu
                     child: child.to_owned(),
                     title: title.clone(),
                     agent: agent.to_owned(),
-                    ran: payload.ran(),
+                    ran: payload.summary().ran,
                 });
             }
         }

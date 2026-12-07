@@ -6,6 +6,9 @@
 //! starts where the last ended (`patchFileGroups`), else their diffs one after another. Files
 //! start shut. With no file known yet, the first tool's title alone.
 
+use std::cell::{OnceCell, RefCell};
+use std::hash::{Hash, Hasher};
+
 use rune::{El, col, icon, row, rule, text};
 use rune_kit::diff::{FileDiff, parse};
 use serde_json::Value;
@@ -43,14 +46,18 @@ enum Kind {
 }
 
 /// One change a call made to a file: its patch (either already borrowed or resolved lazily from
-/// `metadata.files[raw_index]` only when the row opens or chains), a lazy `write` content diff,
-/// or the texts before and after (optionally carrying the `FileDiff` already computed to read line
-/// counts when `metadata.files` was absent).
+/// `metadata.files[raw_index]` at most once per build), or a lazy `write`/`edit` input diff
+/// materialized only when the card opens.
 enum Source<'a> {
     Patch(&'a str),
-    LazyPatch { call: Call<'a>, raw_index: usize, chainable: bool },
+    LazyPatch {
+        call: Call<'a>,
+        raw_index: usize,
+        chainable: bool,
+        patch: OnceCell<Option<String>>,
+    },
     LazyWrite(Call<'a>),
-    Texts(String, String, std::cell::Cell<Option<FileDiff>>),
+    LazyEdit(Call<'a>),
 }
 
 impl<'a> Source<'a> {
@@ -58,17 +65,18 @@ impl<'a> Source<'a> {
         match self {
             Source::Patch(_) => true,
             Source::LazyPatch { chainable, .. } => *chainable,
-            Source::LazyWrite(_) | Source::Texts(..) => false,
+            Source::LazyWrite(_) | Source::LazyEdit(_) => false,
         }
     }
 
-    fn patch_cow(&self) -> Option<std::borrow::Cow<'a, str>> {
+    fn patch_cow(&self) -> Option<std::borrow::Cow<'_, str>> {
         match self {
             Source::Patch(p) => Some(std::borrow::Cow::Borrowed(p)),
-            Source::LazyPatch { call, raw_index, .. } => {
-                call.payload.file_patch(*raw_index).map(std::borrow::Cow::Owned)
-            }
-            Source::LazyWrite(_) | Source::Texts(..) => None,
+            Source::LazyPatch { call, raw_index, patch, .. } => patch
+                .get_or_init(|| call.payload.file_patch(*raw_index))
+                .as_deref()
+                .map(std::borrow::Cow::Borrowed),
+            Source::LazyWrite(_) | Source::LazyEdit(_) => None,
         }
     }
 
@@ -79,13 +87,11 @@ impl<'a> Source<'a> {
                 .and_then(|p| parse(&p).into_iter().next())
                 .unwrap_or_else(|| FileDiff::from_texts_with_context(path, "", "", TEXT_CONTEXT)),
             Source::LazyWrite(call) => {
-                let inp = call.input();
+                let inp = call.payload.input();
                 let content = field(&inp, "content").unwrap_or("");
                 FileDiff::from_texts_with_context(path, "", content, TEXT_CONTEXT)
             }
-            Source::Texts(old, new, cached) => {
-                cached.take().unwrap_or_else(|| FileDiff::from_texts_with_context(path, old, new, TEXT_CONTEXT))
-            }
+            Source::LazyEdit(call) => cached_open_edit_diff(call, path),
         }
     }
 
@@ -103,6 +109,58 @@ impl<'a> Source<'a> {
         let side = |keep: rune_kit::diff::LineKind| h.lines.iter().filter(|l| l.kind != keep).map(|l| format!("{}\n", l.text)).collect::<String>();
         Some((side(rune_kit::diff::LineKind::Added), side(rune_kit::diff::LineKind::Removed)))
     }
+}
+
+fn cached_edit_counts(c: &Call, path: &str) -> Option<(u64, u64)> {
+    type CountsCache = Vec<(Box<str>, u64, Option<(u64, u64)>)>;
+    thread_local! {
+        static EDIT_COUNTS: RefCell<CountsCache> = const { RefCell::new(Vec::new()) };
+    }
+    let hash = c.summary().input.input_hash;
+    EDIT_COUNTS.with_borrow_mut(|cache| {
+        if let Some((_, _, counts)) = cache.iter().find(|(id, h, _)| *h == hash && id.as_ref() == c.id) {
+            return *counts;
+        }
+        let inp = c.payload.input();
+        let counts = match (inp["oldString"].as_str(), inp["newString"].as_str()) {
+            (Some(old), Some(new)) => {
+                let fd = FileDiff::from_texts_with_context(path, old, new, TEXT_CONTEXT);
+                let (a, d) = (fd.additions() as u64, fd.deletions() as u64);
+                (a + d > 0).then_some((a, d))
+            }
+            _ => None,
+        };
+        if cache.len() >= 16 {
+            cache.remove(0);
+        }
+        cache.push((c.id.into(), hash, counts));
+        counts
+    })
+}
+
+fn cached_open_edit_diff(c: &Call, path: &str) -> FileDiff {
+    type DiffCache = Vec<(Box<str>, u64, Box<str>, FileDiff)>;
+    thread_local! {
+        static OPEN_DIFFS: RefCell<DiffCache> = const { RefCell::new(Vec::new()) };
+    }
+    let hash = c.summary().input.input_hash;
+    OPEN_DIFFS.with_borrow_mut(|cache| {
+        if let Some((_, _, _, fd)) = cache
+            .iter()
+            .find(|(id, h, p, _)| *h == hash && id.as_ref() == c.id && p.as_ref() == path)
+        {
+            return fd.clone();
+        }
+        let inp = c.payload.input();
+        let old = inp["oldString"].as_str().unwrap_or("");
+        let new = inp["newString"].as_str().unwrap_or("");
+        let fd = FileDiff::from_texts_with_context(path, old, new, TEXT_CONTEXT);
+        if cache.len() >= 4 {
+            cache.remove(0);
+        }
+        cache.push((c.id.into(), hash, path.into(), fd.clone()));
+        fd
+    })
 }
 
 /// One change to a path, as one call reported it.
@@ -147,6 +205,32 @@ impl Item<'_> {
         }
     }
 
+    fn collapsed_update_counts(&self) -> (u64, u64) {
+        if self.entries.len() < 2 || !self.entries.iter().all(|e| e.source.can_chain()) {
+            return self.counts(None);
+        }
+        thread_local! {
+            static CHAINED_COUNTS: RefCell<Vec<(u64, (u64, u64))>> = const { RefCell::new(Vec::new()) };
+        }
+        let mut h = std::hash::DefaultHasher::new();
+        self.path.hash(&mut h);
+        for e in &self.entries {
+            (e.call.id, e.call.summary().metadata_hash, e.additions, e.deletions).hash(&mut h);
+        }
+        let key = h.finish();
+        CHAINED_COUNTS.with_borrow_mut(|cache| {
+            if let Some(&(_, counts)) = cache.iter().find(|(k, _)| *k == key) {
+                return counts;
+            }
+            let counts = self.counts(self.chained().as_ref());
+            if cache.len() >= 16 {
+                cache.remove(0);
+            }
+            cache.push((key, counts));
+            counts
+        })
+    }
+
     fn diffs(&self, chained: Option<FileDiff>) -> Vec<FileDiff> {
         match chained {
             Some(fd) => vec![fd],
@@ -170,16 +254,21 @@ fn summary_file_entry<'a>(c: Call<'a>, f: &'a opencode_kit::model::ToolFileSumma
         kind,
         additions: f.additions,
         deletions: f.deletions,
-        source: Source::LazyPatch { call: c, raw_index: f.raw_index, chainable: f.chainable_patch },
+        source: Source::LazyPatch {
+            call: c,
+            raw_index: f.raw_index,
+            chainable: f.chainable_patch,
+            patch: OnceCell::new(),
+        },
         check_diagnostics: true,
     })
 }
 
 /// The changes call `c` made: its `metadata.files` (from [`opencode_kit::model::ToolFileSummary`]
-/// when available so collapsed file rows never materialize `c.metadata()`), else the edit or write
-/// its input describes. Only retains the fallback `FileDiff` when `keep_diff(path)` is true (the
-/// file card is open), so closed file groups never hold all computed diffs live simultaneously.
-fn entries<'a>(c: &Call<'a>, keep_diff: &impl Fn(&str) -> bool) -> Vec<Entry<'a>> {
+/// when available so collapsed file rows never materialize `c.payload.metadata()`), else the edit
+/// or write its input describes (caching edit line counts by `input_hash` so pending/running rows
+/// never re-parse `c.payload.input()` per frame).
+fn entries<'a>(c: &Call<'a>) -> Vec<Entry<'a>> {
     let sum = c.summary();
     if sum.files_len.is_some_and(|n| n > 0) {
         return sum.files.iter().filter_map(|f| summary_file_entry(*c, f)).collect();
@@ -201,25 +290,18 @@ fn entries<'a>(c: &Call<'a>, keep_diff: &impl Fn(&str) -> bool) -> Vec<Entry<'a>
             check_diagnostics: true,
         }];
     }
-    if matches!(c.name, "edit" | "multiedit") {
-        let inp = c.input();
-        let (Some(old), Some(new)) = (inp["oldString"].as_str(), inp["newString"].as_str()) else {
-            return Vec::new();
-        };
-        let fd = FileDiff::from_texts_with_context(p, old, new, TEXT_CONTEXT);
-        let (a, d) = (fd.additions() as u64, fd.deletions() as u64);
-        let cached = keep_diff(p).then_some(fd);
-        if a + d > 0 {
-            return vec![Entry {
-                call: *c,
-                path: p,
-                kind: Kind::Update,
-                additions: a,
-                deletions: d,
-                source: Source::Texts(old.to_owned(), new.to_owned(), std::cell::Cell::new(cached)),
-                check_diagnostics: true,
-            }];
-        }
+    if matches!(c.name, "edit" | "multiedit")
+        && let Some((a, d)) = cached_edit_counts(c, p)
+    {
+        return vec![Entry {
+            call: *c,
+            path: p,
+            kind: Kind::Update,
+            additions: a,
+            deletions: d,
+            source: Source::LazyEdit(*c),
+            check_diagnostics: true,
+        }];
     }
     Vec::new()
 }
@@ -257,8 +339,8 @@ pub fn group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -> El {
 /// Consecutive diff-bearing script file changes (`ScriptChangeGroup`, `tool-renderer.tsx:1245`,
 /// `opencode#66751`): stacked rows with 1 pt overlapped dividers (`accordion.css:15`), shared
 /// outer corners controlled by `edges` `(first_in_card, last_in_card)` so sibling non-diff
-/// [`counts_row`] entries join the same card, and per-file disclosure keyed by each path's first
-/// change id.
+/// [`counts_row_summary`] entries join the same card, and per-file disclosure keyed by each path's
+/// first change id.
 pub(super) fn stacked_script_changes<'a, S: TimelineHost>(
     s: &S,
     p: &Pal,
@@ -280,7 +362,12 @@ pub(super) fn stacked_script_changes<'a, S: TimelineHost>(
             kind,
             additions: f.additions,
             deletions: f.deletions,
-            source: Source::LazyPatch { call: c, raw_index: f.raw_index, chainable: f.chainable_patch },
+            source: Source::LazyPatch {
+                call: c,
+                raw_index: f.raw_index,
+                chainable: f.chainable_patch,
+                patch: OnceCell::new(),
+            },
             check_diagnostics: false,
         })
     });
@@ -330,29 +417,7 @@ fn group_with<S: TimelineHost>(
     per_item_key: bool,
 ) -> El {
     let Some(first) = calls.first() else { return col() };
-    let keep_diff = |key_id: &str, file_path: &str| {
-        if !open && s.expanded().none_touched() {
-            return false;
-        }
-        let shown = super::session_relative(s, cx.session, file_path);
-        let k = sub_key(key_id, format!("file:{shown}"));
-        crate::disclosure::is_open(s, &k, open)
-    };
-    group_entries(
-        s,
-        p,
-        cx,
-        first,
-        calls,
-        calls.iter().flat_map(|c| {
-            let key_id = if per_item_key { c.id } else { first.id };
-            entries(c, &|fp| keep_diff(key_id, fp))
-        }),
-        open,
-        split,
-        edges,
-        per_item_key,
-    )
+    group_entries(s, p, cx, first, calls, calls.iter().flat_map(entries), open, split, edges, per_item_key)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -456,11 +521,15 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
         words = words.child(text(dir.to_owned()).key("dir").font(PATH).color(p.muted).truncate_head().shrink().min_w(0.0));
     }
     words = words.child(text(name.to_owned()).key("file").font(PATH).color(p.text).truncate_fade().shrink().min_w(0.0));
-    let mut chained = if open || item.kind() == Kind::Update { item.chained() } else { None };
-    let change = change(p, item, chained.as_ref());
-    if !open {
-        chained = None;
-    }
+    let kind = item.kind();
+    let (chained, counts) = if open {
+        let ch = item.chained();
+        let cnt = if kind == Kind::Update { item.counts(ch.as_ref()) } else { (0, 0) };
+        (ch, cnt)
+    } else {
+        (None, if kind == Kind::Update { item.collapsed_update_counts() } else { (0, 0) })
+    };
+    let change = change_badge(p, kind, counts);
     // File diffs open and close without animating their parent group's fold glide
     // (`packages/session-ui/src/timeline-next/tools/patch.tsx` `FileAccordionItem`,
     // `packages/ui/src/data-display/accordion/accordion.css`).
@@ -530,7 +599,7 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
     if open {
         let corner = if shape.last && end { RADIUS } else { 0.0 };
         let diffs = item.diffs(chained);
-        let plain_add = item.kind() == Kind::Add;
+        let plain_add = kind == Kind::Add;
         let views = col().key("views").w_full().children(diffs.into_iter().map(|fd| super::diff::view::<S>(p, fd, plain_add)));
         // Flush under the row, 1 pt up so a uniform 1 pt border overlaps the header's bottom
         // border cleanly and paints continuous rounded bottom corners (non-uniform `border_sides`
@@ -609,12 +678,6 @@ fn change_badge(p: &Pal, kind: Kind, counts: (u64, u64)) -> Option<El> {
     }
 }
 
-fn change(p: &Pal, item: &Item, chained: Option<&FileDiff>) -> Option<El> {
-    let kind = item.kind();
-    let counts = if kind == Kind::Update { item.counts(chained) } else { (0, 0) };
-    change_badge(p, kind, counts)
-}
-
 /// A script's change without a diff to show (`ScriptChanges`' `file-counts`, `timeline-next.css:54-65`,
 /// `opencode#67341`): 32 pt bordered row matching the file accordion header without a chevron,
 /// stacking into the same card via `shape` with `+N -M` / "Created" / "Deleted" beside the name.
@@ -669,6 +732,7 @@ pub(super) fn counts_row_summary<S: TimelineHost>(
     }
     out
 }
+
 /// A file's errors after the change (severity 1, the first three), as Desktop's
 /// `DiagnosticsDisplay` lists them (`[data-component="diagnostics"]`): 13/19.5 mono in
 /// `state-fg-danger` on `state-bg-danger`, 8 by 12 in, under a 0.5 pt `state-border-danger`
