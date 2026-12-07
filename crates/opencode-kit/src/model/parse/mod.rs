@@ -9,8 +9,9 @@ use serde_json::Value;
 
 use super::{
     Assistant, BrowserGrant, Compaction, Message, ModelRef, Part, Project, Retry, SessionInfo,
-    StepError, Tokens, ToolPayload, ToolStatus, i, inbox, model_of, notice, parse_attachments,
-    parse_user_attachments, s, set_user_comments, set_user_created, set_user_files, strings, tool,
+    StepError, TextPhase, Tokens, ToolPayload, ToolStatus, i, inbox, model_of, notice,
+    parse_attachments, parse_user_attachments, s, set_user_comments, set_user_created,
+    set_user_files, shrink_string_slack, strings, tool,
 };
 
 pub fn parse_projects(v: &Value) -> Vec<Project> {
@@ -122,7 +123,7 @@ pub fn parse_message(m: &Value) -> Option<Message> {
             for c in content {
                 if let Some(part) = parse_part(c) {
                     if matches!(part, Part::Text { .. })
-                        && let Some(phase) = super::TextPhase::parse(&c["native"]["phase"])
+                        && let Some(phase) = TextPhase::parse(&c["native"]["phase"])
                     {
                         text_phases.push((parts.len(), phase));
                     }
@@ -130,23 +131,7 @@ pub fn parse_message(m: &Value) -> Option<Message> {
                 }
             }
             text_phases.shrink_to_fit();
-            Message::Assistant(Assistant {
-                id,
-                completed: m["time"]["completed"].as_i64(),
-                parts: parts.into(),
-                text_phases,
-                cost: m["cost"].as_f64().unwrap_or(0.0),
-                tokens: m["tokens"].is_object().then(|| Tokens::parse(&m["tokens"])),
-                error: m["error"]["message"].as_str().map(str::to_owned),
-                failure: StepError::parse(&m["error"]),
-                retry: Retry::parse(&m["retry"]),
-                created: i(&m["time"]["created"]),
-                first_token: m["time"]["firstToken"].as_i64(),
-                streamed: m["time"]["streamed"].as_i64(),
-                model: model_of(&m["model"]),
-                agent: m["agent"].as_str().filter(|a| !a.is_empty()).map(str::to_owned),
-                changed: strings(&m["snapshot"]["files"]),
-            })
+            Message::Assistant(assistant_of(m, parts, text_phases))
         }
         "shell" => Message::Note {
             text: format!("$ {}", s(&m["command"])),
@@ -158,6 +143,38 @@ pub fn parse_message(m: &Value) -> Option<Message> {
         "compaction" => Message::Compaction(Compaction::parse(m)),
         _ => return notice::parse(m),
     })
+}
+
+pub(super) fn assistant_of(
+    m: &Value,
+    mut parts: Vec<Part>,
+    text_phases: Vec<(usize, TextPhase)>,
+) -> Assistant {
+    let completed = m["time"]["completed"].as_i64();
+    if completed.is_some() {
+        for p in &mut parts {
+            if let Part::Text { text } | Part::Reasoning { text, .. } = p {
+                shrink_string_slack(text);
+            }
+        }
+    }
+    Assistant {
+        id: s(&m["id"]),
+        completed,
+        parts: parts.into(),
+        text_phases,
+        cost: m["cost"].as_f64().unwrap_or(0.0),
+        tokens: m["tokens"].is_object().then(|| Tokens::parse(&m["tokens"])),
+        error: m["error"]["message"].as_str().map(str::to_owned),
+        failure: StepError::parse(&m["error"]),
+        retry: Retry::parse(&m["retry"]),
+        created: i(&m["time"]["created"]),
+        first_token: m["time"]["firstToken"].as_i64(),
+        streamed: m["time"]["streamed"].as_i64(),
+        model: model_of(&m["model"]),
+        agent: m["agent"].as_str().filter(|a| !a.is_empty()).map(str::to_owned),
+        changed: strings(&m["snapshot"]["files"]),
+    }
 }
 
 fn quoted_text(id: &str, text: String, metadata: &Value) -> (String, bool) {

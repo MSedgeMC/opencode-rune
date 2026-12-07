@@ -51,13 +51,6 @@ fn script_output_cow<'a>(c: &Call<'a>) -> std::borrow::Cow<'a, str> {
     clean_script_output_cow(output(c))
 }
 
-pub fn script_output_text_payload(status: &ToolStatus, payload: &ToolPayload) -> String {
-    if *status == ToolStatus::Error || payload.summary().meta_error == Some(true) {
-        return String::new();
-    }
-    clean_script_output_cow(payload.output(status).unwrap_or("")).into_owned()
-}
-
 /// What a script returned, shown as its Output row (`scriptOutputText`, `tool-renderer.tsx:1071`).
 /// A failure shows on its failing row instead.
 pub fn script_output_text(c: &Call) -> String {
@@ -122,7 +115,7 @@ struct FlatCall {
     tool: Box<str>,
     running: bool,
     failed: bool,
-    has_entries: bool,
+    raw_input: Option<Box<str>>,
     args_summary: Option<Box<str>>,
 }
 
@@ -134,13 +127,7 @@ struct FlatCallsPlan {
     visible: Box<[FlatCall]>,
 }
 
-struct ValidToolCall<'a> {
-    tool: Box<str>,
-    status: Option<Box<str>>,
-    input: Option<&'a RawValue>,
-}
-
-fn parse_valid_tool_calls(raw_meta: &str) -> Vec<ValidToolCall<'_>> {
+fn build_flat_calls_plan(raw_meta: &str, limit: usize) -> FlatCallsPlan {
     #[derive(serde::Deserialize)]
     struct Meta<'a> {
         #[serde(borrow, default, rename = "toolCalls")]
@@ -156,40 +143,35 @@ fn parse_valid_tool_calls(raw_meta: &str) -> Vec<ValidToolCall<'_>> {
         input: Option<&'a RawValue>,
     }
     let Ok(meta) = serde_json::from_str::<Meta<'_>>(raw_meta) else {
-        return Vec::new();
+        return FlatCallsPlan::default();
     };
-    meta.tool_calls
+    let valid: Vec<_> = meta
+        .tool_calls
         .into_iter()
         .filter_map(|rv| {
             let c = serde_json::from_str::<RawCall<'_>>(rv.get()).ok()?;
             let Value::String(tool) = c.tool else { return None };
             let status = match c.status {
-                Value::String(s) => Some(s.into_boxed_str()),
+                Value::String(s) => Some(s),
                 _ => None,
             };
-            Some(ValidToolCall { tool: tool.into_boxed_str(), status, input: c.input })
+            Some((tool, status, c.input))
         })
-        .collect()
-}
-
-fn build_flat_calls_plan(raw_meta: &str, limit: usize) -> FlatCallsPlan {
-    let valid = parse_valid_tool_calls(raw_meta);
+        .collect();
     let total = valid.len();
     let hidden = total.saturating_sub(limit);
-    let last_error = valid.iter().rposition(|c| c.status.as_deref() == Some("error"));
+    let last_error = valid.iter().rposition(|(_, st, _)| st.as_deref() == Some("error"));
     let visible = valid
         .into_iter()
         .skip(hidden)
-        .map(|c| {
-            let input = c
-                .input
-                .and_then(|rv| serde_json::from_str::<Value>(rv.get()).ok())
-                .unwrap_or(Value::Null);
+        .map(|(tool, status, raw_in)| {
+            let input = raw_in.and_then(|rv| serde_json::from_str::<Value>(rv.get()).ok()).unwrap_or(Value::Null);
+            let has_entries = input.as_object().is_some_and(|e| !e.is_empty());
             FlatCall {
-                tool: c.tool,
-                running: c.status.as_deref() == Some("running"),
-                failed: c.status.as_deref() == Some("error"),
-                has_entries: input.as_object().is_some_and(|e| !e.is_empty()),
+                tool: tool.into_boxed_str(),
+                running: status.as_deref() == Some("running"),
+                failed: status.as_deref() == Some("error"),
+                raw_input: has_entries.then(|| raw_in.map(|rv| Box::<str>::from(rv.get()))).flatten(),
                 args_summary: call_args_summary(&input).map(String::into_boxed_str),
             }
         })
@@ -209,36 +191,6 @@ fn flat_calls_plan(id: &str, payload: &ToolPayload, limit: usize) -> Rc<FlatCall
         8,
         |(cid, h, lim)| *h == hash && *lim == limit && cid.as_ref() == id,
         || ((id.into(), hash, limit), Rc::new(build_flat_calls_plan(payload.raw_metadata(), limit))),
-    )
-}
-
-fn open_call_entries(id: &str, payload: &ToolPayload, n: usize) -> Rc<[(Box<str>, Box<str>)]> {
-    type OpenKey = (Box<str>, u64, usize);
-    type Entries = Rc<[(Box<str>, Box<str>)]>;
-    thread_local! {
-        static OPEN_CACHE: RefCell<Vec<(OpenKey, Entries)>> = const { RefCell::new(Vec::new()) };
-    }
-    let hash = payload.summary().metadata_hash;
-    super::fifo_cache(
-        &OPEN_CACHE,
-        4,
-        |(cid, h, idx)| *h == hash && *idx == n && cid.as_ref() == id,
-        || {
-            let mut out: Vec<(Box<str>, Box<str>)> = Vec::new();
-            if let Some(call) = parse_valid_tool_calls(payload.raw_metadata()).into_iter().nth(n)
-                && let Some(rv) = call.input
-                && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(rv.get())
-            {
-                out.reserve(obj.len());
-                for (k, v) in &obj {
-                    let formatted = v
-                        .as_str()
-                        .map_or_else(|| serde_json::to_string_pretty(v).unwrap_or_default(), str::to_owned);
-                    out.push((k.as_str().into(), formatted.into_boxed_str()));
-                }
-            }
-            ((id.into(), hash, n), out.into())
-        },
     )
 }
 
@@ -348,8 +300,8 @@ fn chevron(p: &Pal, open: bool) -> El {
 fn call_row<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, n: usize, call: Option<&FlatCall>, error: Option<&str>) -> El {
     let id = c.id;
     let failed = call.is_none_or(|fc| fc.failed);
-    let has_entries = call.is_some_and(|fc| fc.has_entries);
-    let opens = has_entries || error.is_some();
+    let raw_input = call.and_then(|fc| fc.raw_input.as_deref());
+    let opens = raw_input.is_some() || error.is_some();
     let k = sub_key(id, format!("call-{n}"));
     let open = opens && s.expanded().contains(&k);
     let warn_icon = || icon(&rune_theme_opencode::icons::OUTLINE_HEXAGONAL_WARNING, 14.0).color(p.danger).offset(0.0, 1.0);
@@ -395,23 +347,26 @@ fn call_row<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, n: usize, call: 
     if !open {
         return item;
     }
-    if has_entries {
-        let entries = open_call_entries(id, c.payload, n);
-        if !entries.is_empty() {
-            let mut list = col().key("input").w_full().gap(2.0).pl(13.0);
-            for (key, value) in entries.iter() {
-                list = list.child(
-                    row().w_full().gap(6.0).child(text(format!("{key}:")).font(TOOL_CODE).color(p.muted))
-                        .child(readable(p, text(value.to_string()).font(TOOL_CODE).color(p.text).wrap_anywhere()).shrink().min_w(0.0)),
-                );
-            }
-            item = item.child(crate::disclosure::reveal(
-                s.knobs(),
-                row().key("input-box").w_full().mt(4.0).mb(2.0)
-                    .child(el().key("rule").w(0.5).self_stretch().fill(p.border))
-                    .child(capped(list).grow(1.0).min_w(0.0)),
-            ));
+    if let Some(raw_in) = raw_input
+        && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw_in)
+        && !obj.is_empty()
+    {
+        let mut list = col().key("input").w_full().gap(2.0).pl(13.0);
+        for (key, val) in &obj {
+            let shown = val
+                .as_str()
+                .map_or_else(|| serde_json::to_string_pretty(val).unwrap_or_default(), str::to_owned);
+            list = list.child(
+                row().w_full().gap(6.0).child(text(format!("{key}:")).font(TOOL_CODE).color(p.muted))
+                    .child(readable(p, text(shown).font(TOOL_CODE).color(p.text).wrap_anywhere()).shrink().min_w(0.0)),
+            );
         }
+        item = item.child(crate::disclosure::reveal(
+            s.knobs(),
+            row().key("input-box").w_full().mt(4.0).mb(2.0)
+                .child(el().key("rule").w(0.5).self_stretch().fill(p.border))
+                .child(capped(list).grow(1.0).min_w(0.0)),
+        ));
     }
     if let Some(e) = error {
         item = item.child(crate::disclosure::reveal(

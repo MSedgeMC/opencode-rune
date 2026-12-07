@@ -227,7 +227,7 @@ pub(super) fn of<S: TimelineHost>(
 ) -> u64 {
     let edits = script_diffs && detail.placement(crate::detail::Category::Edit) != crate::detail::Placement::Hidden;
     let Some(version) = s.transcript_version(&t.session) else {
-        return hash_uncached(&t.messages[range], edits, group);
+        return hash_uncached(&t.messages[range], group);
     };
     CACHE.with_borrow_mut(|cache| {
         with_entry(cache, s, t, version, edits, script_diffs, flatten_cm, |entry| {
@@ -240,9 +240,9 @@ pub(super) fn of<S: TimelineHost>(
             for (rel, (slot, m)) in entry.per_msg[range.clone()].iter_mut().zip(&t.messages[range.clone()]).enumerate() {
                 let trailing_from = (!group).then(|| trailing_text_from(rel, last_tool)).flatten();
                 let mh = if has_trailing_text(m, trailing_from) {
-                    message_hash(m, edits, trailing_from)
+                    message_hash(m, trailing_from)
                 } else {
-                    *slot.get_or_insert_with(|| message_hash(m, edits, None))
+                    *slot.get_or_insert_with(|| message_hash(m, None))
                 };
                 mh.hash(&mut h);
             }
@@ -380,12 +380,12 @@ fn detail_assistant_hash(
     }
 }
 
-fn hash_uncached(messages: &[Message], edits: bool, group: bool) -> u64 {
+fn hash_uncached(messages: &[Message], group: bool) -> u64 {
     let last_tool = (!group).then(|| last_tool_in(messages)).flatten();
     let mut h = DefaultHasher::new();
     messages.len().hash(&mut h);
     for (rel, m) in messages.iter().enumerate() {
-        message_hash(m, edits, (!group).then(|| trailing_text_from(rel, last_tool)).flatten()).hash(&mut h);
+        message_hash(m, (!group).then(|| trailing_text_from(rel, last_tool)).flatten()).hash(&mut h);
     }
     h.finish()
 }
@@ -429,7 +429,7 @@ fn has_trailing_text(m: &Message, trailing_from: Option<usize>) -> bool {
     })
 }
 
-fn message_hash(m: &Message, edits: bool, trailing_from: Option<usize>) -> u64 {
+fn message_hash(m: &Message, trailing_from: Option<usize>) -> u64 {
     let mut h = DefaultHasher::new();
     if let Message::Notice(n) = m {
         (3u8, &n.id).hash(&mut h);
@@ -446,43 +446,17 @@ fn message_hash(m: &Message, edits: bool, trailing_from: Option<usize>) -> u64 {
             match p {
                 Part::Tool { id, name, title, status, files, payload } => {
                     let sum = payload.summary();
-                    let out = payload.output(status).unwrap_or("");
-                    let ob = out.as_bytes();
                     (
                         0u8,
                         id,
                         name,
                         title,
                         std::mem::discriminant(status),
-                        sum.input.empty_input,
-                        sum.input.path(),
                         files.len(),
-                        sum.draws_card(),
-                        sum.skill_name(),
+                        sum.input.input_hash,
+                        sum.metadata_hash,
                     )
                         .hash(&mut h);
-                    (
-                        sum.input.command.as_deref(),
-                        sum.input.input_background,
-                        sum.shell_id.as_deref(),
-                        sum.meta_error,
-                        sum.error.as_deref().map(str::len),
-                        ob.len(),
-                        &ob[..ob.len().min(16)],
-                        &ob[ob.len().saturating_sub(16)..],
-                        sum.meta_status.as_deref(),
-                        sum.exit,
-                        sum.loaded_len,
-                        sum.files_len.map(|len| (len, sum.files.first().map(|f| f.file.as_ref()), sum.files.get(1).map(|f| f.file.as_ref()))),
-                    )
-                        .hash(&mut h);
-                    if edits {
-                        crate::activity::rules::script_change_summaries(name, status, sum)
-                            .for_each(|(i, f)| (i, f.file.as_ref(), f.is_card()).hash(&mut h));
-                    }
-                    if name == "execute" {
-                        (payload.summary().input.input_hash, payload.summary().metadata_hash).hash(&mut h);
-                    }
                 }
                 Part::Reasoning { text, started, completed } => (1u8, text, started, completed).hash(&mut h),
                 Part::Text { text } => {

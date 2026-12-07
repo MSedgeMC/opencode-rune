@@ -96,7 +96,7 @@ pub struct ExecuteScriptCounts {
     pub model_calls: usize,
     pub subagents: usize,
     pub edits: usize,
-    pub namespaces: Box<[Box<str>]>,
+    pub namespaces: Vec<Box<str>>,
 }
 
 /// Pre-aggregated facts for `activity::label`'s `record_script_calls` under `full_codemode`.
@@ -107,12 +107,12 @@ pub struct ExecuteGroupFacts {
     pub has_explore: bool,
     pub runs: usize,
     pub model_calls: usize,
-    pub reads: Box<[Box<str>]>,
+    pub reads: Vec<Box<str>>,
     pub searches: usize,
     pub web_searches: usize,
     pub pages: usize,
     pub skills: usize,
-    pub tools: Box<[Box<str>]>,
+    pub tools: Vec<Box<str>>,
 }
 
 /// Pre-extracted summary of an `execute` call's `metadata.toolCalls`.
@@ -121,7 +121,7 @@ pub struct ExecuteSummary {
     pub has_any_tool_str: bool,
     pub has_error_call: bool,
     pub has_running_shell: bool,
-    pub running_shell_commands: Box<[Box<str>]>,
+    pub running_shell_commands: Vec<Box<str>>,
     pub script: ExecuteScriptCounts,
     pub group: ExecuteGroupFacts,
     /// Present when distinct collapsed calls `<= FLATTEN_THRESHOLD`; `None` once exceeded.
@@ -130,7 +130,6 @@ pub struct ExecuteSummary {
 
 #[derive(Default)]
 pub(super) struct InnerQuickInput {
-    pub(super) is_object: bool,
     pub(super) method: Option<Box<str>>,
     pub(super) command: Option<Box<str>>,
     pub(super) file_path: Option<Box<str>>,
@@ -138,6 +137,19 @@ pub(super) struct InnerQuickInput {
 }
 
 impl InnerQuickInput {
+    fn from_value(v: Option<&Value>) -> Self {
+        let Some(obj) = v.and_then(Value::as_object) else {
+            return Self::default();
+        };
+        let get = |k: &str| obj.get(k).and_then(Value::as_str).map(Box::from);
+        Self {
+            method: get("method"),
+            command: get("command"),
+            file_path: get("filePath"),
+            raw_path: get("path"),
+        }
+    }
+
     fn path(&self) -> Option<&str> {
         self.file_path
             .as_deref()
@@ -153,25 +165,8 @@ fn first_trimmed_line(text: &str) -> Option<String> {
 
 #[derive(Default)]
 pub(crate) struct ExecuteSummaryBuilder {
-    has_any_tool_str: bool,
-    has_error_call: bool,
-    has_running_shell: bool,
-    running_shell_commands: Vec<Box<str>>,
-    pub(crate) script: ExecuteScriptCounts,
-    namespaces: Vec<Box<str>>,
-    group_any: bool,
-    group_has_edit: bool,
-    group_has_explore: bool,
-    group_runs: usize,
-    group_model_calls: usize,
-    group_reads: Vec<Box<str>>,
-    group_searches: usize,
-    group_web_searches: usize,
-    group_pages: usize,
-    group_skills: usize,
-    group_tools: Vec<Box<str>>,
+    pub(crate) sum: ExecuteSummary,
     pub(super) collapsed: Option<Vec<CollapsedCallSummary>>,
-    last_raw: Option<(Box<str>, Box<str>)>,
 }
 
 impl ExecuteSummaryBuilder {
@@ -189,39 +184,39 @@ impl ExecuteSummaryBuilder {
         } else {
             raw_tool
         };
-        self.group_any = true;
-        let current = current_tool_name(mapped);
-        match current {
-            "edit" | "write" | "patch" => self.group_has_edit = true,
-            "shell" | "execute" => self.group_runs += 1,
+        let g = &mut self.sum.group;
+        g.any = true;
+        match current_tool_name(mapped) {
+            "edit" | "write" | "patch" => g.has_edit = true,
+            "shell" | "execute" => g.runs += 1,
             "read" => {
-                self.group_has_explore = true;
+                g.has_explore = true;
                 if let Some(p) = path.filter(|s| !s.is_empty())
-                    && !self.group_reads.iter().any(|s| s.as_ref() == p)
+                    && !g.reads.iter().any(|s| s.as_ref() == p)
                 {
-                    self.group_reads.push(p.into());
+                    g.reads.push(p.into());
                 }
             }
             "list" | "glob" | "grep" | CODEMODE_SEARCH_TOOL => {
-                self.group_has_explore = true;
-                self.group_searches += 1;
+                g.has_explore = true;
+                g.searches += 1;
             }
             "websearch" => {
-                self.group_has_explore = true;
-                self.group_web_searches += 1;
+                g.has_explore = true;
+                g.web_searches += 1;
             }
             "webfetch" => {
-                self.group_has_explore = true;
-                self.group_pages += 1;
+                g.has_explore = true;
+                g.pages += 1;
             }
             "skill" => {
-                self.group_has_explore = true;
-                self.group_skills += 1;
+                g.has_explore = true;
+                g.skills += 1;
             }
-            CODEMODE_LLM_TOOL => self.group_model_calls += 1,
+            CODEMODE_LLM_TOOL => g.model_calls += 1,
             other => {
-                if !self.group_tools.iter().any(|s| s.as_ref() == other) {
-                    self.group_tools.push(other.into());
+                if !g.tools.iter().any(|s| s.as_ref() == other) {
+                    g.tools.push(other.into());
                 }
             }
         }
@@ -234,77 +229,68 @@ impl ExecuteSummaryBuilder {
         quick: Option<InnerQuickInput>,
         raw_input_json: Option<&str>,
     ) {
-        self.script.total += 1;
+        self.sum.script.total += 1;
         if raw_status == Some("error") {
-            self.has_error_call = true;
+            self.sum.has_error_call = true;
         }
         let Some(tool_str) = raw_tool else { return };
-        self.has_any_tool_str = true;
+        self.sum.has_any_tool_str = true;
         let Some(status) = raw_status.and_then(inner_status) else { return };
-        let quick = quick.unwrap_or_default();
+        let parsed = if quick.is_none() {
+            raw_input_json.and_then(|r| crate::json::from_str::<Value>(r).ok())
+        } else {
+            None
+        };
+        let quick = quick.unwrap_or_else(|| InnerQuickInput::from_value(parsed.as_ref()));
         if tool_str == "shell"
             && status == ToolStatus::Running
             && let Some(cmd) = quick.command.as_deref()
         {
-            self.running_shell_commands.push(cmd.into());
+            self.sum.running_shell_commands.push(cmd.into());
         }
         let norm_tool = normalize_codemode_tool_name(tool_str, quick.method.as_deref());
         if norm_tool == "shell" && status == ToolStatus::Running {
-            self.has_running_shell = true;
+            self.sum.has_running_shell = true;
         }
-        self.script.valid += 1;
+        let sc = &mut self.sum.script;
+        sc.valid += 1;
         match norm_tool.as_ref() {
-            "read" => self.script.reads += 1,
-            "glob" | "grep" | "list" | CODEMODE_SEARCH_TOOL => self.script.searches += 1,
-            "shell" => self.script.commands += 1,
-            CODEMODE_LLM_TOOL => self.script.model_calls += 1,
-            "subagent" => self.script.subagents += 1,
-            "edit" | "write" | "patch" => self.script.edits += 1,
+            "read" => sc.reads += 1,
+            "glob" | "grep" | "list" | CODEMODE_SEARCH_TOOL => sc.searches += 1,
+            "shell" => sc.commands += 1,
+            CODEMODE_LLM_TOOL => sc.model_calls += 1,
+            "subagent" => sc.subagents += 1,
+            "edit" | "write" | "patch" => sc.edits += 1,
             other => {
                 if let Some((ns, _)) = split_tool_namespace(other)
-                    && !self.namespaces.iter().any(|s| s.as_ref() == ns)
+                    && !sc.namespaces.iter().any(|s| s.as_ref() == ns)
                 {
-                    self.namespaces.push(ns.into());
+                    sc.namespaces.push(ns.into());
                 }
             }
         }
         self.record_group_call(tool_str, quick.method.as_deref(), quick.path());
 
         let Some(list) = &mut self.collapsed else { return };
-        let in_str = if quick.is_object { raw_input_json.unwrap_or("{}") } else { "{}" };
-        let merge_status = |prev: &mut CollapsedCallSummary| {
+        let norm_val = normalize_execute_input_value(tool_str, parsed.as_ref());
+        let norm_raw = serde_json::to_string(&norm_val).unwrap_or_else(|_| "{}".into());
+        if let Some(prev) = list.last_mut()
+            && prev.tool.as_ref() == norm_tool.as_ref()
+            && *prev.norm_input == norm_raw
+        {
             prev.count += 1;
             prev.status = if prev.status == ToolStatus::Running || status == ToolStatus::Running {
                 ToolStatus::Running
             } else {
-                status.clone()
+                status
             };
-        };
-        if let Some((lt, li)) = &self.last_raw
-            && lt.as_ref() == tool_str
-            && li.as_ref() == in_str
-            && let Some(prev) = list.last_mut()
-        {
-            merge_status(prev);
-            return;
-        }
-        let norm_val = normalize_execute_input_str(tool_str, in_str);
-        if let Some(prev) = list.last_mut()
-            && prev.tool.as_ref() == norm_tool.as_ref()
-            && crate::json::from_str::<Value>(&prev.norm_input).ok().as_ref() == Some(&norm_val)
-        {
-            merge_status(prev);
-            self.last_raw = (in_str.len() <= 1024).then(|| (tool_str.into(), in_str.into()));
             return;
         }
         if list.len() >= FLATTEN_THRESHOLD {
             self.collapsed = None;
-            self.last_raw = None;
             return;
         }
-        let norm_raw = serde_json::to_string(&norm_val).unwrap_or_else(|_| "{}".into());
         let input_summary = scan_input_json(&norm_tool, &norm_raw);
-        self.last_raw = (in_str.len() <= 1024).then(|| (tool_str.into(), in_str.into()));
         list.push(CollapsedCallSummary {
             tool: norm_tool.into_owned().into_boxed_str(),
             status,
@@ -315,34 +301,13 @@ impl ExecuteSummaryBuilder {
     }
 
     pub(crate) fn finish(mut self) -> ExecuteSummary {
-        self.script.namespaces = self.namespaces.into_boxed_slice();
-        ExecuteSummary {
-            has_any_tool_str: self.has_any_tool_str,
-            has_error_call: self.has_error_call,
-            has_running_shell: self.has_running_shell,
-            running_shell_commands: self.running_shell_commands.into_boxed_slice(),
-            script: self.script,
-            group: ExecuteGroupFacts {
-                any: self.group_any,
-                has_edit: self.group_has_edit,
-                has_explore: self.group_has_explore,
-                runs: self.group_runs,
-                model_calls: self.group_model_calls,
-                reads: self.group_reads.into_boxed_slice(),
-                searches: self.group_searches,
-                web_searches: self.group_web_searches,
-                pages: self.group_pages,
-                skills: self.group_skills,
-                tools: self.group_tools.into_boxed_slice(),
-            },
-            collapsed: self.collapsed.map(Vec::into_boxed_slice),
-        }
+        self.sum.running_shell_commands.shrink_to_fit();
+        self.sum.script.namespaces.shrink_to_fit();
+        self.sum.group.reads.shrink_to_fit();
+        self.sum.group.tools.shrink_to_fit();
+        self.sum.collapsed = self.collapsed.map(Vec::into_boxed_slice);
+        self.sum
     }
-}
-
-fn normalize_execute_input_str(raw_tool: &str, raw_input: &str) -> Value {
-    let parsed = crate::json::from_str::<Value>(raw_input).ok();
-    normalize_execute_input_value(raw_tool, parsed.as_ref().filter(|v| v.is_object()))
 }
 
 fn normalize_execute_input_value(raw_tool: &str, raw_input: Option<&Value>) -> Value {

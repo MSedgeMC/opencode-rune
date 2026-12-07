@@ -31,7 +31,6 @@ use std::hash::{Hash, Hasher};
 
 use opencode_kit::model::{ToolPayload, ToolStatus, ToolSummary};
 use rune::{El, col, el, row, text};
-use serde_json::Value;
 
 use crate::TimelineHost;
 use crate::focus::FocusExt;
@@ -41,7 +40,7 @@ use crate::style::{HOVER_FADE, INSTANT, TOOL_CODE, UI, arrow, readable};
 pub use console::{console_open, follow as shell_follow};
 pub use details::{is_open as details_open, on_key as details_key, overlay as details_overlay};
 pub use files::{draws_card as file_draws_card, group as file_group, is_file_tool, shut_files, shut_group};
-pub use execute::{script_output_text, script_output_text_payload};
+pub use execute::script_output_text;
 pub(crate) use lists::column;
 pub use lists::{read_group, skill_group, skill_name};
 pub use plain::strip_ansi;
@@ -522,16 +521,6 @@ pub fn disclosure<S: TimelineHost>(s: &S, line: El, d: Display, content: impl Fn
 /// The call's text result: what it streams while running, else what it returned.
 pub fn output<'a>(c: &Call<'a>) -> &'a str {
     c.payload.output(c.status).unwrap_or("")
-}
-
-/// A string field of a call's input.
-pub fn field<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
-    v[k].as_str().filter(|s| !s.is_empty())
-}
-
-/// A call's path: `filePath`, else `path`.
-pub fn path(input: &Value) -> Option<&str> {
-    field(input, "filePath").or_else(|| field(input, "path"))
 }
 
 /// The last part of a path.

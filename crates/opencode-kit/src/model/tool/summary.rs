@@ -22,8 +22,9 @@ pub(crate) fn truncate_line(line: &str) -> String {
     }
 }
 
-/// Whitespace-collapsed one-line prefix stopping at `max_chars` characters (`plain::one_line_prefix`).
-pub(crate) fn one_line_prefix(s: &str, max_chars: usize) -> (String, bool) {
+/// Collapses runs of whitespace to single spaces, stopping as soon as more than `max_chars`
+/// characters would be emitted without scanning the remainder of large tool arguments.
+pub fn one_line_prefix(s: &str, max_chars: usize) -> (String, bool) {
     let mut out = String::with_capacity(s.len().min(max_chars.saturating_mul(4)));
     let mut count = 0usize;
     for word in s.split_whitespace() {

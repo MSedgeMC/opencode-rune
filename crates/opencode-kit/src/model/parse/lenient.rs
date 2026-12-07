@@ -1,19 +1,19 @@
-//! Fast 64-bit FxHash helper, zero-allocation streaming JSON scalar/key visitors (`Atom`, `KeyStr`),
+//! Fast 64-bit hash helper, zero-allocation streaming JSON scalar/key visitors (`Atom`, `KeyStr`),
 //! and lenient non-container visitor macros for OpenCode message parts, tool scanners, and
 //! discarded `native.*` histories: unexpected field value types drain cleanly via `IgnoredAny`
 //! without aborting page decoding, while syntax errors still fail with `serde_json::Error`.
 
 use std::borrow::Cow;
 use std::fmt;
-use std::hash::{Hash, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use crate::model::TextPhase;
 
 #[inline]
-pub(in crate::model) fn fx_hash(val: impl Hash) -> u64 {
-    let mut h = rustc_hash::FxHasher::default();
+pub(in crate::model) fn hash64(val: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
     val.hash(&mut h);
     h.finish()
 }
@@ -93,7 +93,7 @@ pub(in crate::model) enum Atom<'de> {
     F64(f64),
     Str(Cow<'de, str>),
     Seq(usize),
-    Map(usize),
+    Map,
 }
 
 impl<'de> Atom<'de> {
@@ -198,12 +198,9 @@ impl<'de> de::Deserialize<'de> for Atom<'de> {
                 }
                 Ok(Atom::Seq(len))
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut len = 0usize;
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
-                    len += 1;
-                }
-                Ok(Atom::Map(len))
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                drain_map(map)?;
+                Ok(Atom::Map)
             }
         }
         deserializer.deserialize_any(V)
@@ -216,13 +213,6 @@ impl std::ops::Deref for KeyStr<'_> {
     type Target = str;
     #[inline]
     fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl AsRef<str> for KeyStr<'_> {
-    #[inline]
-    fn as_ref(&self) -> &str {
         &self.0
     }
 }
@@ -258,7 +248,7 @@ pub(super) struct WireCompactionNative(pub(super) bool);
 map_visitor!('de, WireCompactionNative, WireCompactionNative(false), |map| {
     let mut has = false;
     while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-        if k.as_ref() == "messages" {
+        if &*k == "messages" {
             has = !map.next_value::<Atom<'de>>()?.is_null();
         } else {
             map.next_value::<IgnoredAny>()?;
@@ -272,7 +262,7 @@ pub(super) struct WirePartNative(pub(super) Option<TextPhase>);
 map_visitor!('de, WirePartNative, WirePartNative(None), |map| {
     let mut phase = None;
     while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-        if k.as_ref() == "phase" {
+        if &*k == "phase" {
             phase = map.next_value::<Atom<'de>>()?.as_str().and_then(TextPhase::from_str);
         } else {
             map.next_value::<IgnoredAny>()?;

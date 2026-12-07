@@ -1,18 +1,18 @@
 //! Single-pass streaming raw-JSON metadata scanner, `"output"` byte-range splicer, and targeted
 //! single-file `patch` reader for [`super::ToolPayload`].
 
-use serde::de::{self, DeserializeSeed, Deserializer as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde_json::value::RawValue;
+use std::sync::Arc;
 
-use super::calls_scan::{ToolCallsScan, scan_input_json};
+use serde::de::{self, DeserializeSeed, Deserializer as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::{Value, value::RawValue};
+
+use super::calls_scan::ToolCallsScan;
 use super::summary::{
     FileChangeStatus, InputScanResult, JobIdField, ToolDiagnosticSummary, ToolFileSummary,
-    ToolSummary, is_chainable_patch, summarize_file_entry, tool_title_from_scan,
+    ToolSummary, is_chainable_patch, summarize_file_entry,
 };
-use super::{SHELL_MESSAGE, TOOL_ERROR, TOOL_OUTPUT, TOOL_RAN};
-use crate::model::parse::lenient::{
-    Atom, KeyStr, drain_map, drain_seq, fx_hash, lenient_arms, map_visitor, seq_visitor,
-};
+use super::{SHELL_MESSAGE, TOOL_ERROR, TOOL_OUTPUT, TOOL_RAN, ToolPayloadInner};
+use crate::model::parse::lenient::{Atom, KeyStr, drain_seq, hash64, lenient_arms, seq_visitor};
 
 struct FileItemSeed {
     raw_index: usize,
@@ -35,7 +35,7 @@ impl<'de> DeserializeSeed<'de> for FileItemSeed {
                 let mut status: Option<Option<FileChangeStatus>> = None;
                 let mut patch_info: Option<(bool, bool)> = None;
                 while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-                    match k.as_ref() {
+                    match &*k {
                         "file" => file = map.next_value::<Atom<'de>>()?.into_boxed_str(),
                         "additions" => additions = Some(map.next_value::<Atom<'de>>()?.as_count()),
                         "deletions" => deletions = Some(map.next_value::<Atom<'de>>()?.as_count()),
@@ -85,92 +85,26 @@ seq_visitor!('de, LoadedScan, LoadedScan(None, Box::new([])), |seq| {
     Ok(LoadedScan(Some(len), paths.into_boxed_slice()))
 });
 
-struct DiagPos(u64, u64);
-map_visitor!('de, DiagPos, DiagPos(0, 0), |map| {
-    let (mut line, mut ch) = (0u64, 0u64);
-    while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-        match k.as_ref() {
-            "line" => line = map.next_value::<Atom<'de>>()?.as_u64().unwrap_or(0),
-            "character" => ch = map.next_value::<Atom<'de>>()?.as_u64().unwrap_or(0),
-            _ => { map.next_value::<IgnoredAny>()?; }
-        }
-    }
-    Ok(DiagPos(line, ch))
-});
-
-struct DiagRange(u64, u64);
-map_visitor!('de, DiagRange, DiagRange(0, 0), |map| {
-    let mut start = (0u64, 0u64);
-    while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-        if k.as_ref() == "start" {
-            let DiagPos(l, c) = map.next_value()?;
-            start = (l, c);
-        } else {
-            map.next_value::<IgnoredAny>()?;
-        }
-    }
-    Ok(DiagRange(start.0, start.1))
-});
-
-struct DiagItem(Option<(u64, u64, Box<str>)>);
-map_visitor!('de, DiagItem, DiagItem(None), |map| {
-    let mut sev_one = false;
-    let mut pos = (0u64, 0u64);
-    let mut msg: Option<Box<str>> = None;
-    while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-        match k.as_ref() {
-            "severity" => sev_one = map.next_value::<Atom<'de>>()?.as_i64() == Some(1),
-            "range" => {
-                let DiagRange(l, c) = map.next_value()?;
-                pos = (l, c);
-            }
-            "message" => msg = map.next_value::<Atom<'de>>()?.into_boxed_str(),
-            _ => { map.next_value::<IgnoredAny>()?; }
-        }
-    }
-    Ok(DiagItem(sev_one.then(|| (pos.0, pos.1, msg.unwrap_or_default()))))
-});
-
-struct FileDiagSeed<'a> {
-    file: &'a str,
-    out: &'a mut Vec<ToolDiagnosticSummary>,
-}
-
-impl<'de> DeserializeSeed<'de> for FileDiagSeed<'_> {
-    type Value = ();
-    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-        struct V<'a>(&'a str, &'a mut Vec<ToolDiagnosticSummary>);
-        impl<'de> Visitor<'de> for V<'_> {
-            lenient_arms!((), ());
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
-                drain_map(map)
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-                let start_len = self.1.len();
-                while self.1.len() - start_len < 3 {
-                    let Some(DiagItem(item)) = seq.next_element()? else {
-                        return Ok(());
-                    };
-                    if let Some((line, character, message)) = item {
-                        self.1.push(ToolDiagnosticSummary { file: self.0.into(), line, character, message });
-                    }
-                }
-                drain_seq(seq)
-            }
-        }
-        d.deserialize_any(V(self.file, self.out))
-    }
-}
-
-struct DiagnosticsScan(Box<[ToolDiagnosticSummary]>);
-map_visitor!('de, DiagnosticsScan, DiagnosticsScan(Box::new([])), |map| {
+fn parse_diagnostics(raw: &str) -> Box<[ToolDiagnosticSummary]> {
+    let Ok(Value::Object(files)) = crate::json::from_str(raw) else {
+        return Box::new([]);
+    };
     let mut out = Vec::new();
-    while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-        out.retain(|d: &ToolDiagnosticSummary| d.file.as_ref() != k.as_ref());
-        map.next_value_seed(FileDiagSeed { file: &k, out: &mut out })?;
+    for (file, list) in files {
+        let Some(items) = list.as_array() else { continue };
+        let file: Box<str> = file.into_boxed_str();
+        for d in items.iter().filter(|d| d["severity"].as_i64() == Some(1)).take(3) {
+            let start = &d["range"]["start"];
+            out.push(ToolDiagnosticSummary {
+                file: file.clone(),
+                line: start["line"].as_u64().unwrap_or(0),
+                character: start["character"].as_u64().unwrap_or(0),
+                message: d["message"].as_str().unwrap_or("").into(),
+            });
+        }
     }
-    Ok(DiagnosticsScan(out.into_boxed_slice()))
-});
+    out.into_boxed_slice()
+}
 
 fn find_member_range(src: &str, val_raw: &str) -> Option<(usize, usize)> {
     let base = src.as_ptr() as usize;
@@ -232,24 +166,20 @@ fn splice_out_members(src: &str, members: &[(usize, usize)]) -> Box<str> {
     buf.into_boxed_str()
 }
 
-pub(crate) struct ScannedMetadata {
-    pub(crate) summary: ToolSummary,
-    pub(crate) metadata_raw: Box<str>,
-    pub(crate) content_output: Option<Box<str>>,
-    pub(crate) meta_output: Option<Box<str>>,
-}
-
 /// Scans `metadata_raw` JSON without building a `Value` tree, combining it with a pre-scanned
 /// [`InputScanResult`] and splicing string `"output"` / `"opencode-kit.output"` (or any `"output"`
 /// superseded by `content_output`) out of the retained raw slice so tool output text is stored once.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_metadata_with_input(
+    input_raw: Arc<str>,
     input: InputScanResult,
     metadata_raw: &str,
     wire_content_out: Option<Box<str>>,
     preset_meta_out: Option<Box<str>>,
     wire_error: Option<Box<str>>,
     wire_ran: Option<i64>,
-) -> ScannedMetadata {
+    keep_meta_out: bool,
+) -> ToolPayloadInner {
     let wire_has_content = wire_content_out.is_some();
     let mut summary = ToolSummary {
         input,
@@ -264,6 +194,7 @@ pub(crate) fn scan_metadata_with_input(
     struct MetaVisitor<'a> {
         raw_src: &'a str,
         wire_has_content: bool,
+        keep_meta_out: bool,
         summary: &'a mut ToolSummary,
         content_out: &'a mut Option<Box<str>>,
         meta_out: &'a mut Option<Box<str>>,
@@ -277,7 +208,7 @@ pub(crate) fn scan_metadata_with_input(
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
             while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-                match k.as_ref() {
+                match &*k {
                     TOOL_ERROR => {
                         let a = map.next_value::<Atom<'de>>()?;
                         if self.summary.error.is_none() {
@@ -308,12 +239,18 @@ pub(crate) fn scan_metadata_with_input(
                     }
                     "output" => {
                         let rv = map.next_value::<&'de RawValue>()?;
-                        if let Some(m) = find_member_range(self.raw_src, rv.get()) {
-                            self.output_members.push(m);
-                        }
-                        if !self.wire_has_content {
+                        if !self.keep_meta_out && self.content_out.is_some() {
+                            if let Some(m) = find_member_range(self.raw_src, rv.get()) {
+                                self.output_members.push(m);
+                            }
+                        } else {
                             let a: Atom<'_> = serde_json::from_str(rv.get()).map_err(de::Error::custom)?;
-                            *self.meta_out = a.into_boxed_str();
+                            if let Some(s) = a.into_boxed_str() {
+                                if let Some(m) = find_member_range(self.raw_src, rv.get()) {
+                                    self.output_members.push(m);
+                                }
+                                *self.meta_out = Some(s);
+                            }
                         }
                     }
                     "files" => {
@@ -331,8 +268,8 @@ pub(crate) fn scan_metadata_with_input(
                         self.summary.loaded = litems;
                     }
                     "diagnostics" => {
-                        let DiagnosticsScan(diags) = map.next_value()?;
-                        self.summary.diagnostics = diags;
+                        let rv = map.next_value::<&'de RawValue>()?;
+                        self.summary.diagnostics = parse_diagnostics(rv.get());
                     }
                     "count" => self.summary.meta_count = map.next_value::<Atom<'de>>()?.as_u64(),
                     "matches" => self.summary.meta_matches = map.next_value::<Atom<'de>>()?.as_u64(),
@@ -380,6 +317,7 @@ pub(crate) fn scan_metadata_with_input(
         .deserialize_any(MetaVisitor {
             raw_src: metadata_raw,
             wire_has_content,
+            keep_meta_out,
             summary: &mut summary,
             content_out: &mut content_out,
             meta_out: &mut meta_out,
@@ -400,7 +338,7 @@ pub(crate) fn scan_metadata_with_input(
         output_members.clear();
     }
 
-    if content_out.is_some() {
+    if !keep_meta_out && content_out.is_some() {
         meta_out = None;
     }
 
@@ -410,7 +348,7 @@ pub(crate) fn scan_metadata_with_input(
         metadata_raw.into()
     };
 
-    summary.metadata_hash = fx_hash((
+    summary.metadata_hash = hash64((
         &*cleaned_meta,
         content_out.as_deref(),
         meta_out.as_deref(),
@@ -418,34 +356,15 @@ pub(crate) fn scan_metadata_with_input(
         wire_ran,
     ));
 
-    ScannedMetadata {
+    ToolPayloadInner {
         summary,
-        metadata_raw: cleaned_meta,
+        input: input_raw,
+        metadata: cleaned_meta,
         content_output: content_out,
         meta_output: meta_out,
-    }
-}
-
-pub(crate) fn summarize_wire_json(
-    tool_name: &str,
-    input_raw: &str,
-    metadata_raw: &str,
-    content_output: Option<Box<str>>,
-    preset_meta_output: Option<Box<str>>,
-    wire_error: Option<Box<str>>,
-    wire_ran: Option<i64>,
-) -> (String, ScannedMetadata) {
-    let in_scan = scan_input_json(tool_name, input_raw);
-    let title = tool_title_from_scan(tool_name, &in_scan);
-    let scanned = scan_metadata_with_input(
-        in_scan,
-        metadata_raw,
-        content_output,
-        preset_meta_output,
         wire_error,
         wire_ran,
-    );
-    (title, scanned)
+    }
 }
 
 /// Extracts ONLY `metadata.files[target_index].patch` via `RawValue` + `IgnoredAny`, skipping
@@ -459,11 +378,11 @@ pub(crate) fn extract_file_patch(metadata_raw: &str, target_index: usize) -> Opt
     #[derive(serde::Deserialize)]
     struct FilePatch {
         #[serde(default)]
-        patch: serde_json::Value,
+        patch: Value,
     }
     let meta = serde_json::from_str::<Meta<'_>>(metadata_raw).ok()?;
     match serde_json::from_str::<FilePatch>(meta.files.get(target_index)?.get()).ok()?.patch {
-        serde_json::Value::String(s) => Some(s),
+        Value::String(s) => Some(s),
         _ => None,
     }
 }

@@ -20,8 +20,7 @@ use super::lenient::{
     seq_visitor,
 };
 use crate::model::{
-    Assistant, Attachment, Message, Part, Retry, StepError, TextPhase, Tokens, ToolPayload,
-    ToolStatus, i, model_of, parse_attachment, s, shrink_string_slack, strings,
+    Attachment, Message, Part, TextPhase, ToolPayload, ToolStatus, i, parse_attachment,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +100,7 @@ struct WireToolState<'a> {
 map_visitor!('de, WireToolState<'de>, WireToolState::default(), |map| {
     let mut out = WireToolState::default();
     while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-        match k.as_ref() {
+        match &*k {
             "status" => {
                 out.status = Some(super::tool_status_str(
                     map.next_value::<Atom<'de>>()?.as_str().unwrap_or(""),
@@ -132,7 +131,7 @@ map_visitor!('de, PartItem, PartItem(None), |map| {
     let mut state: Option<WireToolState<'de>> = None;
 
     while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-        match k.as_ref() {
+        match &*k {
             "type" => ty = map.next_value::<Atom<'de>>()?.into_string(),
             "id" => id = map.next_value::<Atom<'de>>()?.into_string(),
             "name" => name = map.next_value::<Atom<'de>>()?.into_string(),
@@ -237,7 +236,7 @@ impl<'de> Visitor<'de> for EnvVisitor {
         let mut fields: Map<String, Value> = Map::new();
 
         while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-            match k.as_ref() {
+            match &*k {
                 "content" => asst_content = Some(map.next_value::<AssistantContent>()?),
                 "native" => comp_native = map.next_value::<WireCompactionNative>()?.0,
                 key => {
@@ -264,34 +263,9 @@ impl<'de> Visitor<'de> for EnvVisitor {
         let message = match ty_opt {
             None => None,
             Some("assistant") => {
-                let completed = m["time"]["completed"].as_i64();
-                let (mut parts, text_phases) =
+                let (parts, text_phases) =
                     asst_content.map_or_else(|| (Vec::new(), Vec::new()), |AssistantContent(p, tp)| (p, tp));
-                if completed.is_some() {
-                    for p in &mut parts {
-                        match p {
-                            Part::Text { text } | Part::Reasoning { text, .. } => shrink_string_slack(text),
-                            Part::Tool { .. } => {}
-                        }
-                    }
-                }
-                Some(Message::Assistant(Assistant {
-                    id: s(&m["id"]),
-                    completed,
-                    parts: parts.into(),
-                    text_phases,
-                    cost: m["cost"].as_f64().unwrap_or(0.0),
-                    tokens: m["tokens"].is_object().then(|| Tokens::parse(&m["tokens"])),
-                    error: m["error"]["message"].as_str().map(str::to_owned),
-                    failure: StepError::parse(&m["error"]),
-                    retry: Retry::parse(&m["retry"]),
-                    created: sort_created,
-                    first_token: m["time"]["firstToken"].as_i64(),
-                    streamed: m["time"]["streamed"].as_i64(),
-                    model: model_of(&m["model"]),
-                    agent: m["agent"].as_str().filter(|a| !a.is_empty()).map(str::to_owned),
-                    changed: strings(&m["snapshot"]["files"]),
-                }))
+                Some(Message::Assistant(super::assistant_of(&m, parts, text_phases)))
             }
             Some("compaction") => {
                 if comp_native && let Some(obj) = m.as_object_mut() {
@@ -359,7 +333,7 @@ impl<'de> Visitor<'de> for PageVisitor {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<WireMessagePage, A::Error> {
         let mut page = WireMessagePage::default();
         while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-            match k.as_ref() {
+            match &*k {
                 "data" => {
                     let DataField(messages, stubs) = map.next_value()?;
                     page.messages = messages;

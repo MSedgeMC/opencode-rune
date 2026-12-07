@@ -12,7 +12,7 @@ pub(super) use cache::flatten as shared_execute_parts;
 use std::rc::Rc;
 
 pub use opencode_kit::model::{CODEMODE_LLM_TOOL, CODEMODE_SEARCH_TOOL, FLATTEN_THRESHOLD, split_tool_namespace};
-use opencode_kit::model::{Attachment, ToolPayload, ToolStatus};
+use opencode_kit::model::{Attachment, CollapsedCallSummary, ToolPayload, ToolStatus};
 
 use crate::activity::rules;
 use crate::tools::strip_ansi;
@@ -27,6 +27,37 @@ pub struct SyntheticTool {
     pub files: Vec<Attachment>,
 }
 
+struct VisibleCollapsed<I> {
+    len: usize,
+    calls: I,
+    error: Option<String>,
+    last_failed: bool,
+}
+
+fn visible_collapsed<'a>(
+    status: &ToolStatus,
+    payload: &'a ToolPayload,
+    script_diffs: bool,
+    execute_block: bool,
+) -> Option<VisibleCollapsed<impl Iterator<Item = (usize, &'a CollapsedCallSummary)>>> {
+    if execute_block || *status == ToolStatus::Pending {
+        return None;
+    }
+    let summary = payload.summary();
+    let collapsed = summary.execute.as_deref()?.collapsed.as_deref()?;
+    if collapsed.is_empty() || collapsed.len() > FLATTEN_THRESHOLD {
+        return None;
+    }
+    let has_script_files = script_diffs
+        && rules::script_change_summaries("execute", status, summary).next().is_some();
+    let last_failed = collapsed.last().is_some_and(|c| c.status == ToolStatus::Error);
+    let error = script_runtime_error_payload(status, payload);
+    let calls = collapsed.iter().enumerate().filter(move |(_, call)| {
+        !(has_script_files && is_edit_tool(&call.tool) && call.status != ToolStatus::Error)
+    });
+    Some(VisibleCollapsed { len: collapsed.len(), calls, error, last_failed })
+}
+
 /// Flattens an `execute` part into synthetic timeline tool parts when 1..=K collapsed calls are
 /// present (`flattenExecuteParts`, `opencode#67434`), using [`ToolPayload`]'s pre-extracted
 /// [`opencode_kit::model::ExecuteSummary`] so neither parent nor synthetic payloads expand `Value`.
@@ -38,29 +69,14 @@ pub fn flatten_execute_parts(
     script_diffs: bool,
     execute_block: bool,
 ) -> Option<Vec<SyntheticTool>> {
-    if execute_block || *status == ToolStatus::Pending {
-        return None;
-    }
-    let summary = payload.summary();
-    let collapsed = summary.execute.as_deref()?.collapsed.as_deref()?;
-    if collapsed.is_empty() || collapsed.len() > FLATTEN_THRESHOLD {
-        return None;
-    }
-    let has_script_files = script_diffs
-        && rules::script_change_summaries("execute", status, summary).next().is_some();
-    let error_text = script_runtime_error_payload(status, payload);
-    let collapsed_len = collapsed.len();
-    let last_call_failed = collapsed.last().is_some_and(|c| c.status == ToolStatus::Error);
+    let vis = visible_collapsed(status, payload, script_diffs, execute_block)?;
     let images: Vec<Attachment> = files.iter().filter(|f| f.mime.starts_with("image/")).cloned().collect();
-    let mut parts: Vec<SyntheticTool> = Vec::with_capacity(collapsed_len + 1);
-    for (index, call) in collapsed.iter().enumerate() {
-        if has_script_files && is_edit_tool(&call.tool) && call.status != ToolStatus::Error {
-            continue;
-        }
+    let mut parts: Vec<SyntheticTool> = Vec::with_capacity(vis.len + 1);
+    for (index, call) in vis.calls {
         let part_id = format!("{parent_id}:call:{index}");
         let call_error = (call.status == ToolStatus::Error).then(|| {
-            if index + 1 == collapsed_len
-                && let Some(err) = &error_text
+            if index + 1 == vis.len
+                && let Some(err) = &vis.error
             {
                 err.clone()
             } else {
@@ -80,8 +96,8 @@ pub fn flatten_execute_parts(
     {
         target.files = images;
     }
-    if let Some(err) = error_text
-        && !last_call_failed
+    if let Some(err) = vis.error
+        && !vis.last_failed
     {
         parts.push(SyntheticTool {
             id: format!("{parent_id}:error"),
@@ -122,31 +138,15 @@ pub(crate) fn hash_execute_flattened_signature(
     h: &mut impl std::hash::Hasher,
 ) {
     use std::hash::Hash;
-    if execute_block || *status == ToolStatus::Pending {
-        0u8.hash(h);
-        return;
-    }
-    let summary = payload.summary();
-    let Some(collapsed) = summary.execute.as_deref().and_then(|e| e.collapsed.as_deref()) else {
+    let Some(vis) = visible_collapsed(status, payload, script_diffs, execute_block) else {
         0u8.hash(h);
         return;
     };
-    if collapsed.is_empty() || collapsed.len() > FLATTEN_THRESHOLD {
-        0u8.hash(h);
-        return;
-    }
     1u8.hash(h);
-    let has_script_files = script_diffs
-        && rules::script_change_summaries("execute", status, summary).next().is_some();
-    let last_call_failed = collapsed.last().is_some_and(|c| c.status == ToolStatus::Error);
-    let has_error = !last_call_failed && script_runtime_error_payload(status, payload).is_some();
-    for (index, call) in collapsed.iter().enumerate() {
-        if has_script_files && is_edit_tool(&call.tool) && call.status != ToolStatus::Error {
-            continue;
-        }
+    for (index, call) in vis.calls {
         (0u8, parent_id, index, call.tool.as_ref(), std::mem::discriminant(&call.status)).hash(h);
     }
-    if has_error {
+    if !vis.last_failed && vis.error.is_some() {
         (1u8, parent_id).hash(h);
     }
 }
@@ -199,7 +199,7 @@ fn record_script_output<'a>(
         out.after_changes.insert(id);
         out.output_after.insert(
             crate::tools::script::change_id(msg, script, index),
-            (id, crate::tools::script_output_text_payload(status, payload)),
+            (id, crate::tools::script_output_text(&crate::tools::Call::from_payload(id, "execute", status, payload))),
         );
     }
 }

@@ -21,7 +21,7 @@ pub use codemode::{
 use codemode::shared_raw_json;
 pub use summary::{
     CustomInputSummary, FileChangeStatus, InputScanResult, JobIdField, ToolDiagnosticSummary,
-    ToolFileSummary, ToolSummary, is_chainable_patch,
+    ToolFileSummary, ToolSummary, is_chainable_patch, one_line_prefix,
 };
 
 /// Where a failed tool call's error message is kept in its `metadata`.
@@ -36,14 +36,14 @@ pub(super) const TOOL_OUTPUT: &str = "opencode-kit.output";
 /// Where a composer shell command's call is marked in its `metadata`.
 pub(super) const SHELL_MESSAGE: &str = "opencode-kit.shellMessage";
 
-struct ToolPayloadInner {
-    summary: ToolSummary,
-    input: Arc<str>,
-    metadata: Box<str>,
-    content_output: Option<Box<str>>,
-    meta_output: Option<Box<str>>,
-    wire_error: Option<Box<str>>,
-    wire_ran: Option<i64>,
+pub(crate) struct ToolPayloadInner {
+    pub(crate) summary: ToolSummary,
+    pub(crate) input: Arc<str>,
+    pub(crate) metadata: Box<str>,
+    pub(crate) content_output: Option<Box<str>>,
+    pub(crate) meta_output: Option<Box<str>>,
+    pub(crate) wire_error: Option<Box<str>>,
+    pub(crate) wire_ran: Option<i64>,
 }
 
 impl ToolPayloadInner {
@@ -57,13 +57,14 @@ impl ToolPayloadInner {
             object(&mut m)[TOOL_ERROR] = Value::String(err.to_owned());
         }
         if let Some(out) = self.content_output.as_deref() {
-            let obj = object(&mut m);
-            obj[TOOL_OUTPUT] = Value::String(out.to_owned());
-            if let Some(map) = obj.as_object_mut() {
-                map.remove("output");
-            }
-        } else if let Some(out) = self.meta_output.as_deref() {
+            object(&mut m)[TOOL_OUTPUT] = Value::String(out.to_owned());
+        }
+        if let Some(out) = self.meta_output.as_deref() {
             object(&mut m)["output"] = Value::String(out.to_owned());
+        } else if self.content_output.is_some()
+            && let Some(map) = m.as_object_mut()
+        {
+            map.remove("output");
         }
         if let Some(ran) = self.wire_ran {
             object(&mut m)[TOOL_RAN] = Value::from(ran);
@@ -117,26 +118,8 @@ fn json_or_null(v: &Value) -> String {
 }
 
 impl ToolPayload {
-    fn assemble(
-        input: Arc<str>,
-        scanned: wire_scan::ScannedMetadata,
-        wire_error: Option<Box<str>>,
-        wire_ran: Option<i64>,
-    ) -> Self {
-        Self(Arc::new(ToolPayloadInner {
-            summary: scanned.summary,
-            input,
-            metadata: scanned.metadata_raw,
-            content_output: scanned.content_output,
-            meta_output: scanned.meta_output,
-            wire_error,
-            wire_ran,
-        }))
-    }
-
     pub fn new(name: &str, input: Value, metadata: Value) -> Self {
-        let vm = split_virtual_metadata(metadata);
-        Self::from_preview(name, &json_or_null(&input), &vm.meta_raw, vm.content_out, vm.meta_out, vm.err, vm.ran).1
+        Self::from_values(name, &input, &metadata, None, None, None).1
     }
 
     pub(super) fn from_values(
@@ -159,16 +142,20 @@ impl ToolPayload {
         error: Option<Box<str>>,
         ran: Option<i64>,
     ) -> (String, Self) {
-        let (title, scanned) = wire_scan::summarize_wire_json(
-            name,
-            input_raw,
+        let in_scan = calls_scan::scan_input_json(name, input_raw);
+        let title = summary::tool_title_from_scan(name, &in_scan);
+        let keep_meta_out = meta_output.is_some();
+        let inner = wire_scan::scan_metadata_with_input(
+            shared_raw_json(input_raw),
+            in_scan,
             metadata_raw,
             content_output,
             meta_output,
-            error.clone(),
+            error,
             ran,
+            keep_meta_out,
         );
-        (title, Self::assemble(shared_raw_json(input_raw), scanned, error, ran))
+        (title, Self(Arc::new(inner)))
     }
 
     pub fn from_synthetic(
@@ -186,16 +173,17 @@ impl ToolPayload {
             meta.insert("status".into(), Value::String("completed".into()));
         }
         let meta_raw = serde_json::to_string(&Value::Object(meta)).unwrap_or_else(|_| "{}".into());
-        let err_box = call_error.map(String::into_boxed_str);
-        let scanned = wire_scan::scan_metadata_with_input(
+        let inner = wire_scan::scan_metadata_with_input(
+            Arc::clone(&call.norm_input),
             call.input_summary.clone(),
             &meta_raw,
             None,
             None,
-            err_box.clone(),
+            call_error.map(String::into_boxed_str),
             None,
+            false,
         );
-        Self::assemble(Arc::clone(&call.norm_input), scanned, err_box, None)
+        Self(Arc::new(inner))
     }
 
     pub fn from_synthetic_script_error(parent_id: &str, error: &str) -> Self {
@@ -257,31 +245,33 @@ impl ToolPayload {
         w.oi(self.0.wire_ran);
     }
 
-    fn rebuild_metadata_full(
+    fn rebuild_metadata(
         &mut self,
         meta_raw: &str,
         content_out: Option<Box<str>>,
         meta_out: Option<Box<str>>,
         error: Option<Box<str>>,
         ran: Option<i64>,
+        keep_meta_out: bool,
     ) {
-        let scanned = wire_scan::scan_metadata_with_input(
+        let inner = wire_scan::scan_metadata_with_input(
+            Arc::clone(&self.0.input),
             self.0.summary.input.clone(),
             meta_raw,
             content_out,
             meta_out,
-            error.clone(),
+            error,
             ran,
+            keep_meta_out,
         );
-        *self = Self::assemble(Arc::clone(&self.0.input), scanned, error, ran);
+        *self = Self(Arc::new(inner));
     }
 
     /// Mutates `metadata` without re-parsing or re-scanning `input`.
     pub fn update_metadata(&mut self, f: impl FnOnce(&mut Value)) {
         let mut meta = self.metadata();
         f(&mut meta);
-        let vm = split_virtual_metadata(meta);
-        self.rebuild_metadata_full(&vm.meta_raw, vm.content_out, vm.meta_out, vm.err, vm.ran);
+        self.rebuild_metadata(&json_or_null(&meta), None, None, None, None, true);
     }
 
     pub(super) fn set_called(&mut self, name: &str, new_input: &Value, now: i64) -> String {
@@ -299,12 +289,13 @@ impl ToolPayload {
     }
 
     /// SSE `session.tool.progress` hot path: scans only the incoming `new_meta`, reusing the
-    /// existing `input` slice, `InputScanResult`, and `opencode-kit.*` virtual fields.
+    /// existing `input` slice, `InputScanResult`, and `opencode-kit.*` virtual fields while
+    /// preserving any streamed `"output"` even if `content_output` was already set.
     pub(super) fn replace_metadata(&mut self, new_meta: &Value) {
         let content_out = self.0.content_output.clone();
         let err = self.0.summary.error.clone();
         let ran = self.0.summary.ran;
-        self.rebuild_metadata_full(&json_or_null(new_meta), content_out, None, err, ran);
+        self.rebuild_metadata(&json_or_null(new_meta), content_out, None, err, ran, true);
     }
 
     pub(super) fn finish_call(
@@ -320,10 +311,10 @@ impl ToolPayload {
         let content_out = extract_tool_output(content).or_else(|| self.0.content_output.clone());
         let ran = self.0.summary.ran;
         match new_meta {
-            Some(nm) => self.rebuild_metadata_full(&json_or_null(nm), content_out, None, err_box, ran),
+            Some(nm) => self.rebuild_metadata(&json_or_null(nm), content_out, None, err_box, ran, false),
             None => {
                 let (prev_meta, prev_meta_out) = (self.0.metadata.clone(), self.0.meta_output.clone());
-                self.rebuild_metadata_full(&prev_meta, content_out, prev_meta_out, err_box, ran);
+                self.rebuild_metadata(&prev_meta, content_out, prev_meta_out, err_box, ran, false);
             }
         }
     }
@@ -387,57 +378,4 @@ fn object(metadata: &mut Value) -> &mut Value {
         *metadata = Value::Object(Default::default());
     }
     metadata
-}
-
-struct VirtualMetadata {
-    meta_raw: String,
-    content_out: Option<Box<str>>,
-    meta_out: Option<Box<str>>,
-    err: Option<Box<str>>,
-    ran: Option<i64>,
-}
-
-fn split_virtual_metadata(mut metadata: Value) -> VirtualMetadata {
-    let mut content_out = None;
-    let mut meta_out = None;
-    let mut err = None;
-    let mut ran = None;
-    if let Some(obj) = metadata.as_object_mut() {
-        if let Some(v) = obj.remove(TOOL_OUTPUT) {
-            match v {
-                Value::String(s) => content_out = Some(s.into_boxed_str()),
-                other => {
-                    obj.insert(TOOL_OUTPUT.into(), other);
-                }
-            }
-        }
-        if content_out.is_some() {
-            obj.remove("output");
-        } else if let Some(v) = obj.remove("output") {
-            match v {
-                Value::String(s) => meta_out = Some(s.into_boxed_str()),
-                other => {
-                    obj.insert("output".into(), other);
-                }
-            }
-        }
-        if let Some(v) = obj.remove(TOOL_ERROR) {
-            match v {
-                Value::String(s) => err = Some(s.into_boxed_str()),
-                other => {
-                    obj.insert(TOOL_ERROR.into(), other);
-                }
-            }
-        }
-        if let Some(v) = obj.remove(TOOL_RAN) {
-            match v.as_i64() {
-                Some(r) => ran = Some(r),
-                None => {
-                    obj.insert(TOOL_RAN.into(), v);
-                }
-            }
-        }
-    }
-    let meta_raw = json_or_null(&metadata);
-    VirtualMetadata { meta_raw, content_out, meta_out, err, ran }
 }

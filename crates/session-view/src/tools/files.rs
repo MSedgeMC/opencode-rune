@@ -13,7 +13,7 @@ use rune::{El, col, icon, row, rule, text};
 use rune_kit::diff::{FileDiff, parse};
 use serde_json::Value;
 
-use super::{Call, Ctx, Display, Press, TEXT_CONTEXT, Trigger, field, still, sub_key, trigger};
+use super::{Call, Ctx, Display, Press, TEXT_CONTEXT, Trigger, still, sub_key, trigger};
 use crate::TimelineHost;
 use crate::focus::FocusExt;
 use crate::palette::Pal;
@@ -56,8 +56,7 @@ enum Source<'a> {
         chainable: bool,
         patch: OnceCell<Option<String>>,
     },
-    LazyWrite(Call<'a>),
-    LazyEdit(Call<'a>),
+    LazyInput(Call<'a>),
 }
 
 impl<'a> Source<'a> {
@@ -65,7 +64,7 @@ impl<'a> Source<'a> {
         match self {
             Source::Patch(p) => opencode_kit::model::is_chainable_patch(p),
             Source::LazyPatch { chainable, .. } => *chainable,
-            Source::LazyWrite(_) | Source::LazyEdit(_) => false,
+            Source::LazyInput(_) => false,
         }
     }
 
@@ -76,7 +75,7 @@ impl<'a> Source<'a> {
                 .get_or_init(|| call.payload.file_patch(*raw_index))
                 .as_deref()
                 .map(std::borrow::Cow::Borrowed),
-            Source::LazyWrite(_) | Source::LazyEdit(_) => None,
+            Source::LazyInput(_) => None,
         }
     }
 
@@ -86,12 +85,7 @@ impl<'a> Source<'a> {
                 .patch_cow()
                 .and_then(|p| parse(&p).into_iter().next())
                 .unwrap_or_else(|| FileDiff::from_texts_with_context(path, "", "", TEXT_CONTEXT)),
-            Source::LazyWrite(call) => {
-                let inp = call.payload.input();
-                let content = field(&inp, "content").unwrap_or("");
-                FileDiff::from_texts_with_context(path, "", content, TEXT_CONTEXT)
-            }
-            Source::LazyEdit(call) => cached_open_edit_diff(call, path),
+            Source::LazyInput(call) => cached_open_input_diff(call, path),
         }
     }
 
@@ -128,7 +122,7 @@ fn cached_edit_counts(c: &Call, path: &str) -> Option<(u64, u64)> {
     })
 }
 
-fn cached_open_edit_diff(c: &Call, path: &str) -> FileDiff {
+fn cached_open_input_diff(c: &Call, path: &str) -> FileDiff {
     type DiffKey = (Box<str>, u64, Box<str>);
     thread_local! {
         static OPEN_DIFFS: RefCell<Vec<(DiffKey, FileDiff)>> = const { RefCell::new(Vec::new()) };
@@ -140,8 +134,11 @@ fn cached_open_edit_diff(c: &Call, path: &str) -> FileDiff {
         |(id, h, p)| *h == hash && id.as_ref() == c.id && p.as_ref() == path,
         || {
             let inp = c.payload.input();
-            let old = inp["oldString"].as_str().unwrap_or("");
-            let new = inp["newString"].as_str().unwrap_or("");
+            let (old, new) = if c.name == "write" {
+                ("", inp["content"].as_str().unwrap_or(""))
+            } else {
+                (inp["oldString"].as_str().unwrap_or(""), inp["newString"].as_str().unwrap_or(""))
+            };
             ((c.id.into(), hash, path.into()), FileDiff::from_texts_with_context(path, old, new, TEXT_CONTEXT))
         },
     )
@@ -256,33 +253,25 @@ fn entries<'a>(c: &Call<'a>) -> Vec<Entry<'a>> {
         return Vec::new();
     }
     let Some(p) = sum.input.path() else { return Vec::new() };
-    if c.name == "write"
-        && let Some(lines) = sum.input.write_lines
-    {
-        return vec![Entry {
+    let counts = if c.name == "write" {
+        sum.input.write_lines.map(|lines| (lines, 0))
+    } else if matches!(c.name, "edit" | "multiedit") {
+        cached_edit_counts(c, p)
+    } else {
+        None
+    };
+    counts
+        .map(|(additions, deletions)| Entry {
             call: *c,
             path: p,
             kind: Kind::Update,
-            additions: lines,
-            deletions: 0,
-            source: Source::LazyWrite(*c),
+            additions,
+            deletions,
+            source: Source::LazyInput(*c),
             check_diagnostics: true,
-        }];
-    }
-    if matches!(c.name, "edit" | "multiedit")
-        && let Some((a, d)) = cached_edit_counts(c, p)
-    {
-        return vec![Entry {
-            call: *c,
-            path: p,
-            kind: Kind::Update,
-            additions: a,
-            deletions: d,
-            source: Source::LazyEdit(*c),
-            check_diagnostics: true,
-        }];
-    }
-    Vec::new()
+        })
+        .into_iter()
+        .collect()
 }
 
 /// One of `metadata.files`, when it is a change (`changedFileDiff`).

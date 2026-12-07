@@ -102,7 +102,7 @@ pub(in crate::turns) fn flatten(
     script_diffs: bool, execute_block: bool,
 ) -> Parts {
     if execute_block || *status == ToolStatus::Pending { return None; }
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = std::hash::DefaultHasher::new();
     std::mem::discriminant(status).hash(&mut h);
     payload.summary().metadata_hash.hash(&mut h);
     for file in files {
