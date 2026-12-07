@@ -154,7 +154,7 @@ impl<'s> Counts<'s> {
                     self.add_file(&f.file);
                     any = true;
                 }
-                if !any && let Some(p) = summary.path() {
+                if !any && let Some(p) = summary.input.path() {
                     self.add_file(p);
                 }
             }
@@ -186,7 +186,7 @@ impl<'s> Counts<'s> {
         }
         match rule.name {
             "read" => {
-                if let Some(p) = summary.path() {
+                if let Some(p) = summary.input.path() {
                     self.reads.insert(p);
                 }
             }

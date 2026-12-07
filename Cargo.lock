@@ -3758,6 +3758,7 @@ dependencies = [
  "net-trust",
  "polling",
  "rune",
+ "rustc-hash 2.1.3",
  "serde",
  "serde_json",
  "socket2",

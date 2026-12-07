@@ -721,7 +721,7 @@ fn call<'a>(st: &'a Step<'a>) -> Option<crate::tools::Call<'a>> {
 fn grouped_read(st: &Step) -> bool {
     let Some(t) = st.tool_ref().filter(|t| t.name == "read") else { return false };
     let sum = t.summary();
-    let image = crate::images::shows(t.files) || sum.path().is_some_and(|p| {
+    let image = crate::images::shows(t.files) || sum.input.path().is_some_and(|p| {
         let p = p.to_ascii_lowercase();
         [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif", ".bmp", ".ico"].iter().any(|e| p.ends_with(e))
     });

@@ -4,7 +4,6 @@
 //! group labels.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use serde_json::{Map, Value};
@@ -119,8 +118,6 @@ pub struct ExecuteGroupFacts {
 /// Pre-extracted summary of an `execute` call's `metadata.toolCalls`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecuteSummary {
-    /// True when `metadata.toolCalls` is a JSON array (even if empty).
-    pub has_tool_calls_array: bool,
     pub has_any_tool_str: bool,
     pub has_error_call: bool,
     pub has_running_shell: bool,
@@ -168,13 +165,11 @@ pub(crate) struct ExecuteSummaryBuilder {
     group_runs: usize,
     group_model_calls: usize,
     group_reads: Vec<Box<str>>,
-    seen_group_reads: HashSet<Box<str>>,
     group_searches: usize,
     group_web_searches: usize,
     group_pages: usize,
     group_skills: usize,
     group_tools: Vec<Box<str>>,
-    seen_group_tools: HashSet<Box<str>>,
     pub(super) collapsed: Option<Vec<CollapsedCallSummary>>,
     last_raw: Option<(Box<str>, Box<str>)>,
 }
@@ -201,10 +196,10 @@ impl ExecuteSummaryBuilder {
             "shell" | "execute" => self.group_runs += 1,
             "read" => {
                 self.group_has_explore = true;
-                if let Some(p) = path.filter(|s| !s.is_empty()) && !self.seen_group_reads.contains(p) {
-                    let b: Box<str> = p.into();
-                    self.seen_group_reads.insert(b.clone());
-                    self.group_reads.push(b);
+                if let Some(p) = path.filter(|s| !s.is_empty())
+                    && !self.group_reads.iter().any(|s| s.as_ref() == p)
+                {
+                    self.group_reads.push(p.into());
                 }
             }
             "list" | "glob" | "grep" | CODEMODE_SEARCH_TOOL => {
@@ -225,10 +220,8 @@ impl ExecuteSummaryBuilder {
             }
             CODEMODE_LLM_TOOL => self.group_model_calls += 1,
             other => {
-                if !self.seen_group_tools.contains(other) {
-                    let b: Box<str> = other.into();
-                    self.seen_group_tools.insert(b.clone());
-                    self.group_tools.push(b);
+                if !self.group_tools.iter().any(|s| s.as_ref() == other) {
+                    self.group_tools.push(other.into());
                 }
             }
         }
@@ -324,7 +317,6 @@ impl ExecuteSummaryBuilder {
     pub(crate) fn finish(mut self) -> ExecuteSummary {
         self.script.namespaces = self.namespaces.into_boxed_slice();
         ExecuteSummary {
-            has_tool_calls_array: true,
             has_any_tool_str: self.has_any_tool_str,
             has_error_call: self.has_error_call,
             has_running_shell: self.has_running_shell,

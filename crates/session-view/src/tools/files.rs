@@ -63,7 +63,7 @@ enum Source<'a> {
 impl<'a> Source<'a> {
     fn can_chain(&self) -> bool {
         match self {
-            Source::Patch(_) => true,
+            Source::Patch(p) => opencode_kit::model::is_chainable_patch(p),
             Source::LazyPatch { chainable, .. } => *chainable,
             Source::LazyWrite(_) | Source::LazyEdit(_) => false,
         }
@@ -96,12 +96,9 @@ impl<'a> Source<'a> {
     }
 
     /// The whole file before and after, when the patch holds all of it (Desktop's
-    /// `completePatchContents`): one hunk from the first line, from a producer that writes
-    /// full context (a git diff, or a header ending in a tab).
+    /// `completePatchContents`); only called after [`Self::can_chain`] confirmed full context.
     fn contents(&self) -> Option<(String, String)> {
-        let p = self.patch_cow()?;
-        let full = p.starts_with("diff --git ") || p.lines().any(|l| l.starts_with("--- ") && l.ends_with('\t'));
-        let fd = parse(&p).into_iter().next().filter(|_| full)?;
+        let fd = parse(&self.patch_cow()?).into_iter().next()?;
         let [h] = fd.hunks.as_slice() else { return None };
         if h.old_start + u32::from(h.old_count == 0) > 1 || h.new_start + u32::from(h.new_count == 0) > 1 {
             return None;
@@ -112,15 +109,12 @@ impl<'a> Source<'a> {
 }
 
 fn cached_edit_counts(c: &Call, path: &str) -> Option<(u64, u64)> {
-    type CountsCache = Vec<(Box<str>, u64, Option<(u64, u64)>)>;
+    type CountsCache = Vec<((Box<str>, u64), Option<(u64, u64)>)>;
     thread_local! {
         static EDIT_COUNTS: RefCell<CountsCache> = const { RefCell::new(Vec::new()) };
     }
     let hash = c.summary().input.input_hash;
-    EDIT_COUNTS.with_borrow_mut(|cache| {
-        if let Some((_, _, counts)) = cache.iter().find(|(id, h, _)| *h == hash && id.as_ref() == c.id) {
-            return *counts;
-        }
+    super::fifo_cache(&EDIT_COUNTS, 64, |(id, h)| *h == hash && id.as_ref() == c.id, || {
         let inp = c.payload.input();
         let counts = match (inp["oldString"].as_str(), inp["newString"].as_str()) {
             (Some(old), Some(new)) => {
@@ -130,37 +124,27 @@ fn cached_edit_counts(c: &Call, path: &str) -> Option<(u64, u64)> {
             }
             _ => None,
         };
-        if cache.len() >= 16 {
-            cache.remove(0);
-        }
-        cache.push((c.id.into(), hash, counts));
-        counts
+        ((c.id.into(), hash), counts)
     })
 }
 
 fn cached_open_edit_diff(c: &Call, path: &str) -> FileDiff {
-    type DiffCache = Vec<(Box<str>, u64, Box<str>, FileDiff)>;
+    type DiffKey = (Box<str>, u64, Box<str>);
     thread_local! {
-        static OPEN_DIFFS: RefCell<DiffCache> = const { RefCell::new(Vec::new()) };
+        static OPEN_DIFFS: RefCell<Vec<(DiffKey, FileDiff)>> = const { RefCell::new(Vec::new()) };
     }
     let hash = c.summary().input.input_hash;
-    OPEN_DIFFS.with_borrow_mut(|cache| {
-        if let Some((_, _, _, fd)) = cache
-            .iter()
-            .find(|(id, h, p, _)| *h == hash && id.as_ref() == c.id && p.as_ref() == path)
-        {
-            return fd.clone();
-        }
-        let inp = c.payload.input();
-        let old = inp["oldString"].as_str().unwrap_or("");
-        let new = inp["newString"].as_str().unwrap_or("");
-        let fd = FileDiff::from_texts_with_context(path, old, new, TEXT_CONTEXT);
-        if cache.len() >= 4 {
-            cache.remove(0);
-        }
-        cache.push((c.id.into(), hash, path.into(), fd.clone()));
-        fd
-    })
+    super::fifo_cache(
+        &OPEN_DIFFS,
+        4,
+        |(id, h, p)| *h == hash && id.as_ref() == c.id && p.as_ref() == path,
+        || {
+            let inp = c.payload.input();
+            let old = inp["oldString"].as_str().unwrap_or("");
+            let new = inp["newString"].as_str().unwrap_or("");
+            ((c.id.into(), hash, path.into()), FileDiff::from_texts_with_context(path, old, new, TEXT_CONTEXT))
+        },
+    )
 }
 
 /// One change to a path, as one call reported it.
@@ -218,17 +202,7 @@ impl Item<'_> {
             (e.call.id, e.call.summary().metadata_hash, e.additions, e.deletions).hash(&mut h);
         }
         let key = h.finish();
-        CHAINED_COUNTS.with_borrow_mut(|cache| {
-            if let Some(&(_, counts)) = cache.iter().find(|(k, _)| *k == key) {
-                return counts;
-            }
-            let counts = self.counts(self.chained().as_ref());
-            if cache.len() >= 16 {
-                cache.remove(0);
-            }
-            cache.push((key, counts));
-            counts
-        })
+        super::fifo_cache(&CHAINED_COUNTS, 16, |k| *k == key, || (key, self.counts(self.chained().as_ref())))
     }
 
     fn diffs(&self, chained: Option<FileDiff>) -> Vec<FileDiff> {
@@ -239,14 +213,19 @@ impl Item<'_> {
     }
 }
 
-fn summary_file_entry<'a>(c: Call<'a>, f: &'a opencode_kit::model::ToolFileSummary) -> Option<Entry<'a>> {
-    if !f.patch_card {
+fn lazy_patch_entry<'a>(
+    c: Call<'a>,
+    f: &'a opencode_kit::model::ToolFileSummary,
+    check_diagnostics: bool,
+) -> Option<Entry<'a>> {
+    let ok = if check_diagnostics { f.patch_card } else { f.is_card() };
+    if !ok {
         return None;
     }
-    let kind = match f.status? {
-        opencode_kit::model::FileChangeStatus::Added => Kind::Add,
-        opencode_kit::model::FileChangeStatus::Deleted => Kind::Delete,
-        opencode_kit::model::FileChangeStatus::Modified => Kind::Update,
+    let kind = match f.status {
+        Some(opencode_kit::model::FileChangeStatus::Added) => Kind::Add,
+        Some(opencode_kit::model::FileChangeStatus::Deleted) => Kind::Delete,
+        _ => Kind::Update,
     };
     Some(Entry {
         call: c,
@@ -260,7 +239,7 @@ fn summary_file_entry<'a>(c: Call<'a>, f: &'a opencode_kit::model::ToolFileSumma
             chainable: f.chainable_patch,
             patch: OnceCell::new(),
         },
-        check_diagnostics: true,
+        check_diagnostics,
     })
 }
 
@@ -271,12 +250,12 @@ fn summary_file_entry<'a>(c: Call<'a>, f: &'a opencode_kit::model::ToolFileSumma
 fn entries<'a>(c: &Call<'a>) -> Vec<Entry<'a>> {
     let sum = c.summary();
     if sum.files_len.is_some_and(|n| n > 0) {
-        return sum.files.iter().filter_map(|f| summary_file_entry(*c, f)).collect();
+        return sum.files.iter().filter_map(|f| lazy_patch_entry(*c, f, true)).collect();
     }
     if !sum.input.input_draws_card {
         return Vec::new();
     }
-    let Some(p) = sum.path() else { return Vec::new() };
+    let Some(p) = sum.input.path() else { return Vec::new() };
     if c.name == "write"
         && let Some(lines) = sum.input.write_lines
     {
@@ -350,27 +329,7 @@ pub(super) fn stacked_script_changes<'a, S: TimelineHost>(
 ) -> El {
     let Some((first, _)) = items.first() else { return col() };
     let calls: Vec<Call<'a>> = items.iter().map(|(c, _)| *c).collect();
-    let entries = items.iter().filter_map(|&(c, f)| {
-        let kind = match f.status {
-            Some(opencode_kit::model::FileChangeStatus::Added) => Kind::Add,
-            Some(opencode_kit::model::FileChangeStatus::Deleted) => Kind::Delete,
-            _ => Kind::Update,
-        };
-        f.is_card().then_some(Entry {
-            call: c,
-            path: &f.file,
-            kind,
-            additions: f.additions,
-            deletions: f.deletions,
-            source: Source::LazyPatch {
-                call: c,
-                raw_index: f.raw_index,
-                chainable: f.chainable_patch,
-                patch: OnceCell::new(),
-            },
-            check_diagnostics: false,
-        })
-    });
+    let entries = items.iter().filter_map(|&(c, f)| lazy_patch_entry(c, f, false));
     let open = s.timeline_detail().expanded(crate::detail::Category::Edit);
     group_entries(s, p, cx, first, &calls, entries, open, (usize::MAX, false), edges, true)
 }
@@ -501,7 +460,7 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
     let first_entry = &item.entries[0];
     let owner = first_entry.call;
     let owner_sum = owner.summary();
-    let diag_file = owner_sum.path().unwrap_or(item.path);
+    let diag_file = owner_sum.input.path().unwrap_or(item.path);
     let errors = first_entry
         .check_diagnostics
         .then(|| diagnostics(p, &owner_sum.diagnostics, diag_file))

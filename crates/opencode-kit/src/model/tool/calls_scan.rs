@@ -8,11 +8,12 @@ use serde_json::value::RawValue;
 use super::codemode::{
     CODEMODE_LLM_TOOL, ExecuteSummary, ExecuteSummaryBuilder, InnerQuickInput, inner_status,
 };
-use super::hash::{Atom, KeyStr, hash_str};
 use super::summary::{
     CustomInputSummary, InputScanResult, count_write_lines, one_line_prefix, truncate_line,
 };
-use crate::model::parse::lenient::{drain_seq, lenient_arms, map_visitor, seq_visitor};
+use crate::model::parse::lenient::{
+    Atom, KeyStr, drain_seq, fx_hash, lenient_arms, map_visitor, seq_visitor,
+};
 
 const GENERIC_LABELS: [&str; 6] = ["description", "query", "url", "path", "pattern", "name"];
 
@@ -104,54 +105,45 @@ struct CustomAtom<'de> {
     generic_val: Option<Box<str>>,
 }
 
+fn number_or_bool_str(atom: &Atom<'_>) -> Option<String> {
+    match *atom {
+        Atom::Bool(b) => Some(b.to_string()),
+        Atom::I64(i) => Some(i.to_string()),
+        Atom::U64(u) => Some(u.to_string()),
+        Atom::F64(f) => serde_json::Number::from_f64(f).map(|n| n.to_string()),
+        _ => None,
+    }
+}
+
 impl<'de> CustomAtom<'de> {
     fn from_atom(atom: Atom<'de>) -> Self {
-        let (mcp_preview, mcp_complex, generic_val) = match &atom {
-            Atom::Null => ("null".into(), false, None),
-            Atom::Bool(b) => {
-                let s: Box<str> = b.to_string().into();
-                (s.clone(), false, Some(s))
-            }
-            Atom::I64(i) => {
-                let s: Box<str> = i.to_string().into();
-                (s.clone(), false, Some(s))
-            }
-            Atom::U64(u) => {
-                let s: Box<str> = u.to_string().into();
-                (s.clone(), false, Some(s))
-            }
-            Atom::F64(f) => match serde_json::Number::from_f64(*f) {
-                Some(n) => {
-                    let s: Box<str> = n.to_string().into();
-                    (s.clone(), false, Some(s))
+        let (mcp_preview, mcp_complex, generic_val) = if let Some(s) = number_or_bool_str(&atom) {
+            let b = s.into_boxed_str();
+            (b.clone(), false, Some(b))
+        } else {
+            match &atom {
+                Atom::Str(s) => {
+                    let (mut clipped, over) = one_line_prefix(s, 32);
+                    if over {
+                        clipped.pop();
+                        clipped.push('\u{2026}');
+                    }
+                    let expand = over || s.contains('\n');
+                    let quoted = serde_json::to_string(&clipped).unwrap_or(clipped).into_boxed_str();
+                    let gen_v: Box<str> = if s.len() <= 512 {
+                        s.as_ref().into()
+                    } else {
+                        one_line_prefix(s, 512).0.into_boxed_str()
+                    };
+                    (quoted, expand, Some(gen_v))
                 }
-                None => ("null".into(), false, None),
-            },
-            Atom::Str(s) => {
-                let (mut clipped, over) = one_line_prefix(s, 32);
-                if over {
-                    clipped.pop();
-                    clipped.push('\u{2026}');
-                }
-                let expand = over || s.contains('\n');
-                let quoted = serde_json::to_string(&clipped).unwrap_or(clipped).into_boxed_str();
-                let gen_v: Box<str> = if s.len() <= 512 {
-                    s.as_ref().into()
-                } else {
-                    one_line_prefix(s, 512).0.into_boxed_str()
-                };
-                (quoted, expand, Some(gen_v))
+                Atom::Map(n) => (
+                    if *n == 0 { "{}".into() } else { "{\u{2026}}".into() },
+                    *n > 0,
+                    None,
+                ),
+                _ => ("null".into(), false, None),
             }
-            Atom::Seq(n) => (
-                if *n == 0 { "[]".into() } else { format!("[\u{2026}{n}]").into() },
-                *n > 0,
-                None,
-            ),
-            Atom::Map(n) => (
-                if *n == 0 { "{}".into() } else { "{\u{2026}}".into() },
-                *n > 0,
-                None,
-            ),
         };
         Self { atom, mcp_preview, mcp_complex, generic_val }
     }
@@ -187,19 +179,16 @@ impl<'de> de::Deserialize<'de> for CustomAtom<'de> {
                 while len < 3 && short_ok {
                     let Some(item) = seq.next_element::<Atom<'de>>()? else { break };
                     len += 1;
-                    match item {
-                        Atom::Null => parts.push("null".into()),
-                        Atom::Bool(b) => parts.push(b.to_string()),
-                        Atom::I64(i) => parts.push(i.to_string()),
-                        Atom::U64(u) => parts.push(u.to_string()),
-                        Atom::F64(f) => match serde_json::Number::from_f64(f) {
-                            Some(n) => parts.push(n.to_string()),
-                            None => parts.push("null".into()),
-                        },
-                        Atom::Str(s) if !s.contains('\n') && s.chars().count() <= 32 => {
-                            parts.push(serde_json::to_string(&*s).unwrap_or_else(|_| s.into_owned()));
+                    if let Some(s) = number_or_bool_str(&item) {
+                        parts.push(s);
+                    } else {
+                        match item {
+                            Atom::Null | Atom::F64(_) => parts.push("null".into()),
+                            Atom::Str(s) if !s.contains('\n') && s.chars().count() <= 32 => {
+                                parts.push(serde_json::to_string(&*s).unwrap_or_else(|_| s.into_owned()));
+                            }
+                            _ => short_ok = false,
                         }
-                        _ => short_ok = false,
                     }
                 }
                 while seq.next_element::<IgnoredAny>()?.is_some() {
@@ -380,7 +369,7 @@ pub(crate) fn scan_input_json(tool_name: &str, raw: &str) -> InputScanResult {
             Ok(res)
         })
         .unwrap_or_else(|_| InputScanResult { empty_input: true, ..Default::default() });
-    scan.input_hash = hash_str(raw);
+    scan.input_hash = fx_hash(raw);
     scan
 }
 

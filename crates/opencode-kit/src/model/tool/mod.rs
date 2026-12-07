@@ -5,7 +5,6 @@
 
 pub(crate) mod calls_scan;
 pub mod codemode;
-pub(crate) mod hash;
 pub mod summary;
 pub(crate) mod wire_scan;
 
@@ -21,8 +20,8 @@ pub use codemode::{
 };
 use codemode::shared_raw_json;
 pub use summary::{
-    CustomInputSummary, FileChangeStatus, InputScanResult, ToolDiagnosticSummary, ToolFileSummary,
-    ToolSummary,
+    CustomInputSummary, FileChangeStatus, InputScanResult, JobIdField, ToolDiagnosticSummary,
+    ToolFileSummary, ToolSummary, is_chainable_patch,
 };
 
 /// Where a failed tool call's error message is kept in its `metadata`.
@@ -113,11 +112,31 @@ impl PartialEq for ToolPayload {
     }
 }
 
+fn json_or_null(v: &Value) -> String {
+    serde_json::to_string(v).unwrap_or_else(|_| "null".into())
+}
+
 impl ToolPayload {
+    fn assemble(
+        input: Arc<str>,
+        scanned: wire_scan::ScannedMetadata,
+        wire_error: Option<Box<str>>,
+        wire_ran: Option<i64>,
+    ) -> Self {
+        Self(Arc::new(ToolPayloadInner {
+            summary: scanned.summary,
+            input,
+            metadata: scanned.metadata_raw,
+            content_output: scanned.content_output,
+            meta_output: scanned.meta_output,
+            wire_error,
+            wire_ran,
+        }))
+    }
+
     pub fn new(name: &str, input: Value, metadata: Value) -> Self {
-        let input_raw = serde_json::to_string(&input).unwrap_or_else(|_| "null".into());
         let vm = split_virtual_metadata(metadata);
-        Self::from_preview(name, &input_raw, &vm.meta_raw, vm.content_out, vm.meta_out, vm.err, vm.ran).1
+        Self::from_preview(name, &json_or_null(&input), &vm.meta_raw, vm.content_out, vm.meta_out, vm.err, vm.ran).1
     }
 
     pub(super) fn from_values(
@@ -128,9 +147,7 @@ impl ToolPayload {
         error: Option<Box<str>>,
         ran: Option<i64>,
     ) -> (String, Self) {
-        let input_raw = serde_json::to_string(input).unwrap_or_else(|_| "null".into());
-        let meta_raw = serde_json::to_string(metadata).unwrap_or_else(|_| "null".into());
-        Self::from_preview(name, &input_raw, &meta_raw, content_output, None, error, ran)
+        Self::from_preview(name, &json_or_null(input), &json_or_null(metadata), content_output, None, error, ran)
     }
 
     pub(super) fn from_preview(
@@ -151,16 +168,7 @@ impl ToolPayload {
             error.clone(),
             ran,
         );
-        let payload = Self(Arc::new(ToolPayloadInner {
-            summary: scanned.summary,
-            input: shared_raw_json(input_raw),
-            metadata: scanned.metadata_raw,
-            content_output: scanned.content_output,
-            meta_output: scanned.meta_output,
-            wire_error: error,
-            wire_ran: ran,
-        }));
-        (title, payload)
+        (title, Self::assemble(shared_raw_json(input_raw), scanned, error, ran))
     }
 
     pub fn from_synthetic(
@@ -168,15 +176,13 @@ impl ToolPayload {
         parent_id: &str,
         call_error: Option<String>,
     ) -> Self {
-        let is_completed_subagent =
-            call.tool.as_ref() == "subagent" && call.status == ToolStatus::Completed;
         let mut meta = Map::with_capacity(4);
         meta.insert("fromExecute".into(), Value::Bool(true));
         meta.insert("sourceCallID".into(), Value::String(parent_id.to_owned()));
         if call.count > 1 {
             meta.insert("repeatCount".into(), Value::Number(call.count.into()));
         }
-        if is_completed_subagent {
+        if call.tool.as_ref() == "subagent" && call.status == ToolStatus::Completed {
             meta.insert("status".into(), Value::String("completed".into()));
         }
         let meta_raw = serde_json::to_string(&Value::Object(meta)).unwrap_or_else(|_| "{}".into());
@@ -189,24 +195,20 @@ impl ToolPayload {
             err_box.clone(),
             None,
         );
-        Self(Arc::new(ToolPayloadInner {
-            summary: scanned.summary,
-            input: Arc::clone(&call.norm_input),
-            metadata: scanned.metadata_raw,
-            content_output: None,
-            meta_output: None,
-            wire_error: err_box,
-            wire_ran: None,
-        }))
+        Self::assemble(Arc::clone(&call.norm_input), scanned, err_box, None)
     }
 
     pub fn from_synthetic_script_error(parent_id: &str, error: &str) -> Self {
-        let meta = json!({
-            "fromExecute": true,
-            "sourceCallID": parent_id,
-            "scriptError": true,
-        });
-        Self::from_values("execute", &json!({}), &meta, None, Some(error.into()), None).1
+        Self::new(
+            "execute",
+            json!({}),
+            json!({
+                "fromExecute": true,
+                "sourceCallID": parent_id,
+                "scriptError": true,
+                TOOL_ERROR: error,
+            }),
+        )
     }
 
     pub fn title(&self, name: &str) -> String {
@@ -271,23 +273,7 @@ impl ToolPayload {
             error.clone(),
             ran,
         );
-        *self = Self(Arc::new(ToolPayloadInner {
-            summary: scanned.summary,
-            input: Arc::clone(&self.0.input),
-            metadata: scanned.metadata_raw,
-            content_output: scanned.content_output,
-            meta_output: scanned.meta_output,
-            wire_error: error,
-            wire_ran: ran,
-        }));
-    }
-
-    /// Mutates `(input, metadata)` and refreshes `summary`.
-    pub fn update(&mut self, name: &str, f: impl FnOnce(&mut Value, &mut Value)) {
-        let mut inp = self.input();
-        let mut meta = self.metadata();
-        f(&mut inp, &mut meta);
-        *self = Self::new(name, inp, meta);
+        *self = Self::assemble(Arc::clone(&self.0.input), scanned, error, ran);
     }
 
     /// Mutates `metadata` without re-parsing or re-scanning `input`.
@@ -299,10 +285,9 @@ impl ToolPayload {
     }
 
     pub(super) fn set_called(&mut self, name: &str, new_input: &Value, now: i64) -> String {
-        let input_raw = serde_json::to_string(new_input).unwrap_or_else(|_| "null".into());
         let (title, next) = Self::from_preview(
             name,
-            &input_raw,
+            &json_or_null(new_input),
             &self.0.metadata,
             self.0.content_output.clone(),
             self.0.meta_output.clone(),
@@ -316,11 +301,10 @@ impl ToolPayload {
     /// SSE `session.tool.progress` hot path: scans only the incoming `new_meta`, reusing the
     /// existing `input` slice, `InputScanResult`, and `opencode-kit.*` virtual fields.
     pub(super) fn replace_metadata(&mut self, new_meta: &Value) {
-        let meta_raw = serde_json::to_string(new_meta).unwrap_or_else(|_| "null".into());
         let content_out = self.0.content_output.clone();
         let err = self.0.summary.error.clone();
         let ran = self.0.summary.ran;
-        self.rebuild_metadata_full(&meta_raw, content_out, None, err, ran);
+        self.rebuild_metadata_full(&json_or_null(new_meta), content_out, None, err, ran);
     }
 
     pub(super) fn finish_call(
@@ -336,13 +320,9 @@ impl ToolPayload {
         let content_out = extract_tool_output(content).or_else(|| self.0.content_output.clone());
         let ran = self.0.summary.ran;
         match new_meta {
-            Some(nm) => {
-                let meta_raw = serde_json::to_string(nm).unwrap_or_else(|_| "null".into());
-                self.rebuild_metadata_full(&meta_raw, content_out, None, err_box, ran);
-            }
+            Some(nm) => self.rebuild_metadata_full(&json_or_null(nm), content_out, None, err_box, ran),
             None => {
-                let prev_meta = self.0.metadata.clone();
-                let prev_meta_out = self.0.meta_output.clone();
+                let (prev_meta, prev_meta_out) = (self.0.metadata.clone(), self.0.meta_output.clone());
                 self.rebuild_metadata_full(&prev_meta, content_out, prev_meta_out, err_box, ran);
             }
         }
@@ -383,7 +363,8 @@ pub(super) fn shell_step(id: &str, m: &Value) -> super::Assistant {
     }
     let input = json!({ "command": m["command"].as_str().unwrap_or("") });
     let status = if status_str == "running" { ToolStatus::Running } else { ToolStatus::Completed };
-    let (title, payload) = ToolPayload::from_values("shell", &input, &metadata, None, None, None);
+    let payload = ToolPayload::new("shell", input, metadata);
+    let title = payload.title("shell");
     super::Assistant {
         id: id.to_owned(),
         completed: m["time"]["completed"].as_i64(),
@@ -457,6 +438,6 @@ fn split_virtual_metadata(mut metadata: Value) -> VirtualMetadata {
             }
         }
     }
-    let meta_raw = serde_json::to_string(&metadata).unwrap_or_else(|_| "null".into());
+    let meta_raw = json_or_null(&metadata);
     VirtualMetadata { meta_raw, content_out, meta_out, err, ran }
 }

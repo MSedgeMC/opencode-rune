@@ -455,7 +455,7 @@ fn message_hash(m: &Message, edits: bool, trailing_from: Option<usize>) -> u64 {
                         title,
                         std::mem::discriminant(status),
                         sum.input.empty_input,
-                        sum.path(),
+                        sum.input.path(),
                         files.len(),
                         sum.draws_card(),
                         sum.skill_name(),

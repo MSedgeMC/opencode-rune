@@ -309,7 +309,7 @@ fn shell_message<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
         _ => return call,
     };
     let id = format!("{}-error", c.id);
-    let cmd = sum.input.command.as_deref().filter(|x| !x.is_empty()).or_else(|| sum.meta_command()).unwrap_or("");
+    let cmd = sum.command().unwrap_or("");
     let err_payload = ToolPayload::new(c.name, serde_json::json!({ "command": cmd }), opencode_kit::model::tool_error_metadata(&error));
     let failed = Call::from_payload(&id, c.name, &ToolStatus::Error, &err_payload);
     let wide = error::shut_width(s, cx.session, &failed).min(lists::column(s, cx.session));
@@ -590,6 +590,26 @@ pub fn session_relative<'a, S: TimelineHost>(s: &S, session: &str, path: &'a str
 pub fn directory<S: TimelineHost>(s: &S, session: &str, path: &str) -> Option<String> {
     let rel = session_relative(s, session, path);
     Some(if rel.is_empty() { "/".to_owned() } else { rel.to_owned() })
+}
+
+/// Bounded thread-local FIFO lookup helper shared across small on-demand diff and `toolCalls` caches.
+pub(crate) fn fifo_cache<K, V: Clone>(
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<(K, V)>>>,
+    cap: usize,
+    matches: impl Fn(&K) -> bool,
+    make: impl FnOnce() -> (K, V),
+) -> V {
+    slot.with_borrow_mut(|cache| {
+        if let Some((_, v)) = cache.iter().find(|(k, _)| matches(k)) {
+            return v.clone();
+        }
+        let (k, v) = make();
+        if cache.len() >= cap {
+            cache.remove(0);
+        }
+        cache.push((k, v.clone()));
+        v
+    })
 }
 
 /// "1 file", "3 files" (`ui.common.file`).

@@ -47,7 +47,7 @@ pub(crate) fn one_line_prefix(s: &str, max_chars: usize) -> (String, bool) {
 
 /// Fast-path precheck matching `tools::files::Source::contents` (`completePatchContents`):
 /// true only when `p` is a single-hunk full-context patch starting at line 0 or 1.
-pub(crate) fn is_chainable_patch(p: &str) -> bool {
+pub fn is_chainable_patch(p: &str) -> bool {
     let full = p.starts_with("diff --git ")
         || p.lines().any(|l| l.starts_with("--- ") && l.ends_with('\t'));
     if !full {
@@ -178,6 +178,25 @@ impl InputScanResult {
     }
 }
 
+/// State of the `"jobID"` key in tool `metadata`: distinguishes absent (`shows_changes_summary`),
+/// explicit `null`, and non-null (`script_summary_from` + string id extraction).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum JobIdField {
+    #[default]
+    Absent,
+    Null,
+    NonNull(Option<Box<str>>),
+}
+
+impl JobIdField {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::NonNull(Some(s)) => Some(s),
+            _ => None,
+        }
+    }
+}
+
 /// Complete collapsed/projection summary for a [`super::ToolPayload`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolSummary {
@@ -188,9 +207,7 @@ pub struct ToolSummary {
     pub shell_message: bool,
     pub meta_session_id: Option<Box<str>>,
     pub shell_id: Option<Box<str>>,
-    pub job_id: Option<Box<str>>,
-    pub has_job_id_key: bool,
-    pub job_id_non_null: bool,
+    pub job_id: JobIdField,
     pub meta_status: Option<Box<str>>,
     pub meta_name: Option<Box<str>>,
     pub meta_command: Option<Box<str>>,
@@ -215,14 +232,6 @@ pub struct ToolSummary {
 }
 
 impl ToolSummary {
-    pub fn path(&self) -> Option<&str> {
-        self.input.path()
-    }
-
-    pub fn raw_file_or_path(&self) -> Option<&str> {
-        self.input.raw_file_or_path()
-    }
-
     pub fn include(&self) -> Option<&str> {
         self.input.include.as_deref().filter(|s| !s.is_empty())
     }
@@ -284,8 +293,12 @@ impl ToolSummary {
             .or_else(|| self.input_session_id())
     }
 
-    pub fn meta_command(&self) -> Option<&str> {
-        self.meta_command.as_deref().filter(|s| !s.is_empty())
+    pub fn command(&self) -> Option<&str> {
+        self.input
+            .command
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.meta_command.as_deref().filter(|s| !s.is_empty()))
     }
 
     /// `skill_name`: non-empty `metadata.name`, else `input.id`, else `input.name`.

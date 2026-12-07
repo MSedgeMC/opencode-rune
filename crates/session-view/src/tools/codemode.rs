@@ -171,7 +171,7 @@ fn format_script_counts(sc: &opencode_kit::model::ExecuteScriptCounts) -> Option
 }
 
 fn script_summary_from(sum: &opencode_kit::model::ToolSummary, status: &ToolStatus) -> Option<String> {
-    if sum.job_id_non_null || (*status == ToolStatus::Completed && sum.meta_background == Some(true)) {
+    if matches!(sum.job_id, opencode_kit::model::JobIdField::NonNull(_)) || (*status == ToolStatus::Completed && sum.meta_background == Some(true)) {
         return Some(opencode_i18n::t!("ui.timeline.script.backgrounded").to_owned());
     }
     format_script_counts(&sum.execute.as_deref()?.script)
@@ -492,7 +492,7 @@ pub fn repeated_read_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) ->
     let t = Trigger {
         title: opencode_i18n::t!("ui.tool.read").into(),
         compact: true,
-        subtitle: sum.path().map(|x| file_name(x).to_owned()),
+        subtitle: sum.input.path().map(|x| file_name(x).to_owned()),
         args: read_args_summary(sum),
         ..Default::default()
     };

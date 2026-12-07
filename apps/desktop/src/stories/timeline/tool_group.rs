@@ -226,7 +226,9 @@ fn long_command(s: &mut App) {
             if let Part::Tool { id, name, payload, .. } = part
                 && id == "call_shell_tour"
             {
-                payload.update(name, |input, _| input["command"] = command.into());
+                let mut input = payload.input();
+                input["command"] = command.into();
+                *payload = ToolPayload::new(name, input, payload.metadata());
                 return true;
             }
             false

@@ -10,20 +10,18 @@
 //!   [`ToolPayload`], with header scalars, `"output"` splicing, and `<= 10` flattened Code Mode
 //!   summaries extracted in a single streaming pass.
 
-use std::borrow::Cow;
 use std::fmt;
 
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json, value::RawValue};
 
 use super::lenient::{
-    NonNullFlag, OptCowStr, OptStr, WireCompactionNative, WirePartNative, WireToolErrorStr,
-    drain_seq, lenient_arms, map_visitor, seq_visitor,
+    Atom, KeyStr, WireCompactionNative, WirePartNative, drain_seq, lenient_arms, map_visitor,
+    seq_visitor,
 };
-use crate::model::tool::hash::KeyStr;
 use crate::model::{
     Assistant, Attachment, Message, Part, Retry, StepError, TextPhase, Tokens, ToolPayload,
-    base64_decode, i, media_hash, model_of, s, shrink_string_slack, strings,
+    ToolStatus, i, model_of, parse_attachment, s, shrink_string_slack, strings,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,87 +56,6 @@ fn parse_wire_page_str(text: &str) -> Result<WireMessagePage, serde_json::Error>
     de.deserialize_any(PageVisitor)
 }
 
-enum ContentEntry {
-    None,
-    Text(String),
-    File(Attachment),
-}
-
-map_visitor!('de, ContentEntry, ContentEntry::None, |map| {
-    let mut ty: Option<String> = None;
-    let mut text: Option<String> = None;
-    let mut mime: Option<String> = None;
-    let mut name: Option<String> = None;
-    let mut uri: Option<Cow<'de, str>> = None;
-    let mut data: Option<Cow<'de, str>> = None;
-    let mut file_source = false;
-    let mut has_mention = false;
-
-    while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-        match k.as_ref() {
-            "type" => ty = map.next_value::<OptStr>()?.0,
-            "text" => text = map.next_value::<OptStr>()?.0,
-            "mime" => mime = map.next_value::<OptStr>()?.0,
-            "name" => name = map.next_value::<OptStr>()?.0,
-            "uri" => uri = map.next_value::<OptCowStr<'de>>()?.0,
-            "data" => data = map.next_value::<OptCowStr<'de>>()?.0,
-            "source" => {
-                file_source = map.next_value::<Value>()?["uri"]
-                    .as_str()
-                    .is_some_and(|u| u.starts_with("file:"));
-            }
-            "mention" => has_mention = map.next_value::<NonNullFlag>()?.0,
-            _ => { map.next_value::<IgnoredAny>()?; }
-        }
-    }
-    match ty.as_deref() {
-        Some("text") => Ok(text.map_or(ContentEntry::None, ContentEntry::Text)),
-        None | Some("file") => {
-            if file_source {
-                return Ok(ContentEntry::None);
-            }
-            if has_mention {
-                let m = mime.as_deref().unwrap_or("");
-                if !m.starts_with("image/") && m != "application/pdf" {
-                    return Ok(ContentEntry::None);
-                }
-            }
-            let name_s = name.unwrap_or_default();
-            if let Some(hash) = uri.as_deref().and_then(media_hash) {
-                return Ok(ContentEntry::File(Attachment {
-                    mime: mime.unwrap_or_default(),
-                    name: name_s,
-                    media: Some(hash.to_owned()),
-                    ..Default::default()
-                }));
-            }
-            let decoded = match (data.as_deref(), uri.as_deref()) {
-                (Some(d_b64), _) => base64_decode(d_b64).map(|b| (mime.unwrap_or_default(), b)),
-                (None, Some(u)) => u.strip_prefix("data:").and_then(|rest| {
-                    let (head, d_b64) = rest.split_once(',')?;
-                    if !head.ends_with(";base64") {
-                        return None;
-                    }
-                    let head_mime = head.split(';').next().unwrap_or("");
-                    let m = mime.unwrap_or_else(|| head_mime.to_owned());
-                    base64_decode(d_b64).map(|b| (m, b))
-                }),
-                _ => None,
-            };
-            Ok(match decoded {
-                Some((m, bytes)) => ContentEntry::File(Attachment {
-                    mime: m,
-                    name: name_s,
-                    bytes: bytes.into(),
-                    media: None,
-                }),
-                None => ContentEntry::None,
-            })
-        }
-        _ => Ok(ContentEntry::None),
-    }
-});
-
 #[derive(Default)]
 struct WireToolContent {
     output: Option<Box<str>>,
@@ -148,11 +65,19 @@ struct WireToolContent {
 seq_visitor!('de, WireToolContent, WireToolContent::default(), |seq| {
     let mut texts: Vec<String> = Vec::new();
     let mut files: Vec<Attachment> = Vec::new();
-    while let Some(entry) = seq.next_element::<ContentEntry>()? {
-        match entry {
-            ContentEntry::Text(t) => texts.push(t),
-            ContentEntry::File(f) => files.push(f),
-            ContentEntry::None => {}
+    while let Some(mut v) = seq.next_element::<Value>()? {
+        match v["type"].as_str() {
+            Some("text") => {
+                if let Some(Value::String(t)) = v.as_object_mut().and_then(|m| m.remove("text")) {
+                    texts.push(t);
+                }
+            }
+            None | Some("file") => {
+                if let Some(f) = parse_attachment(&v) {
+                    files.push(f);
+                }
+            }
+            _ => {}
         }
     }
     files.shrink_to_fit();
@@ -166,7 +91,7 @@ seq_visitor!('de, WireToolContent, WireToolContent::default(), |seq| {
 
 #[derive(Default)]
 struct WireToolState<'a> {
-    status: Option<String>,
+    status: Option<ToolStatus>,
     input_raw: Option<&'a RawValue>,
     metadata_raw: Option<&'a RawValue>,
     error: Option<Box<str>>,
@@ -177,10 +102,17 @@ map_visitor!('de, WireToolState<'de>, WireToolState::default(), |map| {
     let mut out = WireToolState::default();
     while let Some(k) = map.next_key::<KeyStr<'de>>()? {
         match k.as_ref() {
-            "status" => out.status = map.next_value::<OptStr>()?.0,
+            "status" => {
+                out.status = Some(super::tool_status_str(
+                    map.next_value::<Atom<'de>>()?.as_str().unwrap_or(""),
+                ));
+            }
             "input" => out.input_raw = Some(map.next_value::<&'de RawValue>()?),
             "metadata" => out.metadata_raw = Some(map.next_value::<&'de RawValue>()?),
-            "error" => out.error = map.next_value::<WireToolErrorStr>()?.0,
+            "error" => {
+                let v = map.next_value::<Value>()?;
+                out.error = v["message"].as_str().or_else(|| v.as_str()).map(Box::from);
+            }
             "content" => out.content = map.next_value::<WireToolContent>()?,
             _ => { map.next_value::<IgnoredAny>()?; }
         }
@@ -201,10 +133,10 @@ map_visitor!('de, PartItem, PartItem(None), |map| {
 
     while let Some(k) = map.next_key::<KeyStr<'de>>()? {
         match k.as_ref() {
-            "type" => ty = map.next_value::<OptStr>()?.0,
-            "id" => id = map.next_value::<OptStr>()?.0,
-            "name" => name = map.next_value::<OptStr>()?.0,
-            "text" => text = map.next_value::<OptStr>()?.0,
+            "type" => ty = map.next_value::<Atom<'de>>()?.into_string(),
+            "id" => id = map.next_value::<Atom<'de>>()?.into_string(),
+            "name" => name = map.next_value::<Atom<'de>>()?.into_string(),
+            "text" => text = map.next_value::<Atom<'de>>()?.into_string(),
             "time" => time = map.next_value::<Value>()?,
             "native" => {
                 if ty.as_deref() == Some("reasoning") || ty.as_deref() == Some("tool") {
@@ -237,7 +169,7 @@ map_visitor!('de, PartItem, PartItem(None), |map| {
             let id = id.unwrap_or_default();
             let name = name.unwrap_or_default();
             let st = state.unwrap_or_default();
-            let status = super::tool_status_str(st.status.as_deref().unwrap_or(""));
+            let status = st.status.unwrap_or(ToolStatus::Pending);
             let input_str = st.input_raw.map_or("null", RawValue::get);
             let meta_str = st.metadata_raw.map_or("null", RawValue::get);
             let ran = time["ran"].as_i64().or_else(|| time["created"].as_i64());

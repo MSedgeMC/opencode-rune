@@ -192,7 +192,7 @@ pub fn step_of_summary(name: &str, sum: &opencode_kit::model::ToolSummary) -> St
     let base;
     let target = match name {
         "shell" | "bash" => sum.input.description.as_deref().or(sum.input.command.as_deref()),
-        "read" | "write" | "edit" => match sum.raw_file_or_path() {
+        "read" | "write" | "edit" => match sum.input.raw_file_or_path() {
             Some(p) => {
                 base = opencode_kit::path::basename(p).to_owned();
                 Some(base.as_str())

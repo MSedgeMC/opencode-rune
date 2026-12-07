@@ -34,7 +34,7 @@ pub fn read<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let sum = c.summary();
     let t = Trigger {
         title: opencode_i18n::t!("ui.tool.read").into(),
-        subtitle: sum.path().map(|x| file_name(x).to_owned()),
+        subtitle: sum.input.path().map(|x| file_name(x).to_owned()),
         args: read_args_summary(sum),
         ..Default::default()
     };
@@ -54,7 +54,7 @@ pub fn read_group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -> E
     let mut args: Vec<Span> = Vec::new();
     for (n, c) in calls.iter().enumerate() {
         let sum = c.summary();
-        let Some(name) = sum.path().map(file_name).filter(|n| !n.is_empty()) else { continue };
+        let Some(name) = sum.input.path().map(file_name).filter(|n| !n.is_empty()) else { continue };
         if !list.is_empty() {
             list.push(' ');
         }
@@ -147,7 +147,7 @@ pub fn search<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
         args.extend(sum.include().map(|x| format!("include={x}")));
     }
     let tag = count.filter(|n| *n > 0).map(|n| (opencode_i18n::plural!("ui.messagePart.context.matchCount", n), false));
-    let searched = sum.path().or_else(|| s.session_directory(cx.session)).unwrap_or("/");
+    let searched = sum.input.path().or_else(|| s.session_directory(cx.session)).unwrap_or("/");
     let t = Trigger { title: title.into(), subtitle: directory(s, cx.session, searched), args, tag, ..Default::default() };
     still(trigger(s, p, cx, c, d, t, Press::None, None))
 }

@@ -128,7 +128,7 @@ pub fn script_change_summary_at<'a>(
 pub fn shows_changes_summary(name: &str, status: &ToolStatus, summary: &ToolSummary) -> bool {
     name == "execute"
         && *status != ToolStatus::Pending
-        && !summary.has_job_id_key
+        && matches!(summary.job_id, opencode_kit::model::JobIdField::Absent)
         && !(*status == ToolStatus::Completed && summary.meta_background == Some(true))
 }
 

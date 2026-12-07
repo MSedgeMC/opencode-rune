@@ -5,13 +5,14 @@ use serde::de::{self, DeserializeSeed, Deserializer as _, IgnoredAny, MapAccess,
 use serde_json::value::RawValue;
 
 use super::calls_scan::{ToolCallsScan, scan_input_json};
-use super::hash::{Atom, KeyStr, hash_metadata};
 use super::summary::{
-    FileChangeStatus, InputScanResult, ToolDiagnosticSummary, ToolFileSummary, ToolSummary,
-    is_chainable_patch, summarize_file_entry, tool_title_from_scan,
+    FileChangeStatus, InputScanResult, JobIdField, ToolDiagnosticSummary, ToolFileSummary,
+    ToolSummary, is_chainable_patch, summarize_file_entry, tool_title_from_scan,
 };
 use super::{SHELL_MESSAGE, TOOL_ERROR, TOOL_OUTPUT, TOOL_RAN};
-use crate::model::parse::lenient::{OptStr, drain_map, drain_seq, lenient_arms, map_visitor, seq_visitor};
+use crate::model::parse::lenient::{
+    Atom, KeyStr, drain_map, drain_seq, fx_hash, lenient_arms, map_visitor, seq_visitor,
+};
 
 struct FileItemSeed {
     raw_index: usize,
@@ -342,9 +343,11 @@ pub(crate) fn scan_metadata_with_input(
                     "shellID" => self.summary.shell_id = map.next_value::<Atom<'de>>()?.into_boxed_str(),
                     "jobID" => {
                         let a = map.next_value::<Atom<'de>>()?;
-                        self.summary.has_job_id_key = true;
-                        self.summary.job_id_non_null = !a.is_null();
-                        self.summary.job_id = a.into_boxed_str();
+                        self.summary.job_id = if a.is_null() {
+                            JobIdField::Null
+                        } else {
+                            JobIdField::NonNull(a.into_boxed_str())
+                        };
                     }
                     "status" => self.summary.meta_status = map.next_value::<Atom<'de>>()?.into_boxed_str(),
                     "name" => self.summary.meta_name = map.next_value::<Atom<'de>>()?.into_boxed_str().filter(|x| !x.is_empty()),
@@ -407,13 +410,13 @@ pub(crate) fn scan_metadata_with_input(
         metadata_raw.into()
     };
 
-    summary.metadata_hash = hash_metadata(
-        &cleaned_meta,
+    summary.metadata_hash = fx_hash((
+        &*cleaned_meta,
         content_out.as_deref(),
         meta_out.as_deref(),
         wire_error.as_deref(),
         wire_ran,
-    );
+    ));
 
     ScannedMetadata {
         summary,
@@ -456,8 +459,11 @@ pub(crate) fn extract_file_patch(metadata_raw: &str, target_index: usize) -> Opt
     #[derive(serde::Deserialize)]
     struct FilePatch {
         #[serde(default)]
-        patch: OptStr,
+        patch: serde_json::Value,
     }
     let meta = serde_json::from_str::<Meta<'_>>(metadata_raw).ok()?;
-    serde_json::from_str::<FilePatch>(meta.files.get(target_index)?.get()).ok()?.patch.0
+    match serde_json::from_str::<FilePatch>(meta.files.get(target_index)?.get()).ok()?.patch {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    }
 }

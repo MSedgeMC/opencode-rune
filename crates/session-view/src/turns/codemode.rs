@@ -100,20 +100,16 @@ pub(super) fn resolve_shared_part(
     payload: &ToolPayload,
     files: &[Attachment],
     call_index: Option<u32>,
-    _script_diffs: bool,
+    script_diffs: bool,
 ) -> Option<Rc<SyntheticTool>> {
     let target_id = match call_index {
         Some(idx) => format!("{parent_id}:call:{idx}"),
         None => format!("{parent_id}:error"),
     };
-    shared_execute_parts(parent_id, status, payload, files, true, false)
-        .and_then(|parts| parts.iter().find(|p| p.id == target_id).cloned())
-        .or_else(|| {
-            shared_execute_parts(parent_id, status, payload, files, false, false)?
-                .iter()
-                .find(|p| p.id == target_id)
-                .cloned()
-        })
+    shared_execute_parts(parent_id, status, payload, files, script_diffs, false)?
+        .iter()
+        .find(|p| p.id == target_id)
+        .cloned()
 }
 
 /// Allocation-free O(1) structural signature hash for `projection::shape` over [`ToolPayload`].
@@ -182,28 +178,41 @@ fn is_edit_tool(name: &str) -> bool {
     matches!(name, "edit" | "write" | "patch")
 }
 
+fn trailing_change<'a>(id: &str, steps: &[super::Step<'a>]) -> Option<(&'a str, &'a str, usize)> {
+    steps
+        .iter()
+        .map_while(|st| match st {
+            super::Step::Change { msg, script, index, .. } if *script == id => Some((*msg, *script, *index)),
+            _ => None,
+        })
+        .last()
+}
+
+fn record_script_output<'a>(
+    out: &mut crate::tools::script::OutputPlacement<'a>,
+    id: &'a str,
+    status: &ToolStatus,
+    payload: &ToolPayload,
+    steps: &[super::Step<'a>],
+) {
+    if let Some((msg, script, index)) = trailing_change(id, steps) {
+        out.after_changes.insert(id);
+        out.output_after.insert(
+            crate::tools::script::change_id(msg, script, index),
+            (id, crate::tools::script_output_text_payload(status, payload)),
+        );
+    }
+}
+
 /// Computes in-group Output placement for flat `execute` calls under `full_codemode`
 /// (`packages/session-ui/src/timeline/script-output.ts:57-65`, `opencode#67434`).
 pub fn script_output_for_steps<'a>(steps: &[super::Step<'a>], flat: bool) -> crate::tools::script::OutputPlacement<'a> {
     let mut out = crate::tools::script::OutputPlacement::default();
-    if !flat {
-        return out;
-    }
-    for (i, st) in steps.iter().enumerate() {
-        let super::Step::Tool { id, name: "execute", status, payload, .. } = st else { continue };
-        let mut last: Option<(&str, &str, usize)> = None;
-        for next in &steps[i + 1..] {
-            match next {
-                super::Step::Change { msg, script, index, .. } if *script == *id => last = Some((*msg, *script, *index)),
-                _ => break,
+    if flat {
+        for (i, st) in steps.iter().enumerate() {
+            if let super::Step::Tool { id, name: "execute", status, payload, .. } = st {
+                record_script_output(&mut out, id, status, payload, &steps[i + 1..]);
             }
-        }
-        if let Some((msg, script, index)) = last {
-            out.after_changes.insert(*id);
-            out.output_after.insert(
-                crate::tools::script::change_id(msg, script, index),
-                (*id, crate::tools::script_output_text_payload(status, payload)),
-            );
         }
     }
     out
@@ -213,26 +222,14 @@ pub fn script_output_for_steps<'a>(steps: &[super::Step<'a>], flat: bool) -> cra
 /// (`changesAfter`, `packages/session-ui/src/timeline/script-output.ts:75-95`, `opencode#67434`).
 pub fn script_output_for_blocks<'a>(blocks: &[super::Block<'a>], flat: bool) -> crate::tools::script::OutputPlacement<'a> {
     let mut out = crate::tools::script::OutputPlacement::default();
-    if !flat {
-        return out;
-    }
-    for (i, b) in blocks.iter().enumerate() {
-        let super::Block::Calls { kind: super::Calls::One, steps, .. } = b else { continue };
-        let Some(super::Step::Tool { id, name: "execute", status, payload, .. }) = steps.first() else { continue };
-        let Some(super::Block::Calls { kind: super::Calls::Files, steps: next_steps, .. }) = blocks.get(i + 1) else { continue };
-        let mut last: Option<(&str, &str, usize)> = None;
-        for next in next_steps {
-            match next {
-                super::Step::Change { msg, script, index, .. } if *script == *id => last = Some((*msg, *script, *index)),
-                _ => break,
+    if flat {
+        for (i, b) in blocks.iter().enumerate() {
+            if let super::Block::Calls { kind: super::Calls::One, steps, .. } = b
+                && let Some(super::Step::Tool { id, name: "execute", status, payload, .. }) = steps.first()
+                && let Some(super::Block::Calls { kind: super::Calls::Files, steps: next_steps, .. }) = blocks.get(i + 1)
+            {
+                record_script_output(&mut out, id, status, payload, next_steps);
             }
-        }
-        if let Some((msg, script, index)) = last {
-            out.after_changes.insert(*id);
-            out.output_after.insert(
-                crate::tools::script::change_id(msg, script, index),
-                (*id, crate::tools::script_output_text_payload(status, payload)),
-            );
         }
     }
     out
@@ -261,22 +258,9 @@ pub fn output_after_from_script<'a>(
     script_step: &'a super::Step<'a>,
     steps: &[super::Step<'a>],
 ) -> std::collections::HashMap<String, (&'a str, String)> {
-    let mut out = std::collections::HashMap::new();
-    let super::Step::Tool { id, name: "execute", status, payload, .. } = script_step else {
-        return out;
-    };
-    let mut last: Option<(&str, &str, usize)> = None;
-    for next in steps {
-        match next {
-            super::Step::Change { msg, script, index, .. } if *script == *id => last = Some((*msg, *script, *index)),
-            _ => break,
-        }
+    let mut out = crate::tools::script::OutputPlacement::default();
+    if let super::Step::Tool { id, name: "execute", status, payload, .. } = script_step {
+        record_script_output(&mut out, id, status, payload, steps);
     }
-    if let Some((msg, script, index)) = last {
-        out.insert(
-            crate::tools::script::change_id(msg, script, index),
-            (*id, crate::tools::script_output_text_payload(status, payload)),
-        );
-    }
-    out
+    out.output_after
 }

@@ -52,7 +52,7 @@ fn blocks(
 /// A script's changes, `(msg, script, index, file_summary, script_payload)` in order
 /// (`ScriptChanges`, `tool-renderer.tsx:1178-1292`, `opencode#66751`). Consecutive changes share
 /// one stacked card, with diff-bearing accordions first (merging repeated edits to the same path
-/// and expanding `script_payload.metadata()` only when a file row opens or chains) and non-diff
+/// and extracting `script_payload.file_patch(raw_index)` only when a file row opens or chains) and non-diff
 /// counts rows sorted to the bottom directly from [`ToolFileSummary`]; a non-empty script `Output`
 /// row splits blocks and sits `M - 2` below its block.
 pub fn changes<S: TimelineHost>(

@@ -128,7 +128,7 @@ fn scan_script_calls(messages: &[Message], from: usize, out: &mut Vec<CachedScri
         for p in &a.parts {
             if let Part::Tool { name, status: ToolStatus::Completed, payload, .. } = p
                 && name == "execute"
-                && let Some(job) = payload.summary().job_id.as_deref()
+                && let Some(job) = payload.summary().job_id.as_str()
             {
                 out.push(CachedScriptCall {
                     mi,

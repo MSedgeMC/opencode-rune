@@ -134,145 +134,112 @@ struct FlatCallsPlan {
     visible: Box<[FlatCall]>,
 }
 
-#[derive(Default)]
-struct LenientStr(Option<String>);
+struct ValidToolCall<'a> {
+    tool: Box<str>,
+    status: Option<Box<str>>,
+    input: Option<&'a RawValue>,
+}
 
-impl<'de> serde::de::Deserialize<'de> for LenientStr {
-    fn deserialize<D: serde::de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = LenientStr;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("any JSON") }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<LenientStr, E> { Ok(LenientStr(None)) }
-            fn visit_none<E: serde::de::Error>(self) -> Result<LenientStr, E> { Ok(LenientStr(None)) }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<LenientStr, E> { Ok(LenientStr(None)) }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<LenientStr, E> { Ok(LenientStr(None)) }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<LenientStr, E> { Ok(LenientStr(None)) }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<LenientStr, E> { Ok(LenientStr(None)) }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<LenientStr, E> { Ok(LenientStr(Some(v.to_owned()))) }
-            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<LenientStr, E> { Ok(LenientStr(Some(v))) }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<LenientStr, A::Error> {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(LenientStr(None))
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<LenientStr, A::Error> {
-                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
-                Ok(LenientStr(None))
-            }
-        }
-        d.deserialize_any(V)
+fn parse_valid_tool_calls(raw_meta: &str) -> Vec<ValidToolCall<'_>> {
+    #[derive(serde::Deserialize)]
+    struct Meta<'a> {
+        #[serde(borrow, default, rename = "toolCalls")]
+        tool_calls: Vec<&'a RawValue>,
     }
-}
-
-#[derive(serde::Deserialize)]
-struct MetaToolCalls<'a> {
-    #[serde(borrow, default, rename = "toolCalls")]
-    tool_calls: Vec<&'a RawValue>,
-}
-
-#[derive(serde::Deserialize)]
-struct CallHead {
-    #[serde(default)]
-    tool: LenientStr,
-    #[serde(default)]
-    status: LenientStr,
-}
-
-#[derive(serde::Deserialize)]
-struct CallInputOnly {
-    #[serde(default)]
-    input: Value,
+    #[derive(serde::Deserialize)]
+    struct RawCall<'a> {
+        #[serde(default)]
+        tool: Value,
+        #[serde(default)]
+        status: Value,
+        #[serde(borrow, default)]
+        input: Option<&'a RawValue>,
+    }
+    let Ok(meta) = serde_json::from_str::<Meta<'_>>(raw_meta) else {
+        return Vec::new();
+    };
+    meta.tool_calls
+        .into_iter()
+        .filter_map(|rv| {
+            let c = serde_json::from_str::<RawCall<'_>>(rv.get()).ok()?;
+            let Value::String(tool) = c.tool else { return None };
+            let status = match c.status {
+                Value::String(s) => Some(s.into_boxed_str()),
+                _ => None,
+            };
+            Some(ValidToolCall { tool: tool.into_boxed_str(), status, input: c.input })
+        })
+        .collect()
 }
 
 fn build_flat_calls_plan(raw_meta: &str, limit: usize) -> FlatCallsPlan {
-    let Ok(meta) = serde_json::from_str::<MetaToolCalls<'_>>(raw_meta) else {
-        return FlatCallsPlan::default();
-    };
-    let mut valid = Vec::with_capacity(meta.tool_calls.len());
-    for rv in meta.tool_calls {
-        let Ok(head) = serde_json::from_str::<CallHead>(rv.get()) else { continue };
-        let Some(tool) = head.tool.0 else { continue };
-        valid.push((rv, tool.into_boxed_str(), head.status.0));
-    }
+    let valid = parse_valid_tool_calls(raw_meta);
     let total = valid.len();
     let hidden = total.saturating_sub(limit);
-    let last_error = valid.iter().rposition(|(_, _, st)| st.as_deref() == Some("error"));
-    let mut visible = Vec::with_capacity(total - hidden);
-    for (rv, tool, st) in valid.into_iter().skip(hidden) {
-        let input = serde_json::from_str::<CallInputOnly>(rv.get()).map_or(Value::Null, |c| c.input);
-        let has_entries = input.as_object().is_some_and(|e| !e.is_empty());
-        let args_summary = call_args_summary(&input).map(String::into_boxed_str);
-        visible.push(FlatCall {
-            tool,
-            running: st.as_deref() == Some("running"),
-            failed: st.as_deref() == Some("error"),
-            has_entries,
-            args_summary,
-        });
-    }
-    FlatCallsPlan { total, hidden, last_error, visible: visible.into_boxed_slice() }
+    let last_error = valid.iter().rposition(|c| c.status.as_deref() == Some("error"));
+    let visible = valid
+        .into_iter()
+        .skip(hidden)
+        .map(|c| {
+            let input = c
+                .input
+                .and_then(|rv| serde_json::from_str::<Value>(rv.get()).ok())
+                .unwrap_or(Value::Null);
+            FlatCall {
+                tool: c.tool,
+                running: c.status.as_deref() == Some("running"),
+                failed: c.status.as_deref() == Some("error"),
+                has_entries: input.as_object().is_some_and(|e| !e.is_empty()),
+                args_summary: call_args_summary(&input).map(String::into_boxed_str),
+            }
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    FlatCallsPlan { total, hidden, last_error, visible }
 }
 
 fn flat_calls_plan(id: &str, payload: &ToolPayload, limit: usize) -> Rc<FlatCallsPlan> {
-    type PlanCache = Vec<(Box<str>, u64, usize, Rc<FlatCallsPlan>)>;
+    type PlanKey = (Box<str>, u64, usize);
     thread_local! {
-        static CACHE: RefCell<PlanCache> = const { RefCell::new(Vec::new()) };
+        static CACHE: RefCell<Vec<(PlanKey, Rc<FlatCallsPlan>)>> = const { RefCell::new(Vec::new()) };
     }
     let hash = payload.summary().metadata_hash;
-    CACHE.with_borrow_mut(|cache| {
-        if let Some((_, _, _, plan)) = cache
-            .iter()
-            .find(|(cid, h, lim, _)| *h == hash && *lim == limit && cid.as_ref() == id)
-        {
-            return Rc::clone(plan);
-        }
-        let plan = Rc::new(build_flat_calls_plan(payload.raw_metadata(), limit));
-        if cache.len() >= 8 {
-            cache.remove(0);
-        }
-        cache.push((id.into(), hash, limit, Rc::clone(&plan)));
-        plan
-    })
+    super::fifo_cache(
+        &CACHE,
+        8,
+        |(cid, h, lim)| *h == hash && *lim == limit && cid.as_ref() == id,
+        || ((id.into(), hash, limit), Rc::new(build_flat_calls_plan(payload.raw_metadata(), limit))),
+    )
 }
 
 fn open_call_entries(id: &str, payload: &ToolPayload, n: usize) -> Rc<[(Box<str>, Box<str>)]> {
-    type OpenCache = Vec<(Box<str>, u64, usize, Rc<[(Box<str>, Box<str>)]>)>;
+    type OpenKey = (Box<str>, u64, usize);
+    type Entries = Rc<[(Box<str>, Box<str>)]>;
     thread_local! {
-        static OPEN_CACHE: RefCell<OpenCache> = const { RefCell::new(Vec::new()) };
+        static OPEN_CACHE: RefCell<Vec<(OpenKey, Entries)>> = const { RefCell::new(Vec::new()) };
     }
     let hash = payload.summary().metadata_hash;
-    OPEN_CACHE.with_borrow_mut(|cache| {
-        if let Some((_, _, _, entries)) = cache
-            .iter()
-            .find(|(cid, h, idx, _)| *h == hash && *idx == n && cid.as_ref() == id)
-        {
-            return Rc::clone(entries);
-        }
-        let mut out: Vec<(Box<str>, Box<str>)> = Vec::new();
-        if let Ok(meta) = serde_json::from_str::<MetaToolCalls<'_>>(payload.raw_metadata())
-            && let Some(rv) = meta
-                .tool_calls
-                .into_iter()
-                .filter(|rv| serde_json::from_str::<CallHead>(rv.get()).ok().and_then(|h| h.tool.0).is_some())
-                .nth(n)
-            && let Ok(ci) = serde_json::from_str::<CallInputOnly>(rv.get())
-            && let Some(obj) = ci.input.as_object()
-        {
-            out.reserve(obj.len());
-            for (k, v) in obj {
-                let formatted = v
-                    .as_str()
-                    .map_or_else(|| serde_json::to_string_pretty(v).unwrap_or_default(), str::to_owned);
-                out.push((k.as_str().into(), formatted.into_boxed_str()));
+    super::fifo_cache(
+        &OPEN_CACHE,
+        4,
+        |(cid, h, idx)| *h == hash && *idx == n && cid.as_ref() == id,
+        || {
+            let mut out: Vec<(Box<str>, Box<str>)> = Vec::new();
+            if let Some(call) = parse_valid_tool_calls(payload.raw_metadata()).into_iter().nth(n)
+                && let Some(rv) = call.input
+                && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(rv.get())
+            {
+                out.reserve(obj.len());
+                for (k, v) in &obj {
+                    let formatted = v
+                        .as_str()
+                        .map_or_else(|| serde_json::to_string_pretty(v).unwrap_or_default(), str::to_owned);
+                    out.push((k.as_str().into(), formatted.into_boxed_str()));
+                }
             }
-        }
-        let rc: Rc<[(Box<str>, Box<str>)]> = out.into();
-        if cache.len() >= 4 {
-            cache.remove(0);
-        }
-        cache.push((id.into(), hash, n, Rc::clone(&rc)));
-        rc
-    })
+            ((id.into(), hash, n), out.into())
+        },
+    )
 }
 
 /// How many of a script's latest calls show when it opens, and how many more each "+N more" adds.
