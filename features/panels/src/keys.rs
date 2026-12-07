@@ -188,8 +188,8 @@ pub fn poll_panels(host: &mut dyn PanelsHost, tx: &mut Tx) -> bool {
             host.side().tabs_stamp.set(Some(after));
         }
     }
-    // A strip its last tab left (a terminal that exited) shows a New tab, as Desktop's does.
-    changed |= sync_empty_side(host);
+    // A region opened empty shows its launchers; one its last tab left shuts.
+    changed |= sync_empty_side(host, tx);
     changed
 }
 

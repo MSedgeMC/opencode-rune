@@ -111,13 +111,31 @@ pub struct NewTabEntry {
     pub over: Option<String>,
 }
 
-/// Whether the routed session's side region is open with an empty strip (`new-tab-machine.ts`
-/// `openedEmpty`). Entering such a span opens one New tab; leaving it lets the next one open
-/// another.
+/// What the routed session's side region holds at a poll: shut, a tab (or a New tab), or nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RegionSeen {
+    Shut,
+    Filled,
+    Empty,
+}
+
+/// What a step of [`EmptySpan`] asks the caller to do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EmptySpanEffect {
+    /// Opened empty: show the launchers (`new-tab-machine.ts` `openedEmpty`).
+    ShowLaunchers,
+    /// Its last tab left without being closed (a terminal that exited): shut the region, which
+    /// is never open with no tab in it. Desktop leaves it open on a New tab instead.
+    Shut,
+}
+
+/// The routed session's side region over polls: open on a tab, open empty (once per such span),
+/// or neither. Which of the first two it came from tells an emptied region from one opened empty.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum EmptySpan {
     #[default]
     Outside,
+    Filled { session: String },
     Within { session: String },
 }
 
@@ -126,22 +144,27 @@ impl EmptySpan {
         matches!(self, Self::Within { session: s } if s == session)
     }
 
-    /// Whether step would change the span: polls write it only then.
-    pub fn moves(&self, session: &str, open_empty: bool) -> bool {
-        if open_empty { !self.within(session) } else { !matches!(self, Self::Outside) }
+    fn next(&self, session: &str, seen: RegionSeen) -> (Self, Option<EmptySpanEffect>) {
+        let at = || session.to_owned();
+        match (seen, self) {
+            (RegionSeen::Shut, _) => (Self::Outside, None),
+            (RegionSeen::Filled, _) => (Self::Filled { session: at() }, None),
+            (RegionSeen::Empty, Self::Within { session: s }) if s == session => (self.clone(), None),
+            (RegionSeen::Empty, Self::Filled { session: s }) if s == session => (Self::Outside, Some(EmptySpanEffect::Shut)),
+            (RegionSeen::Empty, _) => (Self::Within { session: at() }, Some(EmptySpanEffect::ShowLaunchers)),
+        }
     }
 
-    /// Steps on the routed `session`'s region as it is now; true when it enters a span.
-    pub fn step(&mut self, session: &str, open_empty: bool) -> bool {
-        if !open_empty {
-            *self = Self::Outside;
-            return false;
-        }
-        if self.within(session) {
-            return false;
-        }
-        *self = Self::Within { session: session.to_owned() };
-        true
+    /// Whether step would change the span: polls write it only then.
+    pub fn moves(&self, session: &str, seen: RegionSeen) -> bool {
+        self.next(session, seen).0 != *self
+    }
+
+    /// Steps on the routed `session`'s region as it is now.
+    pub fn step(&mut self, session: &str, seen: RegionSeen) -> Option<EmptySpanEffect> {
+        let (next, effect) = self.next(session, seen);
+        *self = next;
+        effect
     }
 }
 

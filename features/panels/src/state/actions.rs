@@ -14,7 +14,7 @@ use crate::tabs::{
 use crate::{ClosedTabInfo, SessionPane};
 
 use super::{
-    BackgroundOpenEvent, CloseTabGuardEvent, NewTabEntry, NewTabFocus, SavedKeyboardFocus, SideMenu, Visibility,
+    BackgroundOpenEvent, CloseTabGuardEvent, EmptySpanEffect, RegionSeen, NewTabEntry, NewTabFocus, SavedKeyboardFocus, SideMenu, Visibility,
     WidthHoldEvent, all_panels, find_panel, panes_shown, release_strip_width_holds, resolve_side_region,
     session_side_mut, side_open, side_stored_open,
 };
@@ -208,6 +208,8 @@ pub fn toggle_side_region(host: &mut dyn PanelsHost, tx: &mut Tx) {
         let side = host.side_mut();
         let token = side.next_new_serial;
         side.next_new_serial += 1;
+        // It was shut, even if no poll saw it shut: opening it empty shows the launchers.
+        let _ = side.empty_span.step(&sid, RegionSeen::Shut);
         set_side_open(side, shared, &sid, true);
         side.focus.focus();
         side.active_pane_focus = SessionPane::Side;
@@ -219,7 +221,7 @@ pub fn toggle_side_region(host: &mut dyn PanelsHost, tx: &mut Tx) {
     tx.focus_when_shown("side-panel", tx.focus_visible());
 
     // Wake launchers and drop composer focus immediately on an empty side panel open.
-    sync_empty_side(host);
+    sync_empty_side(host, tx);
     let entered = resolve_side_region(host).and_then(|r| {
         let act_key = r.active.as_deref()?;
         let entry = r.entry(act_key)?;
@@ -233,34 +235,51 @@ pub fn toggle_side_region(host: &mut dyn PanelsHost, tx: &mut Tx) {
     }
 }
 
-/// Desktop's New tab `sync` (`new-tab-machine.ts`): a side region open with nothing in its
-/// strip, hidden tabs included, shows a New tab once per such span. That covers opening it
-/// empty and its last tab leaving without closing it (a terminal that exits). A side region
-/// whose only tabs are in the bottom pane shows the empty pane, as Desktop's does.
 /// Whether the server hasn't listed the routed session yet (a subagent's page at launch): what a
 /// plugin keeps for it can't be read, so the tabs it lists for it aren't known.
 pub fn routed_unlisted(host: &dyn PanelsHost) -> bool {
     host.is_live() && host.active_session_id().is_some_and(|id| host.session_directory(id).is_none_or(str::is_empty))
 }
 
-pub fn sync_empty_side(host: &mut dyn PanelsHost) -> bool {
+/// Desktop's New tab `sync` (`new-tab-machine.ts`): a side region opened with nothing in its
+/// strip, hidden tabs included, shows its launchers once per such span. One whose last tab left
+/// without being closed, however it left (a terminal that exited), shuts instead ([`EmptySpan`]).
+/// A side region whose only tabs are in the bottom pane shows the empty pane, as Desktop's does.
+pub fn sync_empty_side(host: &mut dyn PanelsHost, tx: &mut Tx) -> bool {
     let Some(id) = host.panel_session_id() else { return false };
     let stored_empty = host.side().sessions.get(id).is_none_or(|st| st.tab_state.tabs.all.is_empty());
-    let candidate = side_stored_open(host) && stored_empty;
-    if candidate && host.side().empty_span.within(id) {
+    let open = side_stored_open(host);
+    if open && stored_empty && host.side().empty_span.within(id) {
         return false;
     }
-    // Pinned tabs fill the strip without being stored.
-    let open_empty = candidate && resolve_side_region(host).is_none_or(|r| r.strip.is_empty());
-    if !host.side().empty_span.moves(id, open_empty) {
+    // Pinned tabs fill the strip without being stored, and a New tab fills it too.
+    let empty = stored_empty
+        && resolve_side_region(host).is_none_or(|r| r.strip.is_empty())
+        && !host.side().adding.iter().any(|n| n.session_id == id);
+    let seen = match (open, empty) {
+        (false, _) => RegionSeen::Shut,
+        (true, false) => RegionSeen::Filled,
+        (true, true) => RegionSeen::Empty,
+    };
+    if !host.side().empty_span.moves(id, seen) {
         return false;
     }
     let id = id.to_owned();
-    if !host.side_mut().empty_span.step(&id, open_empty) {
-        return false;
+    match host.side_mut().empty_span.step(&id, seen) {
+        None => {}
+        // True 0-tab empty state renders the launcher card stack directly without a "New tab" pill.
+        Some(EmptySpanEffect::ShowLaunchers) => {
+            let _ = host.wake_panel_launchers();
+        }
+        Some(EmptySpanEffect::Shut) => {
+            tx.animated();
+            let shared = host.shared_side_panel();
+            let side = host.side_mut();
+            set_side_open(side, shared, &id, false);
+            side.focus.blur();
+            host.on_side_visibility_changed();
+        }
     }
-    // True 0-tab empty state renders the launcher card stack directly without a "New tab" pill.
-    let _ = host.wake_panel_launchers();
     true
 }
 
