@@ -157,7 +157,7 @@ impl Server {
         path: &str,
         explicit_open: bool,
         single_message: bool,
-    ) -> Result<(Value, crate::client::ReadTiming), WireError> {
+    ) -> Result<(crate::model::WireMessagePage, crate::client::ReadTiming), WireError> {
         let caps;
         let headers: &[(&str, &str)] = if self.media_refs || explicit_open {
             caps = [("X-OpenCode-Capabilities", crate::client::MEDIA_CAPABILITY)];
@@ -169,8 +169,8 @@ impl Server {
         let timeout = if single_message { Duration::from_secs(60) } else { Duration::from_secs(30) };
         let answer = self.exchange_with_limit("GET", path, None, Some(timeout), headers, limit)?;
         let first_byte = answer.first_byte;
-        let (value, bytes, parsing) = answer.json("GET", path)?;
-        Ok((value, crate::client::ReadTiming { first_byte, bytes, parsing }))
+        let (page, bytes, parsing) = answer.decode_json("GET", path, crate::model::parse_wire_page)?;
+        Ok((page, crate::client::ReadTiming { first_byte, bytes, parsing }))
     }
 
     /// `GET path` of OpenCode's JSON within `timeout`.
@@ -239,22 +239,32 @@ impl Answer {
         Some(WireError::new(method, path, kind))
     }
 
-    /// OpenCode's JSON: a 2xx with a JSON body, or `Value::Null` for its empty answers (`204`).
-    pub fn json(self, method: &'static str, path: &str) -> Result<(Value, usize, Instant), WireError> {
+    /// Decodes a 2xx JSON body directly with `decode` (or `T::default()` on empty `204` / empty JSON).
+    pub(crate) fn decode_json<T: Default>(
+        self,
+        method: &'static str,
+        path: &str,
+        decode: impl FnOnce(&[u8]) -> Result<T, serde_json::Error>,
+    ) -> Result<(T, usize, Instant), WireError> {
         if let Some(e) = self.refusal(method, path) {
             return Err(e);
         }
         let parsing = Instant::now();
         let json = is_json(&self.content_type);
         if self.body.is_empty() && (self.status == 204 || json) {
-            return Ok((Value::Null, 0, parsing));
+            return Ok((T::default(), 0, parsing));
         }
         if !json {
             return Err(WireError::new(method, path, WireKind::NotOpenCode { status: self.status, what: kind_of(&self.content_type, self.body.is_empty()) }));
         }
-        let value = crate::json::from_slice(&self.body)
+        let value = decode(&self.body)
             .map_err(|e| WireError::new(method, path, WireKind::NotOpenCode { status: self.status, what: format!("JSON that doesn't parse ({e})") }))?;
         Ok((value, self.body.len(), parsing))
+    }
+
+    /// OpenCode's JSON: a 2xx with a JSON body, or `Value::Null` for its empty answers (`204`).
+    pub fn json(self, method: &'static str, path: &str) -> Result<(Value, usize, Instant), WireError> {
+        self.decode_json(method, path, crate::json::from_slice)
     }
 
     /// A file's bytes as OpenCode serves them (`/api/fs/read`, `/api/experimental/media`). OpenCode

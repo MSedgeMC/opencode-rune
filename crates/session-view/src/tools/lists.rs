@@ -32,10 +32,11 @@ pub fn column<S: TimelineHost>(s: &S, session: &str) -> f32 {
 /// the instructions it loaded. An image it returned shows under the group.
 pub fn read<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let d = Display::of(s, cx, c, false);
-    let t = Trigger { title: opencode_i18n::t!("ui.tool.read").into(), subtitle: path(c.input).map(|x| file_name(x).to_owned()), args: read_args(c.input), ..Default::default() };
+    let inp = c.input();
+    let t = Trigger { title: opencode_i18n::t!("ui.tool.read").into(), subtitle: path(inp).map(|x| file_name(x).to_owned()), args: read_args(inp), ..Default::default() };
     let mut out = still(trigger(s, p, cx, c, d, t, Press::None, None));
-    if *c.status == opencode_kit::model::ToolStatus::Completed {
-        let loaded: Vec<&str> = c.metadata["loaded"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|x| super::session_relative(s, cx.session, x)).collect();
+    if *c.status == opencode_kit::model::ToolStatus::Completed && c.summary().is_none_or(|sum| sum.has_loaded_str) {
+        let loaded: Vec<&str> = c.metadata()["loaded"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|x| super::session_relative(s, cx.session, x)).collect();
         if !loaded.is_empty() {
             out = out.child(loaded_item(s, p, opencode_i18n::t!("ui.tool.loaded"), &[(loaded.join(", "), false)], None).w_full());
         }
@@ -50,12 +51,13 @@ pub fn read_group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -> E
     let mut list = String::new();
     let mut args: Vec<Span> = Vec::new();
     for (n, c) in calls.iter().enumerate() {
-        let Some(name) = path(c.input).map(file_name).filter(|n| !n.is_empty()) else { continue };
+        let inp = c.input();
+        let Some(name) = path(inp).map(file_name).filter(|n| !n.is_empty()) else { continue };
         if !list.is_empty() {
             list.push(' ');
         }
         list.push_str(name);
-        for a in read_args(c.input) {
+        for a in read_args(inp) {
             // Args carry a leading space; their 2 pt margin completes the 6 pt gap.
             let at = list.len();
             list.push_str("  ");
@@ -126,20 +128,21 @@ pub fn search<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     // A search shows what was searched and how many matches it found, never the raw list it
     // returned, so it has nothing to open (`timeline-next/tools/explore.tsx`, `SearchItem`).
     let d = Display::of(s, cx, c, false);
+    let (inp, meta) = (c.input(), c.metadata());
     let (title, count) = match c.name {
         "list" => (opencode_i18n::t!("ui.tool.list"), None),
-        "glob" => (opencode_i18n::t!("ui.tool.glob"), c.metadata["count"].as_u64()),
-        _ => (opencode_i18n::t!("ui.tool.grep"), c.metadata["matches"].as_u64()),
+        "glob" => (opencode_i18n::t!("ui.tool.glob"), meta["count"].as_u64()),
+        _ => (opencode_i18n::t!("ui.tool.grep"), meta["matches"].as_u64()),
     };
     let mut args = Vec::new();
     if c.name != "list" {
-        args.extend(field(c.input, "pattern").map(|x| format!("pattern={x}")));
+        args.extend(field(inp, "pattern").map(|x| format!("pattern={x}")));
     }
     if c.name == "grep" {
-        args.extend(field(c.input, "include").map(|x| format!("include={x}")));
+        args.extend(field(inp, "include").map(|x| format!("include={x}")));
     }
     let tag = count.filter(|n| *n > 0).map(|n| (opencode_i18n::plural!("ui.messagePart.context.matchCount", n), false));
-    let searched = path(c.input).or_else(|| s.session_directory(cx.session)).unwrap_or("/");
+    let searched = path(inp).or_else(|| s.session_directory(cx.session)).unwrap_or("/");
     let t = Trigger { title: title.into(), subtitle: directory(s, cx.session, searched), args, tag, ..Default::default() };
     still(trigger(s, p, cx, c, d, t, Press::None, None))
 }
@@ -147,7 +150,10 @@ pub fn search<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
 /// A web fetch: "Webfetch" and its URL, a link that opens in the browser. It has nothing to open.
 pub fn webfetch<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let d = Display::of(s, cx, c, false);
-    let url = field(c.input, "url").filter(|_| d.phase != super::Phase::Pending);
+    let url = match c.summary() {
+        Some(sum) => sum.url().filter(|u| !u.is_empty()),
+        None => field(c.input(), "url"),
+    }.filter(|_| d.phase != super::Phase::Pending);
     let t = Trigger { title: opencode_i18n::t!("ui.tool.fetch").into(), link: url.map(|u| webfetch_link::<S>(p, u).key("subtitle")), ..Default::default() };
     still(trigger(s, p, cx, c, d, t, Press::None, None))
 }
@@ -214,7 +220,7 @@ pub fn websearch<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let opens = !busy(c.status, cx.live) && (large || !super::plain::urls(out).is_empty());
     let d = Display::of(s, cx, c, opens);
     // Named by what it did rather than the provider (`WebSearchTool`).
-    let t = Trigger { title: opencode_i18n::t!("ui.tool.searchWeb").into(), subtitle: field(c.input, "query").map(str::to_owned), ..Default::default() };
+    let t = Trigger { title: opencode_i18n::t!("ui.tool.searchWeb").into(), subtitle: field(c.input(), "query").map(str::to_owned), ..Default::default() };
     let press = if opens { Press::Toggle(super::key(c.id)) } else { Press::None };
     disclosure(s, trigger(s, p, cx, c, d, t, press, None), d, || {
         if large {
@@ -253,12 +259,21 @@ pub fn websearch<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
 
 /// Skills in a row of the group: "Loaded release-notes skill", or "Loaded a, b skills" for named
 /// skills one after another, each name shimmering while it loads; "Skill" until its name is known.
+fn call_source_id<'a>(c: &'a Call<'a>) -> Option<&'a str> {
+    match c.summary() {
+        Some(sum) => sum.source_call_id(),
+        None => (c.metadata()["fromExecute"].as_bool() == Some(true))
+            .then(|| c.metadata()["sourceCallID"].as_str().filter(|s| !s.is_empty()))
+            .flatten(),
+    }
+}
+
 fn shared_execute_code_action<S: TimelineHost>(s: &S, p: &Pal, session: &str, calls: &[Call]) -> Option<El> {
     let first = calls.first()?;
-    let id = first.metadata["sourceCallID"].as_str().filter(|s| !s.is_empty())?;
+    let id = call_source_id(first)?;
     calls
         .iter()
-        .all(|c| c.metadata["fromExecute"].as_bool() == Some(true) && c.metadata["sourceCallID"].as_str() == Some(id))
+        .all(|c| call_source_id(c) == Some(id))
         .then(|| super::source_execute_code_action(s, p, session, first))
         .flatten()
 }
@@ -282,7 +297,7 @@ pub fn skill_group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -> 
     let (before, after) = template.split_once("{{name}}").unwrap_or((opencode_i18n::t!("ui.tool.loaded"), ""));
     let after = after.replace("{{count}}", &names.len().to_string());
     let item = loaded_item(s, p, before.trim(), &names, Some(after.trim()).filter(|a| !a.is_empty()));
-    let repeat = (calls.len() == 1).then(|| crate::turns::codemode::repeat_count_of(first.metadata)).flatten();
+    let repeat = (calls.len() == 1).then(|| first.repeat_count()).flatten();
     let badge = super::codemode::repeat_badge(p, repeat);
     if badge.is_none() && code_act.is_none() {
         return item.w_full().key(format!("tool-{}", first.id));
@@ -301,7 +316,10 @@ pub fn skill_group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -> 
 
 /// A skill call's name: its metadata's, else what the model asked for.
 pub fn skill_name<'a>(c: &Call<'a>) -> Option<&'a str> {
-    field(c.metadata, "name").or_else(|| field(c.input, "id")).or_else(|| field(c.input, "name"))
+    match c.summary() {
+        Some(sum) => sum.skill_name(),
+        None => field(c.metadata(), "name").or_else(|| field(c.input(), "id")).or_else(|| field(c.input(), "name")),
+    }
 }
 
 /// "Loaded {values} {kind}": Desktop's `tool-loaded-item`, a value that is still loading
@@ -337,8 +355,9 @@ pub(super) fn loaded_item<S: TimelineHost>(s: &S, p: &Pal, label: &str, values: 
 pub fn generic<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     const LABELS: [&str; 6] = ["description", "query", "url", "path", "pattern", "name"];
     let d = Display::of(s, cx, c, false);
-    let subtitle = LABELS.iter().find_map(|k| field(c.input, k)).map(str::to_owned);
-    let args = c.input.as_object().into_iter().flatten()
+    let inp = c.input();
+    let subtitle = LABELS.iter().find_map(|k| field(inp, k)).map(str::to_owned);
+    let args = inp.as_object().into_iter().flatten()
         .filter(|(k, _)| !LABELS.contains(&k.as_str()))
         .filter_map(|(k, v)| match v {
             Value::String(x) => Some(format!("{k}={x}")),

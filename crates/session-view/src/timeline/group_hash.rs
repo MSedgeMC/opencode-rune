@@ -16,7 +16,6 @@ use opencode_kit::model::{Message, Part, TextPhase, ToolStatus, Transcript};
 
 use super::lru::SessionLru;
 use crate::TimelineHost;
-use crate::turns::codemode::hash_json;
 use crate::turns::{self, Step};
 
 /// Sessions kept in the thread-local cache (matches `projection::KEPT`).
@@ -296,14 +295,13 @@ pub(super) fn detail_of<S: TimelineHost>(
 fn detail_part_hash(p: &Part) -> u64 {
     let mut h = DefaultHasher::new();
     match p {
-        Part::Tool { id, name, title, status, input, files, metadata } => {
+        Part::Tool { id, name, title, status, files, payload } => {
             (0u8, id, name, title, std::mem::discriminant(status), files.len()).hash(&mut h);
             for f in files {
                 let inline = f.media.is_none().then(|| f.bytes.as_ptr() as usize);
                 (&f.mime, &f.name, &f.media, f.bytes.len(), inline).hash(&mut h);
             }
-            hash_json(input, &mut h);
-            hash_json(metadata, &mut h);
+            (payload.input_hash(), payload.metadata_hash()).hash(&mut h);
         }
         Part::Reasoning { text, started, completed } => (1u8, text, started, completed).hash(&mut h),
         Part::Text { text } => (2u8, text).hash(&mut h),
@@ -446,10 +444,9 @@ fn message_hash(m: &Message, edits: bool, trailing_from: Option<usize>) -> u64 {
         (&a.id, a.completed, a.parts.len(), &a.text_phases).hash(&mut h);
         for (pi, p) in a.parts.iter().enumerate() {
             match p {
-                Part::Tool { id, name, title, status, input, files, metadata } => {
-                    let call = crate::tools::Call { id, name, status, input, metadata };
-                    let empty_input = input.as_object().is_none_or(|o| o.is_empty());
-                    let out = opencode_kit::model::tool_output(status, metadata).unwrap_or("");
+                Part::Tool { id, name, title, status, files, payload } => {
+                    let sum = payload.summary();
+                    let out = payload.output(status).unwrap_or("");
                     let ob = out.as_bytes();
                     (
                         0u8,
@@ -457,51 +454,34 @@ fn message_hash(m: &Message, edits: bool, trailing_from: Option<usize>) -> u64 {
                         name,
                         title,
                         std::mem::discriminant(status),
-                        empty_input,
-                        crate::tools::path(input),
+                        sum.empty_input,
+                        sum.path(),
                         files.len(),
-                        crate::tools::file_draws_card(&call),
-                        crate::tools::skill_name(&call),
+                        sum.draws_card(),
+                        sum.skill_name(),
                     )
                         .hash(&mut h);
                     (
-                        input["command"].as_str(),
-                        input["background"].as_bool(),
-                        metadata["shellID"].as_str(),
-                        metadata["error"].as_bool(),
-                        opencode_kit::model::tool_error(metadata).map(str::len),
+                        sum.command(),
+                        sum.input_background,
+                        sum.shell_id(),
+                        sum.meta_error,
+                        payload.error().map(str::len),
                         ob.len(),
                         &ob[..ob.len().min(16)],
                         &ob[ob.len().saturating_sub(16)..],
-                        metadata["status"].as_str(),
-                        metadata["exit"].as_i64(),
-                        metadata["loaded"].as_array().map(Vec::len),
-                        metadata["files"].as_array().map(|f| (f.len(), f.first().and_then(|x| x["file"].as_str()), f.get(1).and_then(|x| x["file"].as_str()))),
+                        sum.meta_status(),
+                        sum.exit,
+                        sum.loaded_len,
+                        sum.files_len.map(|len| (len, sum.files.first().map(|f| f.file.as_ref()), sum.files.get(1).map(|f| f.file.as_ref()))),
                     )
                         .hash(&mut h);
                     if edits {
-                        crate::activity::rules::script_changes(name, status, metadata)
-                            .for_each(|(i, f)| (i, f["file"].as_str(), crate::tools::script::is_card(f)).hash(&mut h));
+                        crate::activity::rules::script_change_summaries(name, status, sum)
+                            .for_each(|(i, f)| (i, f.file.as_ref(), f.is_card()).hash(&mut h));
                     }
                     if name == "execute" {
-                        let calls = metadata["toolCalls"].as_array();
-                        calls.map(Vec::len).hash(&mut h);
-                        for c in calls.into_iter().flatten() {
-                            (
-                                c["tool"].as_str(),
-                                c["status"].as_str(),
-                                c["input"]["method"].as_str(),
-                                c["input"]["filePath"].as_str(),
-                                c["input"]["path"].as_str(),
-                                c["input"]["namespace"].as_str(),
-                                c["input"]["query"].as_str(),
-                                c["input"]["command"].as_str(),
-                                c["input"]["url"].as_str(),
-                                c["input"]["label"].as_str(),
-                                c["input"].as_object().map(serde_json::Map::len),
-                            )
-                                .hash(&mut h);
-                        }
+                        (payload.input_hash(), payload.metadata_hash()).hash(&mut h);
                     }
                 }
                 Part::Reasoning { text, started, completed } => (1u8, text, started, completed).hash(&mut h),
@@ -561,13 +541,7 @@ pub(super) fn calls_aux_stamp<S: TimelineHost>(s: &S, steps: &[Step<'_>]) -> u64
             s.tool_row_action_version(t.id).hash(&mut h);
             has_images |= !t.files.is_empty();
             if t.name == "shell" || t.name == "bash" {
-                let call = crate::tools::Call {
-                    id: t.id,
-                    name: t.name,
-                    status: t.status,
-                    input: t.input,
-                    metadata: t.metadata,
-                };
+                let call = crate::tools::Call::from_payload(t.id, t.name, t.status, t.payload);
                 if let Some((id, _)) = crate::tools::shell_follow(&call, |_| false) {
                     (true, s.shell_output_version(), s.shell_output(id).map(str::len)).hash(&mut h);
                 } else {

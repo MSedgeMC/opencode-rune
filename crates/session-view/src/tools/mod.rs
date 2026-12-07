@@ -29,7 +29,7 @@ pub(crate) mod plain;
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 
-use opencode_kit::model::{self, ToolStatus};
+use opencode_kit::model::{self, ToolPayload, ToolStatus, ToolSummary};
 use rune::{El, col, el, row, text};
 use serde_json::Value;
 
@@ -41,7 +41,7 @@ use crate::style::{HOVER_FADE, INSTANT, TOOL_CODE, UI, arrow, readable};
 pub use console::{console_open, follow as shell_follow};
 pub use details::{is_open as details_open, on_key as details_key, overlay as details_overlay};
 pub use files::{draws_card as file_draws_card, group as file_group, is_file_tool, shut_files, shut_group};
-pub use execute::script_output_text;
+pub use execute::{script_output_text, script_output_text_payload};
 pub(crate) use lists::column;
 pub use lists::{read_group, skill_group, skill_name};
 pub use plain::strip_ansi;
@@ -57,14 +57,103 @@ pub(crate) fn raw_output<S: TimelineHost>(s: &S, session: &str, id: &str) -> Opt
 /// three.
 pub const TEXT_CONTEXT: u32 = 4;
 
+/// Backing data of a [`Call`]: either a lazy [`ToolPayload`] (expanding `OnceLock<Value>` only on
+/// explicit `.input()` / `.metadata()` access) or borrowed `(&Value, &Value)` references.
+#[derive(Clone, Copy)]
+pub enum CallData<'a> {
+    Payload(&'a ToolPayload),
+    Values { input: &'a Value, metadata: &'a Value },
+}
+
 /// A tool call, as its part has it.
 #[derive(Clone, Copy)]
 pub struct Call<'a> {
     pub id: &'a str,
     pub name: &'a str,
     pub status: &'a ToolStatus,
-    pub input: &'a Value,
-    pub metadata: &'a Value,
+    pub data: CallData<'a>,
+}
+
+impl<'a> Call<'a> {
+    #[inline]
+    pub fn from_payload(id: &'a str, name: &'a str, status: &'a ToolStatus, payload: &'a ToolPayload) -> Self {
+        Self { id, name, status, data: CallData::Payload(payload) }
+    }
+
+    #[inline]
+    pub fn from_values(id: &'a str, name: &'a str, status: &'a ToolStatus, input: &'a Value, metadata: &'a Value) -> Self {
+        Self { id, name, status, data: CallData::Values { input, metadata } }
+    }
+
+    #[inline]
+    pub fn payload(&self) -> Option<&'a ToolPayload> {
+        match self.data {
+            CallData::Payload(p) => Some(p),
+            CallData::Values { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub fn summary(&self) -> Option<&'a ToolSummary> {
+        self.payload().map(ToolPayload::summary)
+    }
+
+    #[inline]
+    pub fn input(&self) -> &'a Value {
+        match self.data {
+            CallData::Payload(p) => p.input(),
+            CallData::Values { input, .. } => input,
+        }
+    }
+
+    #[inline]
+    pub fn metadata(&self) -> &'a Value {
+        match self.data {
+            CallData::Payload(p) => p.metadata(),
+            CallData::Values { metadata, .. } => metadata,
+        }
+    }
+
+    #[inline]
+    pub fn is_shell_message(&self) -> bool {
+        match self.data {
+            CallData::Payload(p) => p.is_shell_message(),
+            CallData::Values { metadata, .. } => model::shell_message(metadata),
+        }
+    }
+
+    #[inline]
+    pub fn error_str(&self) -> Option<&'a str> {
+        match self.data {
+            CallData::Payload(p) => p.error(),
+            CallData::Values { metadata, .. } => model::tool_error(metadata),
+        }
+    }
+
+    #[inline]
+    pub fn repeat_count(&self) -> Option<u64> {
+        match self.summary() {
+            Some(s) => s.repeat_count,
+            None => crate::turns::codemode::repeat_count_of(self.metadata()),
+        }
+    }
+
+    #[inline]
+    pub fn is_stopped(&self) -> bool {
+        match self.summary() {
+            Some(s) => crate::activity::rules::stopped_summary(self.status, s),
+            None => crate::activity::rules::stopped(self.status, self.metadata()),
+        }
+    }
+
+    #[inline]
+    pub fn is_script_error(&self) -> bool {
+        self.name == "execute"
+            && match self.summary() {
+                Some(s) => s.script_error,
+                None => self.metadata()["scriptError"].as_bool() == Some(true),
+            }
+    }
 }
 
 /// What the rows of one group share.
@@ -149,7 +238,11 @@ impl Display {
 pub fn default_open<S: TimelineHost>(s: &S, c: &Call) -> bool {
     let d = s.timeline_detail();
     let category = crate::detail::tool_category(c.name);
-    if d.placement(category) == crate::detail::Placement::Hidden && crate::detail::failed(c.name, c.status, c.metadata) {
+    let is_failed = match c.summary() {
+        Some(sum) => crate::detail::failed_summary(c.name, c.status, sum),
+        None => crate::detail::failed(c.name, c.status, c.metadata()),
+    };
+    if d.placement(category) == crate::detail::Placement::Hidden && is_failed {
         return true;
     }
     category == crate::detail::Category::Shell && c.name != "execute" && d.expanded(category)
@@ -180,21 +273,26 @@ pub fn shows_body<S: TimelineHost>(s: &S, cx: Ctx, c: &Call) -> bool {
 /// Like [`shows_body`], with `after_changes` indicating whether a flat `execute` call's Output
 /// row moved after its script file changes (`opencode#66509`).
 pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes: bool) -> bool {
-    let cx = if opencode_kit::model::shell_message(c.metadata) { Ctx { live: true, ..cx } } else { cx };
-    let stopped_shell = matches!(c.name, "shell" | "bash") && crate::activity::rules::stopped(c.status, c.metadata);
-    let script_error = c.name == "execute" && c.metadata["scriptError"].as_bool() == Some(true);
+    let is_shell_msg = c.is_shell_message();
+    let cx = if is_shell_msg { Ctx { live: true, ..cx } } else { cx };
+    let stopped_shell = matches!(c.name, "shell" | "bash") && c.is_stopped();
+    let script_error = c.is_script_error();
     if *c.status == ToolStatus::Error && (script_error || c.name != "execute") && !stopped_shell {
         return crate::disclosure::is_open(s, &key(c.id), default_open(s, c));
     }
     match c.name {
-        "shell" if opencode_kit::model::shell_message(c.metadata) => {
-            let has_err = matches!(c.metadata["status"].as_str(), Some("timeout" | "killed"))
-                || (c.metadata["status"].as_str() == Some("exited") && c.metadata["exit"].as_i64().is_some_and(|e| e != 0));
+        "shell" if is_shell_msg => {
+            let (st, exit) = match c.summary() {
+                Some(sum) => (sum.meta_status(), sum.exit),
+                None => (c.metadata()["status"].as_str(), c.metadata()["exit"].as_i64()),
+            };
+            let has_err = matches!(st, Some("timeout" | "killed"))
+                || (st == Some("exited") && exit.is_some_and(|e| e != 0));
             has_err || matches!(log::Excerpt::new(console::current_output(s, c)), log::Excerpt::Ends { .. }) || Display::of(s, cx, c, true).open()
         }
         "shell" | "bash" => matches!(log::Excerpt::new(console::current_output(s, c)), log::Excerpt::Ends { .. }) || Display::of(s, cx, c, true).open(),
         "execute" if s.full_codemode(cx.session) && !s.flatten_code_mode() => {
-            let call = if crate::activity::rules::stopped(c.status, c.metadata) {
+            let call = if c.is_stopped() {
                 Call { status: &ToolStatus::Completed, ..*c }
             } else {
                 *c
@@ -209,8 +307,8 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
             Display::of(s, cx, c, opens).open()
         }
         name if crate::turns::codemode::split_tool_namespace(name).is_some() => {
-            let repeat = crate::turns::codemode::repeat_count_of(c.metadata);
-            let opens = codemode::mcp_expandable_in(c.input, name, repeat, lists::column(s, cx.session));
+            let repeat = c.repeat_count();
+            let opens = codemode::mcp_expandable_in(c.input(), name, repeat, lists::column(s, cx.session));
             Display::of(s, cx, c, opens).open()
         }
         _ => false,
@@ -229,22 +327,23 @@ pub fn view<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
 pub fn view_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_changes: bool) -> El {
     // A shell command run from the composer runs whether or not its session does: its title
     // shimmers while the command runs (`SessionShellMessage` passes its own status).
-    let cx = if opencode_kit::model::shell_message(c.metadata) { Ctx { live: true, ..cx } } else { cx };
+    let is_shell_msg = c.is_shell_message();
+    let cx = if is_shell_msg { Ctx { live: true, ..cx } } else { cx };
     let build = || {
         // A command the user stopped shows as one that ran, its row saying it was stopped
         // (`ToolDisplay`'s `stopped`).
-        let stopped_shell = matches!(c.name, "shell" | "bash") && crate::activity::rules::stopped(c.status, c.metadata);
-        let script_error = c.name == "execute" && c.metadata["scriptError"].as_bool() == Some(true);
+        let stopped_shell = matches!(c.name, "shell" | "bash") && c.is_stopped();
+        let script_error = c.is_script_error();
         if *c.status == ToolStatus::Error && (script_error || c.name != "execute") && !stopped_shell {
             return error::card(s, p, cx.session, c);
         }
         match c.name {
-            "shell" if opencode_kit::model::shell_message(c.metadata) => shell_message(s, p, cx, c),
+            "shell" if is_shell_msg => shell_message(s, p, cx, c),
             "shell" | "bash" => console::shell(s, p, cx, c),
             // Under `full_codemode`, keep scripts as one flat Execute block (`tool-display.tsx:84,102`,
             // `opencode#67434`); a stopped flat script draws as completed rather than failed.
             "execute" if s.full_codemode(cx.session) && !s.flatten_code_mode() => {
-                if crate::activity::rules::stopped(c.status, c.metadata) {
+                if c.is_stopped() {
                     let call = Call { status: &ToolStatus::Completed, ..*c };
                     execute::execute(s, p, cx, &call, after_changes)
                 } else {
@@ -255,7 +354,7 @@ pub fn view_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_chang
             crate::turns::codemode::CODEMODE_SEARCH_TOOL => codemode::codemode_search_tool(s, p, cx, c),
             crate::turns::codemode::CODEMODE_LLM_TOOL => codemode::codemode_llm_tool(s, p, cx, c),
             "edit" | "multiedit" | "write" | "patch" | "apply_patch" => files::group(s, p, cx, &[*c]),
-            "read" if crate::turns::codemode::repeat_count_of(c.metadata).is_some() => codemode::repeated_read_tool(s, p, cx, c),
+            "read" if c.repeat_count().is_some() => codemode::repeated_read_tool(s, p, cx, c),
             "read" => lists::read(s, p, cx, c),
             "list" | "glob" | "grep" => lists::search(s, p, cx, c),
             "webfetch" => lists::webfetch(s, p, cx, c),
@@ -271,25 +370,25 @@ pub fn view_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_chang
 /// A shell command run from the composer (`SessionShellMessage`): its shell call, and under it
 /// the error card of a command that timed out, was cancelled or exited with another code than 0.
 fn shell_message<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
-    // Open, as wide as its console or card rather than the column (`session-shell-message`);
-    // shut, its trigger has the column to fade its command out in.
     let call = col().key("shell-message");
     let call = if Display::of(s, cx, c, true).open() { call.self_start() } else { call.w_full() };
     let call = call.child(console::shell(s, p, cx, c));
-    let error = match c.metadata["status"].as_str() {
+    let (st, exit) = match c.summary() {
+        Some(sum) => (sum.meta_status(), sum.exit),
+        None => (c.metadata()["status"].as_str(), c.metadata()["exit"].as_i64()),
+    };
+    let error = match st {
         Some("timeout") => opencode_i18n::t!("ui.tool.shell.timeout").to_string(),
         Some("killed") => opencode_i18n::t!("ui.tool.shell.cancelled").to_string(),
-        Some("exited") if c.metadata["exit"].as_i64().is_some_and(|e| e != 0) => {
-            opencode_i18n::t!("ui.tool.shell.exit", code = c.metadata["exit"].to_string()).to_string()
-        }
+        Some("exited") => match exit.filter(|&e| e != 0) {
+            Some(code) => opencode_i18n::t!("ui.tool.shell.exit", code = code.to_string()).to_string(),
+            None => return call,
+        },
         _ => return call,
     };
-    // The card is a failed call of its own, with the command as its subtitle.
     let id = format!("{}-error", c.id);
     let metadata = opencode_kit::model::tool_error_metadata(&error);
-    let failed = Call { id: &id, name: c.name, status: &ToolStatus::Error, input: c.input, metadata: &metadata };
-    // Desktop's card stays shut until pressed (`ToolErrorCard` without `defaultOpen`); the
-    // command and its card are as wide as the wider of them.
+    let failed = Call::from_values(&id, c.name, &ToolStatus::Error, c.input(), &metadata);
     let wide = error::shut_width(s, cx.session, &failed).min(lists::column(s, cx.session));
     call.min_w(wide).child(error::card_with(s, p, cx.session, &failed, false, 24.0))
 }
@@ -317,14 +416,27 @@ fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_c
     (s.full_codemode(cx.session), flatten, after_changes, tag).hash(&mut h);
     for c in calls {
         (c.id, c.name, std::mem::discriminant(c.status), s.tool_row_action_version(c.id)).hash(&mut h);
-        fingerprint(c.input, &mut h);
-        if c.name == "execute" {
-            let (_, shown) = execute::shown_calls(s, c.id);
-            fingerprint_execute_metadata(c, shown, flat, &mut h);
-        } else {
-            fingerprint(c.metadata, &mut h);
-            if flatten && let Some(sid) = c.metadata["sourceCallID"].as_str() {
-                details::can_view_code(s, cx.session, sid).hash(&mut h);
+        match c.data {
+            CallData::Payload(pl) => {
+                (0u8, pl.input_hash(), pl.metadata_hash()).hash(&mut h);
+                if c.name == "execute" {
+                    execute::shown_calls(s, c.id).hash(&mut h);
+                } else if flatten && let Some(sid) = pl.summary().source_call_id() {
+                    details::can_view_code(s, cx.session, sid).hash(&mut h);
+                }
+            }
+            CallData::Values { input, metadata } => {
+                1u8.hash(&mut h);
+                fingerprint(input, &mut h);
+                if c.name == "execute" {
+                    let (_, shown) = execute::shown_calls(s, c.id);
+                    fingerprint_execute_metadata(metadata, c, shown, flat, &mut h);
+                } else {
+                    fingerprint(metadata, &mut h);
+                    if flatten && let Some(sid) = metadata["sourceCallID"].as_str() {
+                        details::can_view_code(s, cx.session, sid).hash(&mut h);
+                    }
+                }
             }
         }
         // The output the host read from the call's shell (`console::follow`). Include
@@ -347,9 +459,9 @@ fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_c
 /// Fingerprints an `execute` call's `metadata`, deeply hashing only the last `shown` valid
 /// `toolCalls` entries (those with string `tool`) that `execute::execute` renders while
 /// tracking total valid count (and hidden error positions when non-flat or errored).
-fn fingerprint_execute_metadata(c: &Call, shown: usize, flat: bool, h: &mut impl Hasher) {
-    let Some(o) = c.metadata.as_object() else {
-        fingerprint(c.metadata, h);
+fn fingerprint_execute_metadata(metadata: &Value, c: &Call, shown: usize, flat: bool, h: &mut impl Hasher) {
+    let Some(o) = metadata.as_object() else {
+        fingerprint(metadata, h);
         return;
     };
     (5u8, o.len()).hash(h);
@@ -494,7 +606,7 @@ pub fn trigger<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, t
     if let Some((label, danger)) = t.tag {
         words = words.child(crate::activity::tag(p, &label, danger));
     }
-    if let Some(badge) = codemode::repeat_badge(p, crate::turns::codemode::repeat_count_of(c.metadata)) {
+    if let Some(badge) = codemode::repeat_badge(p, c.repeat_count()) {
         words = words.child(badge);
     }
     let mut button = row().key(id.clone()).h(28.0).gap(if t.compact { 6.0 } else { 0.0 }).center_y().shrink().min_w(0.0).frame_motion(INSTANT).child(words);
@@ -539,14 +651,18 @@ pub(super) fn source_execute_code_action<S: TimelineHost>(s: &S, p: &Pal, sessio
     if !s.flatten_code_mode() {
         return None;
     }
-    let script_error = c.name == "execute" && c.metadata["scriptError"].as_bool() == Some(true);
-    if c.name == "execute" && !script_error {
+    if c.name == "execute" && !c.is_script_error() {
         return None;
     }
-    if c.metadata["fromExecute"].as_bool() != Some(true) {
-        return None;
-    }
-    let source_id = c.metadata["sourceCallID"].as_str()?;
+    let source_id = match c.summary() {
+        Some(sum) => sum.source_call_id()?,
+        None => {
+            if c.metadata()["fromExecute"].as_bool() != Some(true) {
+                return None;
+            }
+            c.metadata()["sourceCallID"].as_str()?
+        }
+    };
     let viewable = details::can_view_code(s, session, source_id);
     viewable.then(|| execute::view_code_button::<S>(p, session, source_id).ml(4.0))
 }
@@ -579,7 +695,10 @@ pub fn disclosure<S: TimelineHost>(s: &S, line: El, d: Display, content: impl Fn
 
 /// The call's text result: what it streams while running, else what it returned.
 pub fn output<'a>(c: &Call<'a>) -> &'a str {
-    model::tool_output(c.status, c.metadata).unwrap_or("")
+    match c.data {
+        CallData::Payload(p) => p.output(c.status).unwrap_or(""),
+        CallData::Values { metadata, .. } => model::tool_output(c.status, metadata).unwrap_or(""),
+    }
 }
 
 /// A string field of a call's input.

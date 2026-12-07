@@ -120,7 +120,7 @@ pub fn group<S: TimelineHost>(
         });
     // A card of files or an expanded thought in the group holds headers that stick under this one
     // (Desktop's `--sticky-accordion-top`, `message-part.css:1330-1332`, `opencode#65246`).
-    let files = steps.iter().any(|st| file_tool(st) || matches!(st, Step::Change { file, .. } if crate::tools::script::is_card(file)));
+    let files = steps.iter().any(|st| file_tool(st) || matches!(st, Step::Change { file, .. } if file.is_card()));
     let open_thought = (open || shutting) && has_open_thought(s, steps);
     if open || shutting {
         trigger = trigger.fill(p.bg_base).sticky_top(crate::style::sticky_top());
@@ -483,7 +483,7 @@ fn step_item<S: TimelineHost>(
         }
         st if st.tool_ref().is_some() => {
             let Some(t) = st.tool_ref() else { return col() };
-            let c = crate::tools::Call { id: t.id, name: t.name, status: t.status, input: t.input, metadata: t.metadata };
+            let c = crate::tools::Call::from_payload(t.id, t.name, t.status, t.payload);
             let after_changes = after_ids.contains(t.id);
             col().key(format!("step-{}", t.id)).w_full().child(crate::tools::view_with(s, p, cx, &c, after_changes))
         }

@@ -10,7 +10,10 @@
 
 use std::sync::Arc;
 
+mod raw;
+
 use serde_json::{Map, Value};
+pub(super) use raw::decode_value;
 
 use super::{Assistant, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice, NoticeKind, Outcome, Part, Retry, StepError, Tokens, ToolStatus};
 use crate::mention::{MentionKind, UserMention};
@@ -161,10 +164,10 @@ fn read(bytes: &[u8], extras: Extras) -> Option<Vec<Message>> {
     (r.at == bytes.len()).then_some(out)
 }
 
-struct W(Vec<u8>);
+pub(super) struct W(pub(super) Vec<u8>);
 
 impl W {
-    fn n(&mut self, mut v: usize) {
+    pub(super) fn n(&mut self, mut v: usize) {
         loop {
             let byte = (v & 0x7f) as u8;
             v >>= 7;
@@ -175,16 +178,16 @@ impl W {
             self.0.push(byte | 0x80);
         }
     }
-    fn i(&mut self, v: i64) {
+    pub(super) fn i(&mut self, v: i64) {
         self.n(((v << 1) ^ (v >> 63)) as usize);
     }
-    fn b(&mut self, v: bool) {
+    pub(super) fn b(&mut self, v: bool) {
         self.0.push(u8::from(v));
     }
-    fn f(&mut self, v: f64) {
+    pub(super) fn f(&mut self, v: f64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn s(&mut self, v: &str) {
+    pub(super) fn s(&mut self, v: &str) {
         self.bytes(v.as_bytes());
     }
     fn bytes(&mut self, v: &[u8]) {
@@ -205,18 +208,18 @@ impl W {
     }
 }
 
-struct R<'a> {
-    b: &'a [u8],
-    at: usize,
+pub(super) struct R<'a> {
+    pub(super) b: &'a [u8],
+    pub(super) at: usize,
 }
 
 impl<'a> R<'a> {
-    fn u8(&mut self) -> Option<u8> {
+    pub(super) fn u8(&mut self) -> Option<u8> {
         let v = *self.b.get(self.at)?;
         self.at += 1;
         Some(v)
     }
-    fn n(&mut self) -> Option<usize> {
+    pub(super) fn n(&mut self) -> Option<usize> {
         let mut v = 0usize;
         for shift in (0..64).step_by(7) {
             let byte = self.u8()?;
@@ -227,19 +230,19 @@ impl<'a> R<'a> {
         }
         None
     }
-    fn i(&mut self) -> Option<i64> {
+    pub(super) fn i(&mut self) -> Option<i64> {
         let v = self.n()? as u64;
         Some(((v >> 1) as i64) ^ -((v & 1) as i64))
     }
     fn b(&mut self) -> Option<bool> {
         Some(self.u8()? != 0)
     }
-    fn f(&mut self) -> Option<f64> {
+    pub(super) fn f(&mut self) -> Option<f64> {
         let v = self.b.get(self.at..self.at + 8)?;
         self.at += 8;
         Some(f64::from_le_bytes(v.try_into().ok()?))
     }
-    fn raw(&mut self) -> Option<&'a [u8]> {
+    pub(super) fn raw(&mut self) -> Option<&'a [u8]> {
         let n = self.n()?;
         let v = self.b.get(self.at..self.at.checked_add(n)?)?;
         self.at += n;
@@ -515,7 +518,7 @@ fn part(w: &mut W, p: &Part) {
             w.i(*started);
             w.oi(*completed);
         }
-        Part::Tool { id, name, status, title, input, files: f, metadata } => {
+        Part::Tool { id, name, status, title, files: f, payload } => {
             w.0.push(2);
             w.s(id);
             w.s(name);
@@ -526,9 +529,9 @@ fn part(w: &mut W, p: &Part) {
                 ToolStatus::Error => 3,
             });
             w.s(title);
-            value(w, input);
+            raw::write_tool_input(w, payload);
             files(w, f);
-            value(w, metadata);
+            raw::write_tool_metadata(w, payload);
         }
     }
 }
@@ -537,20 +540,21 @@ fn read_part(r: &mut R<'_>) -> Option<Part> {
     Some(match r.u8()? {
         0 => Part::Text { text: r.s()? },
         1 => Part::Reasoning { text: r.s()?, started: r.i()?, completed: r.oi()? },
-        2 => Part::Tool {
-            id: r.s()?,
-            name: r.s()?,
-            status: match r.u8()? {
+        2 => {
+            let id = r.s()?;
+            let name = r.s()?;
+            let status = match r.u8()? {
                 0 => ToolStatus::Pending,
                 1 => ToolStatus::Running,
                 2 => ToolStatus::Completed,
                 _ => ToolStatus::Error,
-            },
-            title: r.s()?,
-            input: read_value(r, 0)?,
-            files: read_files(r)?,
-            metadata: read_value(r, 0)?,
-        },
+            };
+            let title = r.s()?;
+            let (in_scan, in_bytes) = raw::read_binary_input(r, &name)?;
+            let files = read_files(r)?;
+            let payload = raw::read_binary_metadata(r, in_scan, in_bytes)?;
+            Part::Tool { id, name, status, title, files, payload }
+        }
         _ => return None,
     })
 }
@@ -669,7 +673,7 @@ fn read_notice(r: &mut R<'_>) -> Option<Notice> {
 }
 
 /// A tool's input or state as a tagged tree (no text to parse back).
-fn value(w: &mut W, v: &Value) {
+pub(super) fn value(w: &mut W, v: &Value) {
     match v {
         Value::Null => w.0.push(0),
         Value::Bool(b) => w.0.push(if *b { 2 } else { 1 }),
@@ -706,7 +710,7 @@ fn value(w: &mut W, v: &Value) {
     }
 }
 
-fn read_value(r: &mut R<'_>, depth: usize) -> Option<Value> {
+pub(super) fn read_value(r: &mut R<'_>, depth: usize) -> Option<Value> {
     if depth > 128 {
         return None;
     }

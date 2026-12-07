@@ -224,12 +224,12 @@ fn patch_text_anchor(text: &str, path: &str) -> Option<Anchor> {
 /// to open: a press on the row itself folds the step open inline, as Desktop's does. An edit,
 /// write or patch shows in a card of file rows, which take none, as Desktop's don't.
 pub fn action(s: &App, p: &Pal, session: &str, call: &session_view::tools::Call) -> Option<El> {
-    let directory = s.session(session).map(|i| i.directory.as_str()).unwrap_or("");
-    let (id, name, status, input, metadata) = (call.id, call.name, call.status, call.input, call.metadata);
-    if matches!(name, "edit" | "multiedit" | "write" | "patch" | "apply_patch") {
+    let (id, name, status) = (call.id, call.name, call.status);
+    if name != "read" || *status != ToolStatus::Completed {
         return None;
     }
-    let t = target(name, status, input, metadata, directory)?;
+    let directory = s.session(session).map(|i| i.directory.as_str()).unwrap_or("");
+    let t = target(name, status, call.input(), &Value::Null, directory)?;
     let step = id.to_owned();
     let ink = if s.tool_step_showing(id) { p.text } else { p.icon_muted };
     Some(rune::row()
@@ -268,7 +268,7 @@ impl App {
         let directory = self.session(sid).map(|i| i.directory.as_str()).unwrap_or("");
         self.transcripts.get(sid)?.messages.iter().find_map(|m| match m {
             opencode_kit::model::Message::Assistant(a) => a.parts.iter().find_map(|p| match p {
-                opencode_kit::model::Part::Tool { id: i, name, status, input, metadata, .. } if i == id => target(name, status, input, metadata, directory),
+                opencode_kit::model::Part::Tool { id: i, name, status, payload, .. } if i == id => target(name, status, payload.input(), payload.metadata(), directory),
                 _ => None,
             }),
             _ => None,

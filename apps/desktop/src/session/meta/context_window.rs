@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 use rune::time::Instant;
 
-use serde_json::Value;
+use opencode_kit::model::{MessageStub, MessageStubKind};
 
 use crate::App;
 
@@ -52,17 +52,20 @@ pub(crate) fn oldest_position(stubs: &[Stub]) -> Option<(i64, String)> {
         .map(|s| (s.created, s.id.clone()))
 }
 
-/// A page's messages as stubs, in the page's order.
-pub fn stubs(page: &Value) -> Vec<Stub> {
-    page["data"].as_array().into_iter().flatten().map(|m| Stub {
-        id: m["id"].as_str().unwrap_or("").to_owned(),
-        kind: match m["type"].as_str() {
-            Some("assistant") => Kind::Assistant,
-            Some("user" | "shell") => Kind::Prompt,
-            _ => Kind::Other,
-        },
-        created: m["time"]["created"].as_i64().unwrap_or(0),
-    }).collect()
+/// A page's wire message stubs converted into window stubs, in the page's order.
+pub fn stubs_from_wire(stubs: &[MessageStub]) -> Vec<Stub> {
+    stubs
+        .iter()
+        .map(|m| Stub {
+            id: m.id.clone(),
+            kind: match m.kind {
+                MessageStubKind::Assistant => Kind::Assistant,
+                MessageStubKind::Prompt => Kind::Prompt,
+                MessageStubKind::Other => Kind::Other,
+            },
+            created: m.created,
+        })
+        .collect()
 }
 
 /// Desktop's window of one session.

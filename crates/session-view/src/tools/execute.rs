@@ -3,7 +3,7 @@
 //! shared helpers for `ScriptTool` (`tools/codemode.rs`), `ExecuteDetails` (`tools/details.rs`),
 //! and script change output rows (`tools/script.rs`).
 
-use opencode_kit::model::ToolStatus;
+use opencode_kit::model::{ToolPayload, ToolStatus};
 use rune::{El, Tx, col, el, icon, row, text};
 use serde_json::Value;
 
@@ -19,13 +19,7 @@ use crate::style::{INSTANT, TOOL_CODE, UI, readable};
 /// = `(20 - 16) / 2 = 2 pt` (`timeline-next.css:74-77`, `opencode#67434`).
 const LINE_TRIM: f32 = 2.0;
 
-/// Borrowed counterpart of [`script_output_text`]: skips allocating when output has no ANSI
-/// escapes or `\r` line endings, avoiding multi-megabyte transient copies for collapsed rows.
-fn script_output_cow<'a>(c: &Call<'a>) -> std::borrow::Cow<'a, str> {
-    if has_error(c) {
-        return std::borrow::Cow::Borrowed("");
-    }
-    let raw = output(c);
+fn clean_script_output_cow(raw: &str) -> std::borrow::Cow<'_, str> {
     if raw.trim().is_empty() {
         return std::borrow::Cow::Borrowed("");
     }
@@ -47,6 +41,20 @@ fn script_output_cow<'a>(c: &Call<'a>) -> std::borrow::Cow<'a, str> {
     }
 }
 
+fn script_output_cow<'a>(c: &Call<'a>) -> std::borrow::Cow<'a, str> {
+    if has_error(c) {
+        return std::borrow::Cow::Borrowed("");
+    }
+    clean_script_output_cow(output(c))
+}
+
+pub fn script_output_text_payload(status: &ToolStatus, payload: &ToolPayload) -> String {
+    if *status == ToolStatus::Error || payload.summary().meta_error == Some(true) {
+        return String::new();
+    }
+    clean_script_output_cow(payload.output(status).unwrap_or("")).into_owned()
+}
+
 /// What a script returned, shown as its Output row (`scriptOutputText`, `tool-renderer.tsx:1071`).
 /// A failure shows on its failing row instead.
 pub fn script_output_text(c: &Call) -> String {
@@ -55,7 +63,10 @@ pub fn script_output_text(c: &Call) -> String {
 
 /// Whether a flat `execute` block under `full_codemode` renders rows below its title line.
 pub(super) fn shows_flat_body(c: &Call, after_changes: bool) -> bool {
-    let any_calls = c.metadata["toolCalls"].as_array().is_some_and(|a| a.iter().any(|v| v["tool"].is_string()));
+    let any_calls = match c.summary() {
+        Some(sum) => sum.execute.as_deref().is_some_and(|e| e.has_any_tool_str),
+        None => c.metadata()["toolCalls"].as_array().is_some_and(|a| a.iter().any(|v| v["tool"].is_string())),
+    };
     let has_err = has_error(c);
     let has_out = !has_err && !after_changes && !script_output_cow(c).is_empty();
     any_calls || has_err || has_out
@@ -66,7 +77,7 @@ pub(super) fn shows_flat_body(c: &Call, after_changes: bool) -> bool {
 /// title locked open over flush-left calls in the UI sans face, with `Output` moving after the
 /// script's file changes when `after_changes` is true.
 pub fn execute<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_changes: bool) -> El {
-    let raw_calls = c.metadata["toolCalls"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let raw_calls = c.metadata()["toolCalls"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let any_calls = raw_calls.iter().any(|v| v["tool"].is_string());
     let error = error(c);
     let out = if error.is_some() || after_changes { std::borrow::Cow::Borrowed("") } else { script_output_cow(c) };
@@ -75,8 +86,8 @@ pub fn execute<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_changes
     let mut d = Display::of(s, cx, c, opens);
     d.fold = if opens { Fold::Expanded } else { Fold::Collapsed };
     let t = Trigger { title: opencode_i18n::t!("ui.tool.execute").into(), compact: true, ..Default::default() };
-    let code = field(c.input, "code").map(str::trim_end).filter(|code| !code.is_empty());
-    let view_code = code.filter(|_| *c.status != ToolStatus::Pending).map(|_| view_code_button::<S>(p, cx.session, c.id).ml(4.0));
+    let has_code = c.summary().map_or_else(|| field(c.input(), "code").is_some_and(|x| !x.trim_end().is_empty()), |sum| sum.has_code);
+    let view_code = (has_code && *c.status != ToolStatus::Pending).then(|| view_code_button::<S>(p, cx.session, c.id).ml(4.0));
     let line = trigger(s, p, cx, c, d, t, Press::None, view_code);
     let root = col().w_full().hover_group_focus().hover_motion(INSTANT, INSTANT).child(line);
     if !opens {
@@ -124,7 +135,11 @@ pub fn shown_calls<S: TimelineHost>(s: &S, id: &str) -> (usize, usize) {
 
 /// Whether an `execute` call failed, without allocating or stripping ANSI.
 pub fn has_error(c: &Call) -> bool {
-    *c.status == ToolStatus::Error || c.metadata["error"] == Value::Bool(true)
+    *c.status == ToolStatus::Error
+        || match c.summary() {
+            Some(sum) => sum.meta_error == Some(true),
+            None => c.metadata()["error"] == Value::Bool(true),
+        }
 }
 
 fn calls_key(id: &str) -> String {
@@ -155,9 +170,8 @@ fn more_button<S: TimelineHost>(p: &Pal, id: &str, press: usize, hidden: usize) 
 
 /// A runtime failure's message, without its "Error:" prefix; "Failed" when it says nothing.
 pub fn error(c: &Call) -> Option<String> {
-    let failed = *c.status == ToolStatus::Error || c.metadata["error"] == Value::Bool(true);
-    failed.then(|| {
-        let raw = opencode_kit::model::tool_error(c.metadata).filter(|e| !e.is_empty() && *c.status == ToolStatus::Error).unwrap_or(output(c));
+    has_error(c).then(|| {
+        let raw = c.error_str().filter(|e| !e.is_empty() && *c.status == ToolStatus::Error).unwrap_or(output(c));
         let text = strip_ansi(raw);
         let text = text.trim_start().strip_prefix("Error:").unwrap_or(&text).trim().to_owned();
         if text.is_empty() { opencode_i18n::t!("ui.toolErrorCard.failed").to_owned() } else { text }

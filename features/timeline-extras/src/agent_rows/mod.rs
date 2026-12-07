@@ -185,8 +185,32 @@ pub fn step_of(name: &str, input: &Value) -> String {
         "skill" => get("name"),
         _ => None,
     };
+    format_step_target(name, target.as_deref())
+}
+
+pub fn step_of_summary(name: &str, sum: &opencode_kit::model::ToolSummary) -> String {
+    let base;
+    let target = match name {
+        "shell" | "bash" => sum.description().or_else(|| sum.command()),
+        "read" | "write" | "edit" => match sum.raw_file_or_path() {
+            Some(p) => {
+                base = opencode_kit::path::basename(p).to_owned();
+                Some(base.as_str())
+            }
+            None => None,
+        },
+        "grep" | "glob" => sum.pattern(),
+        "task" | "subagent" => sum.description(),
+        "webfetch" => sum.url(),
+        "skill" => sum.input_name(),
+        _ => None,
+    };
+    format_step_target(name, target)
+}
+
+fn format_step_target(name: &str, target: Option<&str>) -> String {
     let verb = session_view::turns::tool_title(name);
-    match target.map(|t| t.lines().next().unwrap_or("").trim().to_owned()).filter(|t| !t.is_empty()) {
+    match target.map(|t| t.lines().next().unwrap_or("").trim()).filter(|t| !t.is_empty()) {
         Some(t) => format!("{verb} {t}"),
         None => verb.to_owned(),
     }
@@ -377,7 +401,7 @@ pub(crate) fn steps_in(host: &dyn AgentRowsHost, child: &str, from: Option<i64>,
 fn last_tool(host: &dyn AgentRowsHost, child: &str, from: Option<i64>) -> Option<String> {
     steps_of(host, child, from, None).find_map(|a| {
         a.parts.iter().rev().find_map(|p| match p {
-            Part::Tool { name, input, .. } => Some(step_of(name, input)),
+            Part::Tool { name, payload, .. } => Some(step_of_summary(name, payload.summary())),
             _ => None,
         })
     })

@@ -18,7 +18,10 @@ pub const MAX_H: f32 = 240.0;
 /// runs, its output streaming in.
 pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let d = Display::of(s, cx, c, true);
-    let command = field(c.input, "command").or_else(|| field(c.metadata, "command")).unwrap_or("");
+    let command = match c.summary() {
+        Some(sum) => sum.command().filter(|s| !s.is_empty()).or_else(|| sum.meta_command()).unwrap_or(""),
+        None => field(c.input(), "command").or_else(|| field(c.metadata(), "command")).unwrap_or(""),
+    };
     let out = current_output(s, c);
     // While open the command shows in the console, so the trigger drops it.
     let writing = command.is_empty() && d.phase == Phase::Pending;
@@ -31,7 +34,11 @@ pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     if let Excerpt::Ends {first, last, bytes} = Excerpt::new(out) {
         // Size and the recovery action are useful even while shut. Opening this card changes
         // only its two actual excerpts, never mounts another scrolling console or its chrome.
-        let partial = c.metadata["truncated"].as_bool()==Some(true) || d.phase!=Phase::Completed;
+        let truncated = match c.summary() {
+            Some(sum) => sum.truncated,
+            None => c.metadata()["truncated"].as_bool() == Some(true),
+        };
+        let partial = truncated || d.phase != Phase::Completed;
         let measure = format!("{}{} B", if partial { "≥ " } else { "" }, opencode_i18n::integer(bytes as i64));
         let label = opencode_i18n::t!("rune.scale.tooLarge", size = measure);
         let save = if partial {format!("{} · {}",opencode_i18n::t!("ui.message.copy"),opencode_i18n::t!("plugin.file.view.preview"))} else {opencode_i18n::t!("rune.scale.save").into()};
@@ -61,8 +68,23 @@ pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
 /// How a command ended, where it did not succeed (`shellOutcome`): stopped, timed out, or the
 /// exit code.
 fn outcome(c: &Call) -> Option<(String, bool)> {
-    let m = c.metadata;
-    if m["interrupted"] == true || m["status"] == "killed" || crate::activity::rules::stopped(c.status, m) {
+    if c.is_stopped() {
+        return Some((opencode_i18n::t!("ui.timeline.shell.stopped").to_owned(), false));
+    }
+    if let Some(sum) = c.summary() {
+        if sum.interrupted || sum.meta_status() == Some("killed") {
+            return Some((opencode_i18n::t!("ui.timeline.shell.stopped").to_owned(), false));
+        }
+        if sum.timeout || sum.meta_status() == Some("timeout") {
+            return Some((opencode_i18n::t!("ui.timeline.shell.timedOut").to_owned(), true));
+        }
+        return sum
+            .exit
+            .filter(|e| *e != 0)
+            .map(|e| (opencode_i18n::t!("ui.timeline.shell.exit", code = e), true));
+    }
+    let m = c.metadata();
+    if m["interrupted"] == true || m["status"] == "killed" {
         return Some((opencode_i18n::t!("ui.timeline.shell.stopped").to_owned(), false));
     }
     if m["timeout"] == true || m["status"] == "timeout" {
@@ -77,8 +99,11 @@ fn outcome(c: &Call) -> Option<(String, bool)> {
 /// nothing; one running, or whose shell the server still lists as running (`running`), polls;
 /// any other reads once. None for a call with no shell.
 pub fn follow<'a>(c: &Call<'a>, running: impl Fn(&str) -> bool) -> Option<(&'a str, bool)> {
-    let id = field(c.metadata, "shellID")?;
-    let saved = c.metadata["status"].as_str().is_some_and(|s| matches!(s, "completed" | "exited" | "timeout" | "killed"));
+    let (id, st) = match c.summary() {
+        Some(sum) => (sum.shell_id().filter(|s| !s.is_empty())?, sum.meta_status()),
+        None => (field(c.metadata(), "shellID")?, c.metadata()["status"].as_str()),
+    };
+    let saved = st.is_some_and(|s| matches!(s, "completed" | "exited" | "timeout" | "killed"));
     if saved || *c.status == opencode_kit::model::ToolStatus::Pending {
         return None;
     }
@@ -159,8 +184,8 @@ pub fn with_call<S: TimelineHost, R>(s: &S, session: &str, id: &str, f: impl FnO
         for m in &t.messages {
             let a = match m { Message::Assistant(a) => a, Message::Note { step, .. } => step, _ => continue };
             for part in &a.parts {
-                if let Part::Tool { id: key, name, status, input, metadata, .. } = part && key == id {
-                    return Some(f(Call { id: key, name, status, input, metadata }));
+                if let Part::Tool { id: key, name, status, payload, .. } = part && key == id {
+                    return Some(f(Call::from_payload(key, name, status, payload)));
                 }
             }
         }
@@ -242,7 +267,7 @@ fn section<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, part: Part,
             let copy_key = copy_key.clone();
             move |s: &mut S, tx: &mut Tx| {
                 let copied = with_call(s, &session, &id, |c| match field_name {
-                    "command" => field(c.input, "command").or_else(|| field(c.metadata, "command")).unwrap_or("").to_owned(),
+                    "command" => field(c.input(), "command").or_else(|| field(c.metadata(), "command")).unwrap_or("").to_owned(),
                     _ => super::plain::clean(current_output(s, &c)).into_owned(),
                 });
                 if let Some(copied) = copied { tx.copy(copied); crate::copied::mark_copied(s, copy_key.clone(), tx); }

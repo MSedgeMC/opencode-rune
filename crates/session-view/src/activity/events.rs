@@ -39,9 +39,54 @@ fn text(v: &Value) -> Option<String> {
     v.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-/// What a subagent or background shell call says happened (`toolEvent`). A call still being
-/// written has nothing to count yet. `title`, the call's own title, stands in for a subagent's
-/// task where its input names none.
+/// What a subagent or background shell call says happened (`toolEvent`), without expanding raw
+/// JSON payloads into `serde_json::Value`.
+pub fn tool_event_summary(
+    name: &str,
+    title: &str,
+    status: &ToolStatus,
+    summary: &opencode_kit::model::ToolSummary,
+) -> Option<Event> {
+    let kind = if super::rules::current_name(name) == "shell" { Kind::Shell } else { Kind::Subagent };
+    if *status == ToolStatus::Pending {
+        return None;
+    }
+    let subagent = kind == Kind::Subagent;
+    let follow_up = subagent && summary.input_session_id().is_some();
+    let non_empty = |s: Option<&str>| s.filter(|x| !x.is_empty()).map(str::to_owned);
+    let item = |verb, failed| Event {
+        verb,
+        kind,
+        failed,
+        title: non_empty(if subagent { summary.description() } else { summary.command() })
+            .or_else(|| (subagent && !title.is_empty()).then(|| title.to_owned())),
+        agent: if subagent { summary.agent_non_empty().map(str::to_owned) } else { None },
+        session: if subagent { summary.subagent_session().map(str::to_owned) } else { None },
+        shell: if subagent { None } else { non_empty(summary.shell_id()) },
+        count: summary.repeat_count,
+    };
+    if *status == ToolStatus::Running {
+        return Some(item(if follow_up { Verb::Updated } else { Verb::Started }, false));
+    }
+    let background = if subagent {
+        summary.meta_status() != Some("completed")
+    } else {
+        summary.meta_status() == Some("running") || summary.input_background == Some(true)
+    };
+    let verb = if background { Verb::Started } else { Verb::Ran };
+    if *status == ToolStatus::Error {
+        if super::rules::stopped_summary(status, summary) {
+            return Some(item(Verb::Stopped, false));
+        }
+        return Some(item(verb, true));
+    }
+    if follow_up {
+        return Some(item(Verb::Updated, false));
+    }
+    Some(item(verb, false))
+}
+
+/// What a subagent or background shell call says happened (`toolEvent`).
 pub fn tool_event(name: &str, title: &str, status: &ToolStatus, input: &Value, metadata: &Value) -> Option<Event> {
     let kind = if super::rules::current_name(name) == "shell" { Kind::Shell } else { Kind::Subagent };
     if *status == ToolStatus::Pending {

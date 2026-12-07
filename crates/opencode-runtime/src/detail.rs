@@ -233,3 +233,12 @@ pub fn failed(name: &str, status: &ToolStatus, metadata: &serde_json::Value) -> 
         _ => false,
     }
 }
+
+pub fn failed_summary(name: &str, status: &ToolStatus, summary: &opencode_kit::model::ToolSummary) -> bool {
+    match (name, status) {
+        (_, ToolStatus::Error) => true,
+        ("execute", _) => summary.meta_error == Some(true) || summary.execute_has_error_call(),
+        ("shell", ToolStatus::Completed) => summary.timeout || summary.exit.is_some_and(|e| e != 0),
+        _ => false,
+    }
+}

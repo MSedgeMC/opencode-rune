@@ -37,12 +37,12 @@ pub use console_extensions::{CONSOLE_URL, ConsoleMcp, ConsoleMcpLinks, ConsoleWo
 pub use inbox::{Delivery, Inbox, InboxChange, InboxItem, NoticeEffect, NoticeEvent, NoticeState, inbox_payload, parse_inbox_item, step_notice};
 pub use job::{JobInfo, JobKind, JobKindFilter, JobListQuery, JobLoadPhase, JobStatus, JobTime, JobTracker, JobTrackerEffect, JobTrackerEvent, is_job_event, merge_job_list, parse_job, parse_job_updated, parse_jobs};
 pub use notice::{Finished, Notice, NoticeKind, Outcome, Retry, StepError, is_notice_event, parse_inbox_notice};
-pub use parse::{parse_message, parse_message_owned, parse_messages, parse_messages_owned, parse_projects, parse_session, parse_sessions};
+pub use parse::{MessageStub, MessageStubKind, WireMessagePage, parse_fixture_json, parse_message, parse_message_owned, parse_messages, parse_messages_owned, parse_messages_slice, parse_projects, parse_session, parse_sessions, parse_wire_page};
 use parse::tool_title;
 pub use pending::{Field, FieldKind, FieldOption, Pending, parse_form, parse_permission};
 pub use plugin::{PluginFeatures, PluginInfo, PluginSource, PluginState, SkillInfo, parse_plugin, parse_plugins, parse_skill, parse_skills, plugin_labels};
-pub use tool::{shell_message, tool_error, tool_error_metadata, tool_output, tool_ran};
-use tool::{keep_tool_error, keep_tool_output, keep_tool_output_owned, keep_tool_ran, replace_tool_metadata};
+pub use tool::{CODEMODE_LLM_TOOL, CODEMODE_SEARCH_TOOL, CollapsedCallSummary, ExecuteGroupFacts, ExecuteScriptCounts, ExecuteSummary, FLATTEN_THRESHOLD, FileChangeStatus, ToolFileSummary, ToolPayload, ToolSummary, current_tool_name, normalize_codemode_tool_name, normalize_execute_input_str, normalize_execute_input_value, shell_message, split_tool_namespace, tool_error, tool_error_metadata, tool_output, tool_ran};
+use tool::{keep_tool_error, keep_tool_output, keep_tool_output_owned, keep_tool_ran};
 pub use transcript::{Transcript, UNSEEN};
 pub use crate::project::{LocationInfo, ProjectMeta, add_project_sandbox, parse_location, parse_managed_worktrees, parse_project, parse_worktrees, project_git, project_meta, project_sandboxes, project_sandboxes_version, set_project_sandboxes};
 pub use crate::quote::{CommentOrigin, FileComment, NoteComment, PromptComment, Quote, set_user_comments, user_comments};
@@ -267,7 +267,7 @@ impl SessionInfo {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolStatus {
     Pending,
     Running,
@@ -283,7 +283,7 @@ pub enum Part {
     /// `metadata`: the tool's own state (a subagent call's `sessionID`).
     /// A failed call keeps its error there too: see [`tool_error`]; and when it began running:
     /// see [`tool_ran`].
-    Tool { id: String, name: String, status: ToolStatus, title: String, input: Value, files: Vec<Attachment>, metadata: Value },
+    Tool { id: String, name: String, status: ToolStatus, title: String, files: Vec<Attachment>, payload: ToolPayload },
 }
 
 /// The child session a subagent call runs in, once the call names it.

@@ -1,12 +1,17 @@
 //! Lenient JSON parsing for projects, sessions, message parts, and transcript pages.
 
+mod lenient;
+mod wire;
+
+pub use wire::{MessageStub, MessageStubKind, WireMessagePage, parse_fixture_json, parse_messages_slice, parse_wire_page};
+
 use serde_json::Value;
 
 use super::{
     Assistant, BrowserGrant, Compaction, Message, ModelRef, Part, Project, Retry, SessionInfo,
-    StepError, Tokens, ToolStatus, i, inbox, keep_tool_error, keep_tool_output, keep_tool_output_owned,
-    keep_tool_ran, model_of, notice, parse_attachments, parse_user_attachments, s, set_user_comments,
-    set_user_created, set_user_files, strings, tool,
+    StepError, Tokens, ToolPayload, ToolStatus, i, inbox, keep_tool_error, keep_tool_output,
+    keep_tool_output_owned, keep_tool_ran, model_of, notice, parse_attachments,
+    parse_user_attachments, s, set_user_comments, set_user_created, set_user_files, strings, tool,
 };
 
 pub fn parse_projects(v: &Value) -> Vec<Project> {
@@ -43,7 +48,13 @@ pub fn parse_sessions(v: &Value) -> Vec<SessionInfo> {
 
 pub(super) fn tool_title(name: &str, input: &Value) -> String {
     let get = |k: &str| input[k].as_str().map(str::to_owned);
-    let short = |p: String| if p.split(crate::path::SEPARATORS).count() > 3 { crate::path::tail(&p, 2).to_owned() } else { p };
+    let short = |p: String| {
+        if p.split(crate::path::SEPARATORS).count() > 3 {
+            crate::path::tail(&p, 2).to_owned()
+        } else {
+            p
+        }
+    };
     let t = match name {
         "shell" | "bash" => get("description").or_else(|| get("command")),
         "read" | "write" | "edit" => get("filePath").or_else(|| get("path")).map(short),
@@ -55,16 +66,24 @@ pub(super) fn tool_title(name: &str, input: &Value) -> String {
     };
     let t = t.unwrap_or_default();
     let line = t.lines().next().unwrap_or("").trim().to_owned();
-    if line.chars().count() > 120 { line.chars().take(119).collect::<String>() + "…" } else { line }
+    if line.chars().count() > 120 {
+        line.chars().take(119).collect::<String>() + "…"
+    } else {
+        line
+    }
 }
 
-fn tool_status(v: &Value) -> ToolStatus {
-    match v.as_str().unwrap_or("") {
+pub(super) fn tool_status_str(s: &str) -> ToolStatus {
+    match s {
         "completed" => ToolStatus::Completed,
         "error" | "failed" => ToolStatus::Error,
         "running" => ToolStatus::Running,
         _ => ToolStatus::Pending,
     }
+}
+
+fn tool_status(v: &Value) -> ToolStatus {
+    tool_status_str(v.as_str().unwrap_or(""))
 }
 
 fn parse_part(c: &Value) -> Option<Part> {
@@ -82,14 +101,15 @@ fn parse_part(c: &Value) -> Option<Part> {
             keep_tool_error(&mut metadata, &c["state"]["error"]);
             keep_tool_output(&mut metadata, &c["state"]["content"]);
             keep_tool_ran(&mut metadata, &c["time"]);
+            let title = tool_title(&name, &input);
+            let payload = ToolPayload::new(&name, input, metadata);
             Part::Tool {
                 id: s(&c["id"]),
-                title: tool_title(&name, &input),
+                title,
                 name,
                 status: tool_status(&c["state"]["status"]),
-                input,
                 files: parse_attachments(&c["state"]["content"]),
-                metadata,
+                payload,
             }
         }
         _ => return None,
@@ -153,7 +173,8 @@ pub fn parse_message(m: &Value) -> Option<Message> {
         }
         "shell" => Message::Note {
             text: format!("$ {}", s(&m["command"])),
-            failed: m["status"] == "timeout" || (m["status"] == "exited" && m["exit"].as_i64().is_some_and(|e| e != 0)),
+            failed: m["status"] == "timeout"
+                || (m["status"] == "exited" && m["exit"].as_i64().is_some_and(|e| e != 0)),
             step: Box::new(tool::shell_step(&id, m)),
             id,
         },
@@ -162,20 +183,19 @@ pub fn parse_message(m: &Value) -> Option<Message> {
     })
 }
 
-/// A user message's text as its bubble shows it (Desktop's `readPromptPresentation`): without
-/// the `Attached file:` lines and quotes it carries for the model, which show as cards over it
-/// (see `mention::user_path_attachments` and [`super::user_comments`]); the typed text when they
-/// aren't where Desktop puts them (`composer/request.ts`: the quotes before the user's words,
-/// the rest after them; everything after them before opencode#66247). False when it is the
-/// typed text, which the message's mention offsets don't index.
 fn quoted_text(id: &str, text: String, metadata: &Value) -> (String, bool) {
-    let Some((display, comments)) = crate::quote::parse_metadata(metadata) else { return (text, true) };
+    let Some((display, comments)) = crate::quote::parse_metadata(metadata) else {
+        return (text, true);
+    };
     let refs = crate::mention::path_attachments(metadata).unwrap_or_default();
     if comments.is_empty() && refs.is_empty() {
         return (text, true);
     }
     let refs: Vec<String> = refs.iter().map(|r| format!("Attached file: `{}`", r.path)).collect();
-    let typed = [false, true].into_iter().find_map(|legacy| crate::quote::typed_text(&text, &refs, &comments, legacy)).map(str::to_owned);
+    let typed = [false, true]
+        .into_iter()
+        .find_map(|legacy| crate::quote::typed_text(&text, &refs, &comments, legacy))
+        .map(str::to_owned);
     set_user_comments(id, comments);
     match typed {
         Some(typed) => (typed, true),
@@ -186,9 +206,10 @@ fn quoted_text(id: &str, text: String, metadata: &Value) -> (String, bool) {
 /// Messages in chronological order from one `desc` page.
 pub fn parse_messages(v: &Value) -> Vec<Message> {
     let mut list: Vec<&Value> = v["data"].as_array().into_iter().flatten().collect();
-    // By `time.created`, then id. A steered prompt keeps the id it was sent with but takes its
-    // delivery time, so it sorts after the work it waited behind, as the server orders it.
-    list.sort_by(|a, b| (i(&a["time"]["created"]), a["id"].as_str()).cmp(&(i(&b["time"]["created"]), b["id"].as_str())));
+    list.sort_by(|a, b| {
+        (i(&a["time"]["created"]), a["id"].as_str())
+            .cmp(&(i(&b["time"]["created"]), b["id"].as_str()))
+    });
     list.into_iter().filter_map(parse_message).collect()
 }
 
@@ -238,15 +259,14 @@ fn parse_part_owned(mut c: Value) -> Option<Part> {
             }
             keep_tool_ran(&mut metadata, &c["time"]);
             let title = tool_title(&name, &input);
-            Part::Tool { id, title, name, status, input, files, metadata }
+            let payload = ToolPayload::new(&name, input, metadata);
+            Part::Tool { id, title, name, status, files, payload }
         }
         _ => return None,
     })
 }
 
-/// Owned variant of [`parse_message`]: moves text, tool `input`, `metadata`, and single-item
-/// tool output strings directly out of `m` instead of deep-cloning every JSON tree while `m` is
-/// still live.
+/// Owned variant of [`parse_message`].
 pub fn parse_message_owned(mut m: Value) -> Option<Message> {
     let ty = m["type"].as_str()?;
     Some(match ty {
@@ -288,7 +308,11 @@ pub fn parse_message_owned(mut m: Value) -> Option<Message> {
                 _ => None,
             };
             let changed = take_strings(m.get_mut("snapshot").and_then(|sn| sn.get_mut("files")));
-            let raw_content = m.get_mut("content").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
+            let raw_content = m
+                .get_mut("content")
+                .and_then(Value::as_array_mut)
+                .map(std::mem::take)
+                .unwrap_or_default();
             let mut parts = Vec::with_capacity(raw_content.len());
             let mut text_phases = Vec::new();
             for c in raw_content {
@@ -302,21 +326,35 @@ pub fn parse_message_owned(mut m: Value) -> Option<Message> {
             }
             text_phases.shrink_to_fit();
             Message::Assistant(Assistant {
-                id, completed, parts: parts.into(), text_phases, cost, tokens, error, failure,
-                retry, created, first_token, streamed, model, agent, changed,
+                id,
+                completed,
+                parts: parts.into(),
+                text_phases,
+                cost,
+                tokens,
+                error,
+                failure,
+                retry,
+                created,
+                first_token,
+                streamed,
+                model,
+                agent,
+                changed,
             })
         }
         _ => return parse_message(&m),
     })
 }
 
-/// Owned variant of [`parse_messages`]: moves each message's strings and JSON trees out by
-/// ownership and drops the remaining wrapper immediately so large tool payloads and inline
-/// screenshots aren't held twice in RAM.
+/// Owned variant of [`parse_messages`].
 pub fn parse_messages_owned(mut v: Value) -> Vec<Message> {
     let mut list = v.get_mut("data").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
     drop(v);
-    list.sort_by(|a, b| (i(&a["time"]["created"]), a["id"].as_str()).cmp(&(i(&b["time"]["created"]), b["id"].as_str())));
+    list.sort_by(|a, b| {
+        (i(&a["time"]["created"]), a["id"].as_str())
+            .cmp(&(i(&b["time"]["created"]), b["id"].as_str()))
+    });
     let mut out: Vec<Message> = list.into_iter().filter_map(parse_message_owned).collect();
     out.shrink_to_fit();
     out
