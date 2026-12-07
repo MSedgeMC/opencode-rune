@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::{
     Assistant, Compaction, CompactionStatus, Message, Part, Retry, StepError, Tokens, ToolPayload, ToolStatus,
-    compaction, model_of, notice, parse_attachments, s, set_user_created, strings, tool, tool_title,
+    compaction, model_of, notice, parse_attachments, s, set_user_created, strings, tool,
 };
 
 /// In a dropped stream's gapped steps (`Transcript::apply_caught`): a step not known yet when it
@@ -545,9 +545,8 @@ impl Transcript {
                             a.parts.update(pi, |part| {
                                 if let Part::Tool { name, status, title, payload, .. } = part {
                                     *status = ToolStatus::Running;
-                                    *title = tool_title(name, &input);
                                     // `packages/client/src/solid/data.ts:1254-1261`: record when the tool began running.
-                                    payload.set_called(name, input, now);
+                                    *title = payload.set_called(name, input, now);
                                 }
                             });
                         }
@@ -559,8 +558,8 @@ impl Transcript {
                         } else {
                             Value::Null
                         };
-                        let title = tool_title(&name, &input);
                         let payload = ToolPayload::new(&name, input, metadata);
+                        let title = payload.title(&name);
                         a.push_part(Part::Tool {
                             id,
                             title,
@@ -580,12 +579,12 @@ impl Transcript {
                     // Progress counts only while the call runs, as the official reducer takes it:
                     // a late report never rewrites a finished call (a completed script reading
                     // as backgrounded).
-                    if let Part::Tool { id: tid, name, payload, status, .. } = p
+                    if let Part::Tool { id: tid, payload, status, .. } = p
                         && *tid == id
                         && *status == ToolStatus::Running
                         && d["metadata"].is_object()
                     {
-                        payload.replace_metadata(name, &d["metadata"]);
+                        payload.replace_metadata(&d["metadata"]);
                         return true;
                     }
                     false
@@ -596,12 +595,11 @@ impl Transcript {
                 let (msg_at, a) = self.assistant_at(&mid)?;
                 let id = s(&d["id"]);
                 a.parts.update_each(|_, p| {
-                    if let Part::Tool { id: tid, name, status, files, payload, .. } = p
+                    if let Part::Tool { id: tid, status, files, payload, .. } = p
                         && *tid == id
                     {
                         *status = if ty == "session.tool.success" { ToolStatus::Completed } else { ToolStatus::Error };
                         payload.finish_call(
-                            name,
                             d["metadata"].is_object().then_some(&d["metadata"]),
                             (ty == "session.tool.failed").then_some(&d["error"]),
                             &d["content"],

@@ -29,7 +29,7 @@ pub(crate) mod plain;
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 
-use opencode_kit::model::{self, ToolPayload, ToolStatus, ToolSummary};
+use opencode_kit::model::{ToolPayload, ToolStatus, ToolSummary};
 use rune::{El, col, el, row, text};
 use serde_json::Value;
 
@@ -57,102 +57,64 @@ pub(crate) fn raw_output<S: TimelineHost>(s: &S, session: &str, id: &str) -> Opt
 /// three.
 pub const TEXT_CONTEXT: u32 = 4;
 
-/// Backing data of a [`Call`]: either a lazy [`ToolPayload`] (expanding `OnceLock<Value>` only on
-/// explicit `.input()` / `.metadata()` access) or borrowed `(&Value, &Value)` references.
-#[derive(Clone, Copy)]
-pub enum CallData<'a> {
-    Payload(&'a ToolPayload),
-    Values { input: &'a Value, metadata: &'a Value },
-}
-
 /// A tool call, as its part has it.
 #[derive(Clone, Copy)]
 pub struct Call<'a> {
     pub id: &'a str,
     pub name: &'a str,
     pub status: &'a ToolStatus,
-    pub data: CallData<'a>,
+    pub payload: &'a ToolPayload,
 }
 
 impl<'a> Call<'a> {
     #[inline]
     pub fn from_payload(id: &'a str, name: &'a str, status: &'a ToolStatus, payload: &'a ToolPayload) -> Self {
-        Self { id, name, status, data: CallData::Payload(payload) }
+        Self { id, name, status, payload }
     }
 
     #[inline]
-    pub fn from_values(id: &'a str, name: &'a str, status: &'a ToolStatus, input: &'a Value, metadata: &'a Value) -> Self {
-        Self { id, name, status, data: CallData::Values { input, metadata } }
+    pub fn payload(&self) -> &'a ToolPayload {
+        self.payload
     }
 
     #[inline]
-    pub fn payload(&self) -> Option<&'a ToolPayload> {
-        match self.data {
-            CallData::Payload(p) => Some(p),
-            CallData::Values { .. } => None,
-        }
+    pub fn summary(&self) -> &'a ToolSummary {
+        self.payload.summary()
     }
 
     #[inline]
-    pub fn summary(&self) -> Option<&'a ToolSummary> {
-        self.payload().map(ToolPayload::summary)
+    pub fn input(&self) -> Value {
+        self.payload.input()
     }
 
     #[inline]
-    pub fn input(&self) -> &'a Value {
-        match self.data {
-            CallData::Payload(p) => p.input(),
-            CallData::Values { input, .. } => input,
-        }
-    }
-
-    #[inline]
-    pub fn metadata(&self) -> &'a Value {
-        match self.data {
-            CallData::Payload(p) => p.metadata(),
-            CallData::Values { metadata, .. } => metadata,
-        }
+    pub fn metadata(&self) -> Value {
+        self.payload.metadata()
     }
 
     #[inline]
     pub fn is_shell_message(&self) -> bool {
-        match self.data {
-            CallData::Payload(p) => p.is_shell_message(),
-            CallData::Values { metadata, .. } => model::shell_message(metadata),
-        }
+        self.payload.is_shell_message()
     }
 
     #[inline]
     pub fn error_str(&self) -> Option<&'a str> {
-        match self.data {
-            CallData::Payload(p) => p.error(),
-            CallData::Values { metadata, .. } => model::tool_error(metadata),
-        }
+        self.payload.error()
     }
 
     #[inline]
     pub fn repeat_count(&self) -> Option<u64> {
-        match self.summary() {
-            Some(s) => s.repeat_count,
-            None => crate::turns::codemode::repeat_count_of(self.metadata()),
-        }
+        self.summary().repeat_count
     }
 
     #[inline]
     pub fn is_stopped(&self) -> bool {
-        match self.summary() {
-            Some(s) => crate::activity::rules::stopped_summary(self.status, s),
-            None => crate::activity::rules::stopped(self.status, self.metadata()),
-        }
+        crate::activity::rules::stopped_summary(self.status, self.summary())
     }
 
     #[inline]
     pub fn is_script_error(&self) -> bool {
-        self.name == "execute"
-            && match self.summary() {
-                Some(s) => s.script_error,
-                None => self.metadata()["scriptError"].as_bool() == Some(true),
-            }
+        self.name == "execute" && self.summary().script_error
     }
 }
 
@@ -238,10 +200,7 @@ impl Display {
 pub fn default_open<S: TimelineHost>(s: &S, c: &Call) -> bool {
     let d = s.timeline_detail();
     let category = crate::detail::tool_category(c.name);
-    let is_failed = match c.summary() {
-        Some(sum) => crate::detail::failed_summary(c.name, c.status, sum),
-        None => crate::detail::failed(c.name, c.status, c.metadata()),
-    };
+    let is_failed = crate::detail::failed_summary(c.name, c.status, c.summary());
     if d.placement(category) == crate::detail::Placement::Hidden && is_failed {
         return true;
     }
@@ -282,10 +241,7 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
     }
     match c.name {
         "shell" if is_shell_msg => {
-            let (st, exit) = match c.summary() {
-                Some(sum) => (sum.meta_status(), sum.exit),
-                None => (c.metadata()["status"].as_str(), c.metadata()["exit"].as_i64()),
-            };
+            let (st, exit) = (c.summary().meta_status(), c.summary().exit);
             let has_err = matches!(st, Some("timeout" | "killed"))
                 || (st == Some("exited") && exit.is_some_and(|e| e != 0));
             has_err || matches!(log::Excerpt::new(console::current_output(s, c)), log::Excerpt::Ends { .. }) || Display::of(s, cx, c, true).open()
@@ -307,8 +263,7 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
             Display::of(s, cx, c, opens).open()
         }
         name if crate::turns::codemode::split_tool_namespace(name).is_some() => {
-            let repeat = c.repeat_count();
-            let opens = codemode::mcp_expandable_in(c.input(), name, repeat, lists::column(s, cx.session));
+            let opens = codemode::mcp_expandable_summary(c.summary(), name, c.repeat_count(), lists::column(s, cx.session));
             Display::of(s, cx, c, opens).open()
         }
         _ => false,
@@ -373,22 +328,20 @@ fn shell_message<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let call = col().key("shell-message");
     let call = if Display::of(s, cx, c, true).open() { call.self_start() } else { call.w_full() };
     let call = call.child(console::shell(s, p, cx, c));
-    let (st, exit) = match c.summary() {
-        Some(sum) => (sum.meta_status(), sum.exit),
-        None => (c.metadata()["status"].as_str(), c.metadata()["exit"].as_i64()),
-    };
-    let error = match st {
+    let sum = c.summary();
+    let error = match sum.meta_status() {
         Some("timeout") => opencode_i18n::t!("ui.tool.shell.timeout").to_string(),
         Some("killed") => opencode_i18n::t!("ui.tool.shell.cancelled").to_string(),
-        Some("exited") => match exit.filter(|&e| e != 0) {
+        Some("exited") => match sum.exit.filter(|&e| e != 0) {
             Some(code) => opencode_i18n::t!("ui.tool.shell.exit", code = code.to_string()).to_string(),
             None => return call,
         },
         _ => return call,
     };
     let id = format!("{}-error", c.id);
-    let metadata = opencode_kit::model::tool_error_metadata(&error);
-    let failed = Call::from_values(&id, c.name, &ToolStatus::Error, c.input(), &metadata);
+    let cmd = sum.command().filter(|x| !x.is_empty()).or_else(|| sum.meta_command()).unwrap_or("");
+    let err_payload = ToolPayload::new(c.name, serde_json::json!({ "command": cmd }), opencode_kit::model::tool_error_metadata(&error));
+    let failed = Call::from_payload(&id, c.name, &ToolStatus::Error, &err_payload);
     let wide = error::shut_width(s, cx.session, &failed).min(lists::column(s, cx.session));
     call.min_w(wide).child(error::card_with(s, p, cx.session, &failed, false, 24.0))
 }
@@ -416,28 +369,11 @@ fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_c
     (s.full_codemode(cx.session), flatten, after_changes, tag).hash(&mut h);
     for c in calls {
         (c.id, c.name, std::mem::discriminant(c.status), s.tool_row_action_version(c.id)).hash(&mut h);
-        match c.data {
-            CallData::Payload(pl) => {
-                (0u8, pl.input_hash(), pl.metadata_hash()).hash(&mut h);
-                if c.name == "execute" {
-                    execute::shown_calls(s, c.id).hash(&mut h);
-                } else if flatten && let Some(sid) = pl.summary().source_call_id() {
-                    details::can_view_code(s, cx.session, sid).hash(&mut h);
-                }
-            }
-            CallData::Values { input, metadata } => {
-                1u8.hash(&mut h);
-                fingerprint(input, &mut h);
-                if c.name == "execute" {
-                    let (_, shown) = execute::shown_calls(s, c.id);
-                    fingerprint_execute_metadata(metadata, c, shown, flat, &mut h);
-                } else {
-                    fingerprint(metadata, &mut h);
-                    if flatten && let Some(sid) = metadata["sourceCallID"].as_str() {
-                        details::can_view_code(s, cx.session, sid).hash(&mut h);
-                    }
-                }
-            }
+        (c.payload.input_hash(), c.payload.metadata_hash()).hash(&mut h);
+        if flat && c.name == "execute" {
+            execute::shown_calls(s, c.id).hash(&mut h);
+        } else if flatten && let Some(sid) = c.summary().source_call_id() {
+            details::can_view_code(s, cx.session, sid).hash(&mut h);
         }
         // The output the host read from the call's shell (`console::follow`). Include
         // `shell_output_version` so rolling tails capped at 64 KiB still invalidate inner memos.
@@ -454,78 +390,6 @@ fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_c
     }
     // The memo keys its root with its own id, so the row keeps its keys one level down.
     rune::memo(format!("tm-{}", first.id), h.finish(), || col().w_full().child(build()))
-}
-
-/// Fingerprints an `execute` call's `metadata`, deeply hashing only the last `shown` valid
-/// `toolCalls` entries (those with string `tool`) that `execute::execute` renders while
-/// tracking total valid count (and hidden error positions when non-flat or errored).
-fn fingerprint_execute_metadata(metadata: &Value, c: &Call, shown: usize, flat: bool, h: &mut impl Hasher) {
-    let Some(o) = metadata.as_object() else {
-        fingerprint(metadata, h);
-        return;
-    };
-    (5u8, o.len()).hash(h);
-    let need_error_scan = !flat || execute::has_error(c);
-    for (k, x) in o {
-        k.hash(h);
-        if k == "toolCalls"
-            && let Value::Array(a) = x
-        {
-            // Walk backward to locate the exact start of the last `shown` string-`tool` calls.
-            let mut valid_tail = 0usize;
-            let mut start = a.len();
-            for (idx, item) in a.iter().enumerate().rev() {
-                if item["tool"].is_string() {
-                    valid_tail += 1;
-                    start = idx;
-                    if valid_tail == shown {
-                        break;
-                    }
-                }
-            }
-            let valid_before = a[..start].iter().filter(|v| v["tool"].is_string()).count();
-            (4u8, a.len(), valid_before + valid_tail).hash(h);
-            for item in a[start..].iter().filter(|v| v["tool"].is_string()) {
-                fingerprint(item, h);
-            }
-            if need_error_scan && start > 0 {
-                let first_err = a[..start].iter().position(|v| v["tool"].is_string() && v["status"] == "error");
-                let last_err = a[..start].iter().rposition(|v| v["tool"].is_string() && v["status"] == "error");
-                (first_err, last_err).hash(h);
-                if let Some(i) = first_err {
-                    fingerprint(&a[i], h);
-                }
-            }
-        } else {
-            fingerprint(x, h);
-        }
-    }
-}
-
-/// A cheap stand-in for `v`'s content: its shape, numbers, and each string's length and ends.
-/// Streamed output grows, and a tool's input or result is replaced, never edited in its middle
-/// at the same length.
-fn fingerprint(v: &Value, h: &mut impl Hasher) {
-    match v {
-        Value::Null => 0u8.hash(h),
-        Value::Bool(b) => (1u8, b).hash(h),
-        Value::Number(n) => (2u8, n.as_f64().map(f64::to_bits)).hash(h),
-        Value::String(s) => {
-            let b = s.as_bytes();
-            (3u8, b.len(), &b[..b.len().min(32)], &b[b.len().saturating_sub(32)..]).hash(h);
-        }
-        Value::Array(a) => {
-            (4u8, a.len()).hash(h);
-            a.iter().for_each(|x| fingerprint(x, h));
-        }
-        Value::Object(o) => {
-            (5u8, o.len()).hash(h);
-            for (k, x) in o {
-                k.hash(h);
-                fingerprint(x, h);
-            }
-        }
-    }
 }
 
 /// A trigger's words: Desktop's `TriggerTitle`.
@@ -654,15 +518,7 @@ pub(super) fn source_execute_code_action<S: TimelineHost>(s: &S, p: &Pal, sessio
     if c.name == "execute" && !c.is_script_error() {
         return None;
     }
-    let source_id = match c.summary() {
-        Some(sum) => sum.source_call_id()?,
-        None => {
-            if c.metadata()["fromExecute"].as_bool() != Some(true) {
-                return None;
-            }
-            c.metadata()["sourceCallID"].as_str()?
-        }
-    };
+    let source_id = c.summary().source_call_id()?;
     let viewable = details::can_view_code(s, session, source_id);
     viewable.then(|| execute::view_code_button::<S>(p, session, source_id).ml(4.0))
 }
@@ -695,10 +551,7 @@ pub fn disclosure<S: TimelineHost>(s: &S, line: El, d: Display, content: impl Fn
 
 /// The call's text result: what it streams while running, else what it returned.
 pub fn output<'a>(c: &Call<'a>) -> &'a str {
-    match c.data {
-        CallData::Payload(p) => p.output(c.status).unwrap_or(""),
-        CallData::Values { metadata, .. } => model::tool_output(c.status, metadata).unwrap_or(""),
-    }
+    c.payload.output(c.status).unwrap_or("")
 }
 
 /// A string field of a call's input.

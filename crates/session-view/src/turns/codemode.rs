@@ -9,12 +9,10 @@ mod cache;
 
 pub(super) use cache::flatten as shared_execute_parts;
 
-use std::borrow::Cow;
 use std::rc::Rc;
 
 pub use opencode_kit::model::{CODEMODE_LLM_TOOL, CODEMODE_SEARCH_TOOL, FLATTEN_THRESHOLD, split_tool_namespace};
 use opencode_kit::model::{Attachment, ToolPayload, ToolStatus};
-use serde_json::Value;
 
 use crate::activity::rules;
 use crate::tools::strip_ansi;
@@ -27,30 +25,6 @@ pub struct SyntheticTool {
     pub status: ToolStatus,
     pub payload: ToolPayload,
     pub files: Vec<Attachment>,
-}
-
-/// Reads the repeat count from a flattened tool's metadata, if > 1.
-pub fn repeat_count_of(metadata: &Value) -> Option<u64> {
-    metadata["repeatCount"].as_u64().filter(|&n| n > 1)
-}
-
-/// Returns the normalized timeline tool name and status of one raw `metadata.toolCalls` entry
-/// without cloning its input JSON.
-pub fn normalized_tool_name(raw: &Value) -> Option<(Cow<'_, str>, ToolStatus)> {
-    let obj = raw.as_object()?;
-    let tool = obj.get("tool")?.as_str()?;
-    let status = match obj.get("status")?.as_str()? {
-        "running" => ToolStatus::Running,
-        "completed" => ToolStatus::Completed,
-        "error" => ToolStatus::Error,
-        _ => return None,
-    };
-    let method = obj
-        .get("input")
-        .and_then(Value::as_object)
-        .and_then(|m| m.get("method"))
-        .and_then(Value::as_str);
-    Some((opencode_kit::model::normalize_codemode_tool_name(tool, method), status))
 }
 
 /// Flattens an `execute` part into synthetic timeline tool parts when 1..=K collapsed calls are
@@ -194,21 +168,6 @@ pub fn script_runtime_error_payload(status: &ToolStatus, payload: &ToolPayload) 
         .then(|| payload.error())
         .flatten()
         .or_else(|| payload.output(status))?;
-    clean_runtime_error(raw)
-}
-
-/// Extracts a concise script-level runtime error message if the execute call failed (not user-stopped).
-pub fn script_runtime_error(status: &ToolStatus, metadata: &Value) -> Option<String> {
-    if rules::stopped(status, metadata) {
-        return None;
-    }
-    if *status != ToolStatus::Error && metadata["error"].as_bool() != Some(true) {
-        return None;
-    }
-    let raw = (*status == ToolStatus::Error)
-        .then(|| opencode_kit::model::tool_error(metadata))
-        .flatten()
-        .or_else(|| opencode_kit::model::tool_output(status, metadata))?;
     clean_runtime_error(raw)
 }
 

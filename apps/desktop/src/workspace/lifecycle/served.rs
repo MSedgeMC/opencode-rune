@@ -100,8 +100,8 @@ impl crate::App {
             .iter()
             .filter_map(|p| match p {
                 Part::Tool { id, payload, .. } if parts.contains(id) => {
-                    let meta = payload.metadata();
-                    let mut metadata = if meta.is_object() { meta.clone() } else { json!({}) };
+                    let mut metadata = payload.metadata();
+                    if !metadata.is_object() { metadata = json!({}); }
                     metadata["background"] = true.into();
                     Some(json!({ "sessionID": sid, "assistantMessageID": a.id, "id": id, "metadata": metadata }))
                 }

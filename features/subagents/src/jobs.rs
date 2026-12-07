@@ -133,7 +133,7 @@ fn scan_script_calls(messages: &[Message], from: usize, out: &mut Vec<CachedScri
                 out.push(CachedScriptCall {
                     mi,
                     job_id: job.to_owned(),
-                    label: payload.summary().code_first_line.as_deref().map(str::to_owned),
+                    label: payload.summary().code_first_line().map(str::to_owned),
                 });
             }
         }

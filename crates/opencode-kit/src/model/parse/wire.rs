@@ -1,30 +1,29 @@
 //! Single-pass streaming lenient JSON wire decoder for `/api/session/:id/message` pages,
 //! single-message reads (`/api/session/:id/message/:msg`), and fixture transcripts.
 //!
-//! Avoids building intermediate `serde_json::Value` trees and avoids nested `&RawValue` re-scans:
+//! Avoids building intermediate `serde_json::Value` trees for message bodies and tool payloads:
 //! - Discarded encrypted `native.*` reasoning signatures (`interactionSignature`,
 //!   `reasoningEncryptedContent`, `signature`), non-`phase` `native.*` text fields, and compacted
 //!   `native.messages` histories are skipped on the first and only lex pass via `IgnoredAny` with
 //!   zero heap allocations.
 //! - Tool `state.input` and `state.metadata` are borrowed once at the leaf boundary into
-//!   [`ToolPayload`] (`Raw`), with header scalars and `<= 10` flattened Code Mode summaries
-//!   extracted in a single streaming pass.
+//!   [`ToolPayload`], with header scalars, `"output"` splicing, and `<= 10` flattened Code Mode
+//!   summaries extracted in a single streaming pass.
 
 use std::borrow::Cow;
-use crate::model::tool::hash::KeyStr;
 use std::fmt;
 
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Value, value::RawValue};
+use serde_json::{Map, Value, json, value::RawValue};
 
 use super::lenient::{
-    CursorField, NonNullFlag, OptCowStr, OptF64, OptStr, WireCompactionNative, WireModel,
-    WireMsgError, WireMsgTime, WirePartNative, WireRetry, WireSnapshotFiles, WireSourceUri,
-    WireTokens, WireToolErrorStr, drain_map, drain_seq,
+    CursorField, NonNullFlag, OptCowStr, OptStr, WireCompactionNative, WirePartNative,
+    WirePartTime, WireSourceUri, WireToolErrorStr, drain_map, drain_seq,
 };
+use crate::model::tool::hash::KeyStr;
 use crate::model::{
-    Assistant, Attachment, Compaction, CompactionStatus, Message, ModelRef, Part, Retry, TextPhase,
-    Tokens, ToolPayload, base64_decode, media_hash, shrink_string_slack,
+    Assistant, Attachment, Message, Part, Retry, StepError, TextPhase, Tokens, ToolPayload,
+    base64_decode, i, media_hash, model_of, s, shrink_string_slack, strings,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +63,20 @@ fn parse_wire_page_str(text: &str) -> Result<WireMessagePage, serde_json::Error>
     de.deserialize_any(PageVisitor)
 }
 
+macro_rules! non_container_default {
+    ($ty:ty, $default:expr) => {
+        type Value = $ty;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("any JSON") }
+        fn visit_unit<E: de::Error>(self) -> Result<$ty, E> { Ok($default) }
+        fn visit_none<E: de::Error>(self) -> Result<$ty, E> { Ok($default) }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<$ty, E> { Ok($default) }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<$ty, E> { Ok($default) }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<$ty, E> { Ok($default) }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<$ty, E> { Ok($default) }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<$ty, E> { Ok($default) }
+    };
+}
+
 enum ContentEntry {
     None,
     Text(String),
@@ -74,15 +87,7 @@ impl<'de> de::Deserialize<'de> for ContentEntry {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = ContentEntry;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("any JSON") }
-            fn visit_unit<E: de::Error>(self) -> Result<ContentEntry, E> { Ok(ContentEntry::None) }
-            fn visit_none<E: de::Error>(self) -> Result<ContentEntry, E> { Ok(ContentEntry::None) }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<ContentEntry, E> { Ok(ContentEntry::None) }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<ContentEntry, E> { Ok(ContentEntry::None) }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<ContentEntry, E> { Ok(ContentEntry::None) }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<ContentEntry, E> { Ok(ContentEntry::None) }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<ContentEntry, E> { Ok(ContentEntry::None) }
+            non_container_default!(ContentEntry, ContentEntry::None);
             fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<ContentEntry, A::Error> {
                 drain_seq(seq)?;
                 Ok(ContentEntry::None)
@@ -172,15 +177,7 @@ impl<'de> de::Deserialize<'de> for WireToolContent {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = WireToolContent;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("any JSON") }
-            fn visit_unit<E: de::Error>(self) -> Result<WireToolContent, E> { Ok(WireToolContent::default()) }
-            fn visit_none<E: de::Error>(self) -> Result<WireToolContent, E> { Ok(WireToolContent::default()) }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<WireToolContent, E> { Ok(WireToolContent::default()) }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<WireToolContent, E> { Ok(WireToolContent::default()) }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<WireToolContent, E> { Ok(WireToolContent::default()) }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<WireToolContent, E> { Ok(WireToolContent::default()) }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<WireToolContent, E> { Ok(WireToolContent::default()) }
+            non_container_default!(WireToolContent, WireToolContent::default());
             fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<WireToolContent, A::Error> {
                 drain_map(map)?;
                 Ok(WireToolContent::default())
@@ -224,15 +221,7 @@ impl<'de> DeserializeSeed<'de> for WireToolStateSeed {
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = WireToolState<'de>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("any JSON") }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(WireToolState::default()) }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(WireToolState::default()) }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(WireToolState::default()) }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(WireToolState::default()) }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(WireToolState::default()) }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(WireToolState::default()) }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(WireToolState::default()) }
+            non_container_default!(WireToolState<'de>, WireToolState::default());
             fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
                 drain_seq(seq)?;
                 Ok(WireToolState::default())
@@ -262,15 +251,7 @@ impl<'de> de::Deserialize<'de> for PartItem {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct PartVisitor;
         impl<'de> Visitor<'de> for PartVisitor {
-            type Value = PartItem;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("any JSON") }
-            fn visit_unit<E: de::Error>(self) -> Result<PartItem, E> { Ok(PartItem(None)) }
-            fn visit_none<E: de::Error>(self) -> Result<PartItem, E> { Ok(PartItem(None)) }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<PartItem, E> { Ok(PartItem(None)) }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<PartItem, E> { Ok(PartItem(None)) }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<PartItem, E> { Ok(PartItem(None)) }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<PartItem, E> { Ok(PartItem(None)) }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<PartItem, E> { Ok(PartItem(None)) }
+            non_container_default!(PartItem, PartItem(None));
             fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<PartItem, A::Error> {
                 drain_seq(seq)?;
                 Ok(PartItem(None))
@@ -280,7 +261,7 @@ impl<'de> de::Deserialize<'de> for PartItem {
                 let mut id: Option<String> = None;
                 let mut name: Option<String> = None;
                 let mut text: Option<String> = None;
-                let mut time = WireMsgTime::default();
+                let mut time = WirePartTime::default();
                 let mut phase: Option<TextPhase> = None;
                 let mut state: Option<WireToolState<'de>> = None;
 
@@ -290,7 +271,7 @@ impl<'de> de::Deserialize<'de> for PartItem {
                         "id" => id = map.next_value::<OptStr>()?.0,
                         "name" => name = map.next_value::<OptStr>()?.0,
                         "text" => text = map.next_value::<OptStr>()?.0,
-                        "time" => time = map.next_value::<WireMsgTime>()?,
+                        "time" => time = map.next_value::<WirePartTime>()?,
                         "native" => {
                             if ty.as_deref() == Some("reasoning") || ty.as_deref() == Some("tool") {
                                 map.next_value::<IgnoredAny>()?;
@@ -328,7 +309,6 @@ impl<'de> de::Deserialize<'de> for PartItem {
                         let ran = time.ran.or(time.created.strict_i64);
                         let (title, payload) = ToolPayload::from_wire(
                             &name,
-                            &status,
                             input_str,
                             meta_str,
                             st.content.output,
@@ -354,15 +334,7 @@ impl<'de> de::Deserialize<'de> for AssistantContent {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = AssistantContent;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("any JSON") }
-            fn visit_unit<E: de::Error>(self) -> Result<AssistantContent, E> { Ok(AssistantContent(Vec::new(), Vec::new())) }
-            fn visit_none<E: de::Error>(self) -> Result<AssistantContent, E> { Ok(AssistantContent(Vec::new(), Vec::new())) }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<AssistantContent, E> { Ok(AssistantContent(Vec::new(), Vec::new())) }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<AssistantContent, E> { Ok(AssistantContent(Vec::new(), Vec::new())) }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<AssistantContent, E> { Ok(AssistantContent(Vec::new(), Vec::new())) }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<AssistantContent, E> { Ok(AssistantContent(Vec::new(), Vec::new())) }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<AssistantContent, E> { Ok(AssistantContent(Vec::new(), Vec::new())) }
+            non_container_default!(AssistantContent, AssistantContent(Vec::new(), Vec::new()));
             fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<AssistantContent, A::Error> {
                 drain_map(map)?;
                 Ok(AssistantContent(Vec::new(), Vec::new()))
@@ -404,105 +376,48 @@ impl<'de> de::Deserialize<'de> for OptEnvelope {
 struct EnvVisitor;
 
 impl<'de> Visitor<'de> for EnvVisitor {
-    type Value = OptEnvelope;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("any JSON") }
-    fn visit_unit<E: de::Error>(self) -> Result<OptEnvelope, E> { Ok(OptEnvelope(None)) }
-    fn visit_none<E: de::Error>(self) -> Result<OptEnvelope, E> { Ok(OptEnvelope(None)) }
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<OptEnvelope, E> { Ok(OptEnvelope(None)) }
-    fn visit_i64<E: de::Error>(self, _: i64) -> Result<OptEnvelope, E> { Ok(OptEnvelope(None)) }
-    fn visit_u64<E: de::Error>(self, _: u64) -> Result<OptEnvelope, E> { Ok(OptEnvelope(None)) }
-    fn visit_f64<E: de::Error>(self, _: f64) -> Result<OptEnvelope, E> { Ok(OptEnvelope(None)) }
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<OptEnvelope, E> { Ok(OptEnvelope(None)) }
+    non_container_default!(OptEnvelope, OptEnvelope(None));
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<OptEnvelope, A::Error> {
         drain_seq(seq)?;
         Ok(OptEnvelope(None))
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<OptEnvelope, A::Error> {
-        let mut id_opt: Option<String> = None;
-        let mut ty_opt: Option<String> = None;
-        let mut time = WireMsgTime::default();
         let mut asst_content: Option<AssistantContent> = None;
-        let mut cost: Option<f64> = None;
-        let mut tokens: Option<Tokens> = None;
-        let mut error: Option<WireMsgError> = None;
-        let mut retry: Option<Retry> = None;
-        let mut model: Option<ModelRef> = None;
-        let mut agent: Option<String> = None;
-        let mut changed: Vec<String> = Vec::new();
-        let mut status_opt: Option<String> = None;
-        let mut reason_opt: Option<String> = None;
-        let mut summary_opt: Option<String> = None;
         let mut comp_native = false;
-        let mut other_fields: Map<String, Value> = Map::new();
+        let mut fields: Map<String, Value> = Map::new();
 
         while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-            match (ty_opt.as_deref(), k.as_ref()) {
-                (_, "id") => id_opt = map.next_value::<OptStr>()?.0,
-                (_, "type") => ty_opt = map.next_value::<OptStr>()?.0,
-                (Some("assistant"), key) => match key {
-                    "time" => time = map.next_value::<WireMsgTime>()?,
-                    "content" => asst_content = Some(map.next_value::<AssistantContent>()?),
-                    "cost" => cost = map.next_value::<OptF64>()?.0,
-                    "tokens" => tokens = map.next_value::<WireTokens>()?.0,
-                    "error" => error = Some(map.next_value::<WireMsgError>()?),
-                    "retry" => retry = map.next_value::<WireRetry>()?.0,
-                    "model" => model = map.next_value::<WireModel>()?.0,
-                    "agent" => agent = map.next_value::<OptStr>()?.0,
-                    "snapshot" => changed = map.next_value::<WireSnapshotFiles>()?.0,
-                    _ => { map.next_value::<IgnoredAny>()?; }
-                },
-                (Some("compaction"), key) => match key {
-                    "time" => time = map.next_value::<WireMsgTime>()?,
-                    "status" => status_opt = map.next_value::<OptStr>()?.0,
-                    "reason" => reason_opt = map.next_value::<OptStr>()?.0,
-                    "summary" => summary_opt = map.next_value::<OptStr>()?.0,
-                    "tokens" => tokens = map.next_value::<WireTokens>()?.0,
-                    "native" => comp_native = map.next_value::<WireCompactionNative>()?.0,
-                    "error" => error = Some(map.next_value::<WireMsgError>()?),
-                    _ => { map.next_value::<IgnoredAny>()?; }
-                },
-                (_, "time") => {
-                    let tv = map.next_value::<Value>()?;
-                    time = WireMsgTime::from_value(&tv);
-                    other_fields.insert("time".into(), tv);
-                }
-                (_, key) => {
-                    other_fields.insert(key.to_owned(), map.next_value::<Value>()?);
+            match k.as_ref() {
+                "content" => asst_content = Some(map.next_value::<AssistantContent>()?),
+                "native" => comp_native = map.next_value::<WireCompactionNative>()?.0,
+                key => {
+                    fields.insert(key.to_owned(), map.next_value::<Value>()?);
                 }
             }
         }
 
-        let kind = match ty_opt.as_deref() {
+        let m = Value::Object(fields);
+        let ty_opt = m["type"].as_str();
+        let kind = match ty_opt {
             Some("assistant") => MessageStubKind::Assistant,
             Some("user" | "shell") => MessageStubKind::Prompt,
             _ => MessageStubKind::Other,
         };
+        let sort_id = m["id"].as_str().map(str::to_owned);
         let stub = MessageStub {
-            id: id_opt.clone().unwrap_or_default(),
+            id: sort_id.clone().unwrap_or_default(),
             kind,
-            created: time.created.strict_i64.unwrap_or(0),
+            created: m["time"]["created"].as_i64().unwrap_or(0),
         };
-        let sort_created = time.created.lenient;
-        let sort_id = id_opt.clone();
+        let sort_created = i(&m["time"]["created"]);
 
-        let message = match ty_opt.as_deref() {
+        let message = match ty_opt {
             None => None,
             Some("assistant") => {
-                let settled = time.completed.is_some();
-                let (mut parts, text_phases) = match asst_content {
-                    Some(AssistantContent(p, tp)) => (p, tp),
-                    None => match other_fields.remove("content") {
-                        Some(cv) => {
-                            let s = serde_json::to_string(&cv).unwrap_or_default();
-                            let mut de = serde_json::Deserializer::from_str(&s);
-                            <AssistantContent as de::Deserialize>::deserialize(&mut de)
-                                .map(|AssistantContent(p, tp)| (p, tp))
-                                .unwrap_or_default()
-                        }
-                        None => (Vec::new(), Vec::new()),
-                    },
-                };
-                if settled {
+                let completed = m["time"]["completed"].as_i64();
+                let (mut parts, text_phases) =
+                    asst_content.map_or_else(|| (Vec::new(), Vec::new()), |AssistantContent(p, tp)| (p, tp));
+                if completed.is_some() {
                     for p in &mut parts {
                         match p {
                             Part::Text { text } | Part::Reasoning { text, .. } => shrink_string_slack(text),
@@ -510,86 +425,32 @@ impl<'de> Visitor<'de> for EnvVisitor {
                         }
                     }
                 }
-                if !other_fields.is_empty() {
-                    if cost.is_none() { cost = other_fields.get("cost").and_then(Value::as_f64); }
-                    if tokens.is_none() && other_fields.get("tokens").is_some_and(Value::is_object) {
-                        tokens = Some(Tokens::parse(&other_fields["tokens"]));
-                    }
-                    if agent.is_none() {
-                        agent = other_fields.get("agent").and_then(Value::as_str).map(str::to_owned);
-                    }
-                    if model.is_none() { model = crate::model::model_of(&other_fields.get("model").cloned().unwrap_or(Value::Null)); }
-                    if retry.is_none() { retry = other_fields.get("retry").and_then(Retry::parse); }
-                    if changed.is_empty() {
-                        changed = other_fields.get("snapshot").map(|s| crate::model::strings(&s["files"])).unwrap_or_default();
-                    }
-                }
-                let (mut err_msg, mut failure) = error.map_or((None, None), WireMsgError::into_step_error);
-                if err_msg.is_none() && let Some(ev) = other_fields.get("error") {
-                    err_msg = ev["message"].as_str().map(str::to_owned);
-                    failure = crate::model::StepError::parse(ev);
-                }
                 Some(Message::Assistant(Assistant {
-                    id: id_opt.unwrap_or_default(),
-                    completed: time.completed,
+                    id: s(&m["id"]),
+                    completed,
                     parts: parts.into(),
                     text_phases,
-                    cost: cost.unwrap_or(0.0),
-                    tokens,
-                    error: err_msg,
-                    failure,
-                    retry,
-                    created: time.created.lenient,
-                    first_token: time.first_token,
-                    streamed: time.streamed,
-                    model,
-                    agent: agent.filter(|a| !a.is_empty()),
-                    changed,
+                    cost: m["cost"].as_f64().unwrap_or(0.0),
+                    tokens: m["tokens"].is_object().then(|| Tokens::parse(&m["tokens"])),
+                    error: m["error"]["message"].as_str().map(str::to_owned),
+                    failure: StepError::parse(&m["error"]),
+                    retry: Retry::parse(&m["retry"]),
+                    created: sort_created,
+                    first_token: m["time"]["firstToken"].as_i64(),
+                    streamed: m["time"]["streamed"].as_i64(),
+                    model: model_of(&m["model"]),
+                    agent: m["agent"].as_str().filter(|a| !a.is_empty()).map(str::to_owned),
+                    changed: strings(&m["snapshot"]["files"]),
                 }))
             }
             Some("compaction") => {
-                if !other_fields.is_empty() {
-                    if status_opt.is_none() { status_opt = other_fields.get("status").and_then(Value::as_str).map(str::to_owned); }
-                    if reason_opt.is_none() { reason_opt = other_fields.get("reason").and_then(Value::as_str).map(str::to_owned); }
-                    if summary_opt.is_none() { summary_opt = other_fields.get("summary").and_then(Value::as_str).map(str::to_owned); }
-                    if tokens.is_none() && other_fields.get("tokens").is_some_and(Value::is_object) {
-                        tokens = Some(Tokens::parse(&other_fields["tokens"]));
-                    }
-                    if !comp_native {
-                        comp_native = other_fields.get("native").is_some_and(|n| !n["messages"].is_null());
-                    }
+                let mut m = m;
+                if comp_native && let Some(obj) = m.as_object_mut() {
+                    obj.insert("native".into(), json!({ "messages": true }));
                 }
-                let err_obj = error
-                    .and_then(WireMsgError::into_compaction_error)
-                    .or_else(|| {
-                        let ev = other_fields.get("error")?.as_object()?;
-                        Some((
-                            ev.get("type").and_then(Value::as_str).unwrap_or("").to_owned(),
-                            ev.get("message").and_then(Value::as_str).unwrap_or("").to_owned(),
-                        ))
-                    });
-                Some(Message::Compaction(Compaction {
-                    id: id_opt.unwrap_or_default(),
-                    status: match status_opt.as_deref() {
-                        Some("completed") => CompactionStatus::Completed,
-                        Some("failed") => CompactionStatus::Failed,
-                        _ => CompactionStatus::Running,
-                    },
-                    manual: reason_opt.as_deref() == Some("manual"),
-                    summary: summary_opt.unwrap_or_default(),
-                    tokens,
-                    native: comp_native,
-                    error: err_obj,
-                    created: time.created.lenient,
-                }))
+                super::parse_message_owned(m)
             }
-            Some(ty_str) => {
-                other_fields.insert("type".into(), Value::String(ty_str.to_owned()));
-                if let Some(id) = id_opt {
-                    other_fields.insert("id".into(), Value::String(id));
-                }
-                super::parse_message_owned(Value::Object(other_fields))
-            }
+            Some(_) => super::parse_message_owned(m),
         };
 
         Ok(OptEnvelope(Some(ParsedEnvelope { stub, sort_created, sort_id, message })))
@@ -602,15 +463,7 @@ impl<'de> de::Deserialize<'de> for DataField {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = DataField;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("any JSON") }
-            fn visit_unit<E: de::Error>(self) -> Result<DataField, E> { Ok(DataField(Vec::new(), Vec::new())) }
-            fn visit_none<E: de::Error>(self) -> Result<DataField, E> { Ok(DataField(Vec::new(), Vec::new())) }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<DataField, E> { Ok(DataField(Vec::new(), Vec::new())) }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<DataField, E> { Ok(DataField(Vec::new(), Vec::new())) }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<DataField, E> { Ok(DataField(Vec::new(), Vec::new())) }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<DataField, E> { Ok(DataField(Vec::new(), Vec::new())) }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<DataField, E> { Ok(DataField(Vec::new(), Vec::new())) }
+            non_container_default!(DataField, DataField(Vec::new(), Vec::new()));
             fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<DataField, A::Error> {
                 let (m, s) = decode_data_seq(seq)?;
                 Ok(DataField(m, s))
@@ -694,9 +547,9 @@ fn decode_data_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(Vec<Message>, 
 }
 
 /// Streaming fixture loader: parses a fixture JSON object's `"messages"` map (`session_id -> [...]`)
-/// directly into [`Message`] vectors (with lazy [`ToolPayload::Raw`] and `native.*` skipping)
-/// without building intermediate `serde_json::Value` trees for message transcripts, returning the
-/// remaining top-level fields as a [`Value::Object`].
+/// directly into [`Message`] vectors (with lazy [`ToolPayload`] and `native.*` skipping) without
+/// building intermediate `serde_json::Value` trees for message transcripts, returning the remaining
+/// top-level fields as a [`Value::Object`].
 pub type FixtureMessages = Vec<(String, Vec<Message>)>;
 
 pub fn parse_fixture_json(src: &str) -> Result<(Value, FixtureMessages), serde_json::Error> {
@@ -754,6 +607,6 @@ pub fn parse_fixture_json(src: &str) -> Result<(Value, FixtureMessages), serde_j
 
     crate::json::parse_utf8_with(src.as_bytes(), |clean| {
         let mut de = serde_json::Deserializer::from_str(clean);
-        de.deserialize_any(FixtureVisitor)
+        de.deserialize_map(FixtureVisitor)
     })
 }

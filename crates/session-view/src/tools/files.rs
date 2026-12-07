@@ -10,7 +10,7 @@ use rune::{El, col, icon, row, rule, text};
 use rune_kit::diff::{FileDiff, parse};
 use serde_json::Value;
 
-use super::{Call, Ctx, Display, Press, TEXT_CONTEXT, Trigger, field, path, still, sub_key, trigger};
+use super::{Call, Ctx, Display, Press, TEXT_CONTEXT, Trigger, field, still, sub_key, trigger};
 use crate::TimelineHost;
 use crate::focus::FocusExt;
 use crate::palette::Pal;
@@ -31,20 +31,7 @@ pub fn is_file_tool(c: &Call) -> bool {
 /// Whether file tool `c` draws a bordered file card (0 pt vertical overhang) rather than its
 /// fallback 28 pt pending trigger (cheap check without computing a diff).
 pub fn draws_card(c: &Call) -> bool {
-    if let Some(sum) = c.summary() {
-        return sum.draws_card();
-    }
-    if let Some(files) = c.metadata()["files"].as_array().filter(|f| !f.is_empty()) {
-        return files.iter().any(|f| changed(c, f).is_some());
-    }
-    if path(c.input()).is_none() {
-        return false;
-    }
-    match c.name {
-        "edit" | "multiedit" => c.input()["oldString"].as_str().zip(c.input()["newString"].as_str()).is_some_and(|(o, n)| o != n),
-        "write" => field(c.input(), "content").is_some(),
-        _ => false,
-    }
+    c.summary().draws_card()
 }
 
 /// What a file's row says it did.
@@ -61,21 +48,26 @@ enum Kind {
 /// counts when `metadata.files` was absent).
 enum Source<'a> {
     Patch(&'a str),
-    LazyPatch { call: Call<'a>, raw_index: usize },
+    LazyPatch { call: Call<'a>, raw_index: usize, chainable: bool },
     LazyWrite(Call<'a>),
-    Texts(&'a str, &'a str, std::cell::Cell<Option<FileDiff>>),
+    Texts(String, String, std::cell::Cell<Option<FileDiff>>),
 }
 
 impl<'a> Source<'a> {
-    fn patch_str(&self) -> Option<&'a str> {
+    fn can_chain(&self) -> bool {
         match self {
-            Source::Patch(p) => Some(p),
-            Source::LazyPatch { call, raw_index } => call
-                .metadata()
-                .get("files")
-                .and_then(Value::as_array)
-                .and_then(|files| files.get(*raw_index))
-                .and_then(|f| f["patch"].as_str()),
+            Source::Patch(_) => true,
+            Source::LazyPatch { chainable, .. } => *chainable,
+            Source::LazyWrite(_) | Source::Texts(..) => false,
+        }
+    }
+
+    fn patch_cow(&self) -> Option<std::borrow::Cow<'a, str>> {
+        match self {
+            Source::Patch(p) => Some(std::borrow::Cow::Borrowed(p)),
+            Source::LazyPatch { call, raw_index, .. } => {
+                call.payload.file_patch(*raw_index).map(std::borrow::Cow::Owned)
+            }
             Source::LazyWrite(_) | Source::Texts(..) => None,
         }
     }
@@ -83,11 +75,12 @@ impl<'a> Source<'a> {
     fn diff(&self, path: &str) -> FileDiff {
         match self {
             Source::Patch(_) | Source::LazyPatch { .. } => self
-                .patch_str()
-                .and_then(|p| parse(p).into_iter().next())
+                .patch_cow()
+                .and_then(|p| parse(&p).into_iter().next())
                 .unwrap_or_else(|| FileDiff::from_texts_with_context(path, "", "", TEXT_CONTEXT)),
             Source::LazyWrite(call) => {
-                let content = field(call.input(), "content").unwrap_or("");
+                let inp = call.input();
+                let content = field(&inp, "content").unwrap_or("");
                 FileDiff::from_texts_with_context(path, "", content, TEXT_CONTEXT)
             }
             Source::Texts(old, new, cached) => {
@@ -100,9 +93,9 @@ impl<'a> Source<'a> {
     /// `completePatchContents`): one hunk from the first line, from a producer that writes
     /// full context (a git diff, or a header ending in a tab).
     fn contents(&self) -> Option<(String, String)> {
-        let p = self.patch_str()?;
+        let p = self.patch_cow()?;
         let full = p.starts_with("diff --git ") || p.lines().any(|l| l.starts_with("--- ") && l.ends_with('\t'));
-        let fd = parse(p).into_iter().next().filter(|_| full)?;
+        let fd = parse(&p).into_iter().next().filter(|_| full)?;
         let [h] = fd.hunks.as_slice() else { return None };
         if h.old_start + u32::from(h.old_count == 0) > 1 || h.new_start + u32::from(h.new_count == 0) > 1 {
             return None;
@@ -140,7 +133,7 @@ impl Item<'_> {
 
     /// The net diff when each change starts where the one before ended.
     fn chained(&self) -> Option<FileDiff> {
-        if self.entries.len() < 2 {
+        if self.entries.len() < 2 || !self.entries.iter().all(|e| e.source.can_chain()) {
             return None;
         }
         let contents: Vec<(String, String)> = self.entries.iter().map(|e| e.source.contents()).collect::<Option<_>>()?;
@@ -177,7 +170,7 @@ fn summary_file_entry<'a>(c: Call<'a>, f: &'a opencode_kit::model::ToolFileSumma
         kind,
         additions: f.additions,
         deletions: f.deletions,
-        source: Source::LazyPatch { call: c, raw_index: f.raw_index },
+        source: Source::LazyPatch { call: c, raw_index: f.raw_index, chainable: f.chainable_patch },
         check_diagnostics: true,
     })
 }
@@ -187,56 +180,48 @@ fn summary_file_entry<'a>(c: Call<'a>, f: &'a opencode_kit::model::ToolFileSumma
 /// its input describes. Only retains the fallback `FileDiff` when `keep_diff(path)` is true (the
 /// file card is open), so closed file groups never hold all computed diffs live simultaneously.
 fn entries<'a>(c: &Call<'a>, keep_diff: &impl Fn(&str) -> bool) -> Vec<Entry<'a>> {
-    if let Some(sum) = c.summary() {
-        if sum.files_len.is_some_and(|n| n > 0) {
-            // Entries that aren't changes show nothing, and still replace what the input says.
-            return sum.files.iter().filter_map(|f| summary_file_entry(*c, f)).collect();
-        }
-        if !sum.input_draws_card {
+    let sum = c.summary();
+    if sum.files_len.is_some_and(|n| n > 0) {
+        return sum.files.iter().filter_map(|f| summary_file_entry(*c, f)).collect();
+    }
+    if !sum.input.input_draws_card {
+        return Vec::new();
+    }
+    let Some(p) = sum.path() else { return Vec::new() };
+    if c.name == "write"
+        && let Some(lines) = sum.input.write_lines
+    {
+        return vec![Entry {
+            call: *c,
+            path: p,
+            kind: Kind::Update,
+            additions: lines,
+            deletions: 0,
+            source: Source::LazyWrite(*c),
+            check_diagnostics: true,
+        }];
+    }
+    if matches!(c.name, "edit" | "multiedit") {
+        let inp = c.input();
+        let (Some(old), Some(new)) = (inp["oldString"].as_str(), inp["newString"].as_str()) else {
             return Vec::new();
-        }
-        if c.name == "write"
-            && let (Some(p), Some(lines)) = (sum.path(), sum.write_lines)
-        {
+        };
+        let fd = FileDiff::from_texts_with_context(p, old, new, TEXT_CONTEXT);
+        let (a, d) = (fd.additions() as u64, fd.deletions() as u64);
+        let cached = keep_diff(p).then_some(fd);
+        if a + d > 0 {
             return vec![Entry {
                 call: *c,
                 path: p,
                 kind: Kind::Update,
-                additions: lines,
-                deletions: 0,
-                source: Source::LazyWrite(*c),
+                additions: a,
+                deletions: d,
+                source: Source::Texts(old.to_owned(), new.to_owned(), std::cell::Cell::new(cached)),
                 check_diagnostics: true,
             }];
         }
-    } else if let Some(files) = c.metadata()["files"].as_array().filter(|f| !f.is_empty()) {
-        // Entries that aren't changes show nothing, and still replace what the input says.
-        return files.iter().filter_map(|f| changed(c, f)).collect();
     }
-    let inp = c.input();
-    let Some(path) = path(inp) else { return Vec::new() };
-    let entry = |source, additions, deletions| Entry {
-        call: *c,
-        path,
-        kind: Kind::Update,
-        additions,
-        deletions,
-        source,
-        check_diagnostics: true,
-    };
-    match c.name {
-        "edit" | "multiedit" => {
-            let (Some(old), Some(new)) = (inp["oldString"].as_str(), inp["newString"].as_str()) else { return Vec::new() };
-            let fd = FileDiff::from_texts_with_context(path, old, new, TEXT_CONTEXT);
-            let (a, d) = (fd.additions() as u64, fd.deletions() as u64);
-            let cached = keep_diff(path).then_some(fd);
-            if a + d == 0 { Vec::new() } else { vec![entry(Source::Texts(old, new, std::cell::Cell::new(cached)), a, d)] }
-        }
-        "write" => match field(inp, "content") {
-            Some(content) => vec![entry(Source::Texts("", content, std::cell::Cell::new(None)), (content.split('\n').count() - usize::from(content.ends_with('\n'))) as u64, 0)],
-            None => Vec::new(),
-        },
-        _ => Vec::new(),
-    }
+    Vec::new()
 }
 
 /// One of `metadata.files`, when it is a change (`changedFileDiff`).
@@ -295,7 +280,7 @@ pub(super) fn stacked_script_changes<'a, S: TimelineHost>(
             kind,
             additions: f.additions,
             deletions: f.deletions,
-            source: Source::LazyPatch { call: c, raw_index: f.raw_index },
+            source: Source::LazyPatch { call: c, raw_index: f.raw_index, chainable: f.chainable_patch },
             check_diagnostics: false,
         })
     });
@@ -314,12 +299,12 @@ pub fn shut_group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], show
 /// Like [`shut_group`] directly over a borrowed slice of `FileDiff.Info` JSON objects (for
 /// `turn_diff`), avoiding cloning the slice into a synthetic `serde_json::Value` each frame.
 pub fn shut_files<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, call_id: &str, files: &[Value], shown: usize, closing: bool) -> El {
-    let call = Call::from_values(
+    let empty = opencode_kit::model::ToolPayload::default();
+    let call = Call::from_payload(
         call_id,
         "patch",
         &opencode_kit::model::ToolStatus::Completed,
-        &Value::Null,
-        &Value::Null,
+        &empty,
     );
     let single = [call];
     group_entries(s, p, cx, &call, &single, files.iter().filter_map(|f| changed(&call, f)), false, (shown, closing), (true, true), false)
@@ -450,15 +435,12 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
     let open = crate::disclosure::is_open(s, &k, default_open);
     let first_entry = &item.entries[0];
     let owner = first_entry.call;
-    let errors = if !first_entry.check_diagnostics || owner.summary().is_some_and(|sum| !sum.has_diagnostics) {
-        None
-    } else {
-        let owner_path = match owner.summary() {
-            Some(sum) => sum.path(),
-            None => path(owner.input()),
-        };
-        diagnostics(p, owner.metadata(), owner_path.unwrap_or(item.path))
-    };
+    let owner_sum = owner.summary();
+    let diag_file = owner_sum.path().unwrap_or(item.path);
+    let errors = first_entry
+        .check_diagnostics
+        .then(|| diagnostics(p, &owner_sum.diagnostics, diag_file))
+        .flatten();
     // The card's bottom corners round whichever section ends it: the errors, the change or the row.
     let end = errors.is_none();
     let top = if shape.first { RADIUS } else { 0.0 };
@@ -691,11 +673,9 @@ pub(super) fn counts_row_summary<S: TimelineHost>(
 /// `DiagnosticsDisplay` lists them (`[data-component="diagnostics"]`): 13/19.5 mono in
 /// `state-fg-danger` on `state-bg-danger`, 8 by 12 in, under a 0.5 pt `state-border-danger`
 /// divider.
-fn diagnostics(p: &Pal, metadata: &Value, file: &str) -> Option<El> {
-    let list: Vec<&Value> = metadata["diagnostics"][file].as_array()?.iter().filter(|d| d["severity"] == 1).take(3).collect();
-    if list.is_empty() {
-        return None;
-    }
+fn diagnostics(p: &Pal, diags: &[opencode_kit::model::ToolDiagnosticSummary], file: &str) -> Option<El> {
+    let mut iter = diags.iter().filter(|d| d.file.as_ref() == file).take(3).peekable();
+    iter.peek()?;
     let font = rune::TextStyle::new(13.0, 400.0).mono().lh(19.5);
     let label = rune::TextStyle::new(13.0, 530.0).mono().lh(19.5).tracking(-0.5);
     let mut box_ = col()
@@ -707,14 +687,13 @@ fn diagnostics(p: &Pal, metadata: &Value, file: &str) -> Option<El> {
         .fill(p.danger_bg)
         .border_sides([0.5, 0.0, 0.0, 0.0], p.danger_border)
         .border_layout();
-    for d in list {
-        let start = &d["range"]["start"];
-        let at = format!("[{}:{}]", start["line"].as_u64().unwrap_or(0) + 1, start["character"].as_u64().unwrap_or(0) + 1);
+    for d in iter {
+        let at = format!("[{}:{}]", d.line + 1, d.character + 1);
         box_ = box_.child(
             row().w_full().gap(6.0)
                 .child(text("ERROR").font(label).color(p.danger))
                 .child(text(at).font(font).color(p.danger))
-                .child(readable(p, text(d["message"].as_str().unwrap_or("").to_owned()).font(font).color(p.danger).wrap_anywhere().max_lines(3)).shrink().min_w(0.0)),
+                .child(readable(p, text(d.message.to_string()).font(font).color(p.danger).wrap_anywhere().max_lines(3)).shrink().min_w(0.0)),
         );
     }
     Some(box_)

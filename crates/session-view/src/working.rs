@@ -236,7 +236,7 @@ pub fn live_thoughts<'a>(messages: &'a [opencode_kit::model::Message], detail: &
                 }
                 Part::Tool { name, status, payload, .. }
                     if crate::activity::rules::rule_summary(name, payload.summary()).hidden
-                        || (crate::activity::rules::stopped_summary(status, payload.summary()) && payload.summary().empty_input) => {}
+                        || (crate::activity::rules::stopped_summary(status, payload.summary()) && payload.summary().empty_input()) => {}
                 _ => break 'walk,
             }
         }

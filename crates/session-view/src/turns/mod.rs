@@ -243,7 +243,7 @@ pub fn ends_in_thought(messages: &[opencode_kit::model::Message], detail: &Detai
             match part {
                 Part::Text { text } if text.trim().is_empty() => {}
                 Part::Reasoning { .. } => return true,
-                Part::Tool { name, status, payload, .. } if rules::rule_summary(name, payload.summary()).hidden || (rules::stopped_summary(status, payload.summary()) && payload.summary().empty_input) => {}
+                Part::Tool { name, status, payload, .. } if rules::rule_summary(name, payload.summary()).hidden || (rules::stopped_summary(status, payload.summary()) && payload.summary().empty_input()) => {}
                 _ => return false,
             }
         }
@@ -468,7 +468,7 @@ pub fn fold_with_flags<'a>(
                     if rule.hidden {
                         continue;
                     }
-                    if rules::stopped_summary(status, sum) && sum.empty_input {
+                    if rules::stopped_summary(status, sum) && sum.empty_input() {
                         if script_diffs {
                             place_changes(&mut out, &mut group, &mut at, &mut key, detail, (mi, pi), (&a.id, id, name, status, payload));
                         }
@@ -725,7 +725,7 @@ fn grouped_read(st: &Step) -> bool {
         let p = p.to_ascii_lowercase();
         [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif", ".bmp", ".ico"].iter().any(|e| p.ends_with(e))
     });
-    *t.status != ToolStatus::Error && !image && !sum.has_loaded_str && sum.repeat_count.is_none()
+    *t.status != ToolStatus::Error && !image && sum.loaded.is_empty() && sum.repeat_count.is_none()
 }
 
 /// An edit, write or patch that didn't fail: it joins the file card of the steps beside it.

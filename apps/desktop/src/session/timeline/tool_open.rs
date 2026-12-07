@@ -229,7 +229,12 @@ pub fn action(s: &App, p: &Pal, session: &str, call: &session_view::tools::Call)
         return None;
     }
     let directory = s.session(session).map(|i| i.directory.as_str()).unwrap_or("");
-    let t = target(name, status, call.input(), &Value::Null, directory)?;
+    let sum = call.summary();
+    let path = relative(sum.raw_file_or_path()?, directory)?;
+    let offset = sum.offset().and_then(|n| u64::try_from(n).ok()).map(|n| n.max(1) as u32);
+    let limit = sum.limit().and_then(|n| u64::try_from(n).ok());
+    let lines = offset.map(|a| (a, limit.map_or(a, |n| a + (n.max(1) as u32) - 1)));
+    let t = Target::File { path, lines };
     let step = id.to_owned();
     let ink = if s.tool_step_showing(id) { p.text } else { p.icon_muted };
     Some(rune::row()
@@ -268,7 +273,7 @@ impl App {
         let directory = self.session(sid).map(|i| i.directory.as_str()).unwrap_or("");
         self.transcripts.get(sid)?.messages.iter().find_map(|m| match m {
             opencode_kit::model::Message::Assistant(a) => a.parts.iter().find_map(|p| match p {
-                opencode_kit::model::Part::Tool { id: i, name, status, payload, .. } if i == id => target(name, status, payload.input(), payload.metadata(), directory),
+                opencode_kit::model::Part::Tool { id: i, name, status, payload, .. } if i == id => target(name, status, &payload.input(), &payload.metadata(), directory),
                 _ => None,
             }),
             _ => None,

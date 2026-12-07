@@ -48,7 +48,7 @@ pub fn view<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, status: &T
             .child(text(opencode_i18n::t!("ui.messagePart.questions.dismissed")).key("dismissed").font(UI).color(p.faint)),
         // Failed another way: the tool error card every other tool's failure shows.
         Some(_) => col().key(key).w_full().child(crate::tools::error::card(s, p, session, &crate::tools::Call::from_payload(id, "question", status, payload))),
-        None => answered(s, p, &key, payload.input(), payload.metadata()),
+        None => answered(s, p, &key, &payload.input(), &payload.metadata()),
     }
 }
 

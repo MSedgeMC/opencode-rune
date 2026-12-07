@@ -2,26 +2,23 @@
 //! session opens, as the app parsed them, with what its user messages keep beside them (files,
 //! path cards, comments, mentions, when each was sent). The app's database keeps one per open
 //! session and hands the shown one to the first frame, so a restored session paints its
-//! messages before any server answers, with no JSON to parse: decoding is a walk over
-//! length-prefixed fields.
+//! messages before any server answers, with no `serde_json::Value` trees built on boot.
 //!
 //! The layout is private to this module and versioned ([`VERSION`]): bytes of another version
 //! decode as none, and the session waits for the server as it would without a preview.
 
 use std::sync::Arc;
 
-mod raw;
-
-use serde_json::{Map, Value};
-pub(super) use raw::decode_value;
-
-use super::{Assistant, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice, NoticeKind, Outcome, Part, Retry, StepError, Tokens, ToolStatus};
+use super::{
+    Assistant, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice,
+    NoticeKind, Outcome, Part, Retry, StepError, Tokens, ToolPayload, ToolStatus,
+};
 use crate::mention::{MentionKind, UserMention};
 use crate::prompt::PathAttachment;
 use crate::quote::PromptComment;
 
 /// Bumped with every change to the layout.
-pub const VERSION: u8 = 5;
+pub const VERSION: u8 = 6;
 /// An inline file larger than this keeps its name and kind but not its bytes (the server's
 /// copy fills it in once it answers): a preview stays a few pages of the database.
 const INLINE_MAX: usize = 4 * 1024;
@@ -149,7 +146,10 @@ pub fn count(bytes: &[u8]) -> Option<usize> {
 }
 
 #[derive(Clone, Copy)]
-enum Extras { Restore, Skip }
+enum Extras {
+    Restore,
+    Skip,
+}
 
 fn read(bytes: &[u8], extras: Extras) -> Option<Vec<Message>> {
     let mut r = R { b: bytes, at: 0 };
@@ -194,13 +194,13 @@ impl W {
         self.n(v.len());
         self.0.extend_from_slice(v);
     }
-    fn os(&mut self, v: Option<&str>) {
+    pub(super) fn os(&mut self, v: Option<&str>) {
         self.b(v.is_some());
         if let Some(v) = v {
             self.s(v);
         }
     }
-    fn oi(&mut self, v: Option<i64>) {
+    pub(super) fn oi(&mut self, v: Option<i64>) {
         self.b(v.is_some());
         if let Some(v) = v {
             self.i(v);
@@ -248,8 +248,11 @@ impl<'a> R<'a> {
         self.at += n;
         Some(v)
     }
+    fn str_slice(&mut self) -> Option<&'a str> {
+        std::str::from_utf8(self.raw()?).ok()
+    }
     fn s(&mut self) -> Option<String> {
-        std::str::from_utf8(self.raw()?).ok().map(str::to_owned)
+        self.str_slice().map(str::to_owned)
     }
     fn os(&mut self) -> Option<Option<String>> {
         if self.b()? { self.s().map(Some) } else { Some(None) }
@@ -308,11 +311,19 @@ fn read_message(r: &mut R<'_>, extras: Extras) -> Option<Message> {
     Some(match r.u8()? {
         0 => {
             let (id, text) = (r.s()?, r.s()?);
-            match extras { Extras::Restore => read_user_extras(r, &id)?, Extras::Skip => skip_extras(r)? }
+            match extras {
+                Extras::Restore => read_user_extras(r, &id)?,
+                Extras::Skip => skip_extras(r)?,
+            }
             Message::User { id, text }
         }
         1 => Message::Assistant(read_assistant(r)?),
-        2 => Message::Note { id: r.s()?, text: r.s()?, failed: r.b()?, step: Box::new(read_assistant(r)?) },
+        2 => Message::Note {
+            id: r.s()?,
+            text: r.s()?,
+            failed: r.b()?,
+            step: Box::new(read_assistant(r)?),
+        },
         3 => Message::Compaction(Compaction {
             id: r.s()?,
             status: match r.u8()? {
@@ -343,7 +354,11 @@ fn user_extras(w: &mut W, id: &str) {
         w.s(&p.path);
     }
     let comments = crate::quote::user_comments(id);
-    w.s(&if comments.is_empty() { String::new() } else { serde_json::to_string(&*comments).unwrap_or_default() });
+    w.s(&if comments.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&*comments).unwrap_or_default()
+    });
     let mentions = crate::mention::user_mentions(id);
     w.n(mentions.len());
     for m in mentions.iter() {
@@ -362,10 +377,25 @@ fn user_extras(w: &mut W, id: &str) {
 }
 
 fn skip_extras(r: &mut R<'_>) -> Option<()> {
-    for _ in 0..r.n()? { r.raw()?; r.raw()?; r.raw()?; if r.b()? { r.raw()?; } }
-    for _ in 0..r.n()? { r.raw()?; r.raw()?; r.raw()?; }
+    for _ in 0..r.n()? {
+        r.raw()?;
+        r.raw()?;
+        r.raw()?;
+        if r.b()? {
+            r.raw()?;
+        }
+    }
+    for _ in 0..r.n()? {
+        r.raw()?;
+        r.raw()?;
+        r.raw()?;
+    }
     r.raw()?;
-    for _ in 0..r.n()? { r.n()?; r.n()?; r.u8()?; }
+    for _ in 0..r.n()? {
+        r.n()?;
+        r.n()?;
+        r.u8()?;
+    }
     r.oi()?;
     Some(())
 }
@@ -375,14 +405,18 @@ fn read_user_extras(r: &mut R<'_>, id: &str) -> Option<()> {
     if !files.is_empty() {
         super::set_user_files(id, files);
     }
-    let paths = (0..r.n()?).map(|_| Some(PathAttachment { name: r.s()?, mime: r.s()?, path: r.s()?, mentions: Vec::new() })).collect::<Option<Vec<_>>>()?;
+    let paths = (0..r.n()?)
+        .map(|_| Some(PathAttachment { name: r.s()?, mime: r.s()?, path: r.s()?, mentions: Vec::new() }))
+        .collect::<Option<Vec<_>>>()?;
     if !paths.is_empty() {
         crate::mention::set_user_path_attachments(id, paths);
     }
-    // Comments are few and rare: their own small JSON.
     let comments = r.s()?;
     if !comments.is_empty() {
-        crate::quote::set_user_comments(id, serde_json::from_str::<Vec<PromptComment>>(&comments).unwrap_or_default());
+        crate::quote::set_user_comments(
+            id,
+            serde_json::from_str::<Vec<PromptComment>>(&comments).unwrap_or_default(),
+        );
     }
     let mentions = (0..r.n()?)
         .map(|_| {
@@ -419,7 +453,9 @@ fn files(w: &mut W, files: &[Attachment]) {
 }
 
 fn read_files(r: &mut R<'_>) -> Option<Vec<Attachment>> {
-    (0..r.n()?).map(|_| Some(Attachment { mime: r.s()?, name: r.s()?, bytes: Arc::from(r.raw()?), media: r.os()? })).collect()
+    (0..r.n()?)
+        .map(|_| Some(Attachment { mime: r.s()?, name: r.s()?, bytes: Arc::from(r.raw()?), media: r.os()? }))
+        .collect()
 }
 
 fn tokens(w: &mut W, t: Option<&Tokens>) {
@@ -498,12 +534,38 @@ fn read_assistant(r: &mut R<'_>) -> Option<Assistant> {
     let tokens = read_tokens(r)?;
     let error = r.os()?;
     let failure = if r.b()? {
-        Some(StepError { kind: r.s()?, message: r.s()?, status: r.oi()?.and_then(|s| u16::try_from(s).ok()), retry_after_ms: r.oi()?, body: r.os()? })
+        Some(StepError {
+            kind: r.s()?,
+            message: r.s()?,
+            status: r.oi()?.and_then(|s| u16::try_from(s).ok()),
+            retry_after_ms: r.oi()?,
+            body: r.os()?,
+        })
     } else {
         None
     };
-    let retry = if r.b()? { Some(Retry { attempt: u32::try_from(r.n()?).ok()?, at: r.i()?, message: r.s()? }) } else { None };
-    Some(Assistant { id, completed, parts: parts.into(), text_phases: Vec::new(), cost, tokens, error, failure, retry, created: r.i()?, first_token: r.oi()?, streamed: r.oi()?, model: read_model(r)?, agent: r.os()?, changed: (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()? })
+    let retry = if r.b()? {
+        Some(Retry { attempt: u32::try_from(r.n()?).ok()?, at: r.i()?, message: r.s()? })
+    } else {
+        None
+    };
+    Some(Assistant {
+        id,
+        completed,
+        parts: parts.into(),
+        text_phases: Vec::new(),
+        cost,
+        tokens,
+        error,
+        failure,
+        retry,
+        created: r.i()?,
+        first_token: r.oi()?,
+        streamed: r.oi()?,
+        model: read_model(r)?,
+        agent: r.os()?,
+        changed: (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()?,
+    })
 }
 
 fn part(w: &mut W, p: &Part) {
@@ -529,9 +591,8 @@ fn part(w: &mut W, p: &Part) {
                 ToolStatus::Error => 3,
             });
             w.s(title);
-            raw::write_tool_input(w, payload);
             files(w, f);
-            raw::write_tool_metadata(w, payload);
+            payload.write_preview(w);
         }
     }
 }
@@ -550,9 +611,15 @@ fn read_part(r: &mut R<'_>) -> Option<Part> {
                 _ => ToolStatus::Error,
             };
             let title = r.s()?;
-            let (in_scan, in_bytes) = raw::read_binary_input(r, &name)?;
             let files = read_files(r)?;
-            let payload = raw::read_binary_metadata(r, in_scan, in_bytes)?;
+            let in_raw = r.str_slice()?;
+            let meta_raw = r.str_slice()?;
+            let content_out = r.os()?.map(String::into_boxed_str);
+            let meta_out = r.os()?.map(String::into_boxed_str);
+            let err = r.os()?.map(String::into_boxed_str);
+            let ran = r.oi()?;
+            let (_, payload) =
+                ToolPayload::from_preview(&name, in_raw, meta_raw, content_out, meta_out, err, ran);
             Part::Tool { id, name, status, title, files, payload }
         }
         _ => return None,
@@ -638,7 +705,9 @@ fn read_notice(r: &mut R<'_>) -> Option<Notice> {
         1 => NoticeKind::Model { model: read_model(r)??, previous: read_model(r)? },
         2 => NoticeKind::Moved { directory: r.s()?, previous: None },
         11 => NoticeKind::Moved { directory: r.s()?, previous: Some(r.s()?) },
-        3 => NoticeKind::Instructions { sources: (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()? },
+        3 => NoticeKind::Instructions {
+            sources: (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()?,
+        },
         4 => NoticeKind::Restart,
         5 => NoticeKind::Finished(Finished {
             agent: r.os()?,
@@ -664,73 +733,15 @@ fn read_notice(r: &mut R<'_>) -> Option<Notice> {
                 1 => Outcome::Error,
                 _ => Outcome::Cancelled,
             };
-            NoticeKind::Job { id, description, script: Some(outcome), required: outcome == Outcome::Error }
+            NoticeKind::Job {
+                id,
+                description,
+                script: Some(outcome),
+                required: outcome == Outcome::Error,
+            }
         }
         10 => NoticeKind::Job { id: r.s()?, description: r.s()?, script: None, required: true },
         _ => return None,
     };
     Some(Notice { id, kind })
-}
-
-/// A tool's input or state as a tagged tree (no text to parse back).
-pub(super) fn value(w: &mut W, v: &Value) {
-    match v {
-        Value::Null => w.0.push(0),
-        Value::Bool(b) => w.0.push(if *b { 2 } else { 1 }),
-        Value::Number(n) => match (n.as_i64(), n.as_f64()) {
-            (Some(i), _) => {
-                w.0.push(3);
-                w.i(i);
-            }
-            (None, Some(f)) => {
-                w.0.push(4);
-                w.f(f);
-            }
-            _ => w.0.push(0),
-        },
-        Value::String(s) => {
-            w.0.push(5);
-            w.s(s);
-        }
-        Value::Array(a) => {
-            w.0.push(6);
-            w.n(a.len());
-            for x in a {
-                value(w, x);
-            }
-        }
-        Value::Object(o) => {
-            w.0.push(7);
-            w.n(o.len());
-            for (k, x) in o {
-                w.s(k);
-                value(w, x);
-            }
-        }
-    }
-}
-
-pub(super) fn read_value(r: &mut R<'_>, depth: usize) -> Option<Value> {
-    if depth > 128 {
-        return None;
-    }
-    Some(match r.u8()? {
-        0 => Value::Null,
-        1 => Value::Bool(false),
-        2 => Value::Bool(true),
-        3 => Value::from(r.i()?),
-        4 => serde_json::Number::from_f64(r.f()?).map_or(Value::Null, Value::Number),
-        5 => Value::String(r.s()?),
-        6 => Value::Array((0..r.n()?).map(|_| read_value(r, depth + 1)).collect::<Option<Vec<_>>>()?),
-        7 => {
-            let n = r.n()?;
-            let mut m = Map::new();
-            for _ in 0..n {
-                let k = r.s()?;
-                m.insert(k, read_value(r, depth + 1)?);
-            }
-            Value::Object(m)
-        }
-        _ => return None,
-    })
 }

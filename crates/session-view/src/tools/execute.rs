@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::console::{capped, console};
 use super::plain::{linked, one_line_prefix, strip_ansi};
-use super::{Call, Ctx, Display, Fold, Press, Trigger, body, field, output, sub_key, trigger};
+use super::{Call, Ctx, Display, Fold, Press, Trigger, body, output, sub_key, trigger};
 use crate::TimelineHost;
 use crate::focus::FocusExt;
 use crate::palette::Pal;
@@ -63,10 +63,7 @@ pub fn script_output_text(c: &Call) -> String {
 
 /// Whether a flat `execute` block under `full_codemode` renders rows below its title line.
 pub(super) fn shows_flat_body(c: &Call, after_changes: bool) -> bool {
-    let any_calls = match c.summary() {
-        Some(sum) => sum.execute.as_deref().is_some_and(|e| e.has_any_tool_str),
-        None => c.metadata()["toolCalls"].as_array().is_some_and(|a| a.iter().any(|v| v["tool"].is_string())),
-    };
+    let any_calls = c.summary().execute.as_deref().is_some_and(|e| e.has_any_tool_str);
     let has_err = has_error(c);
     let has_out = !has_err && !after_changes && !script_output_cow(c).is_empty();
     any_calls || has_err || has_out
@@ -77,8 +74,7 @@ pub(super) fn shows_flat_body(c: &Call, after_changes: bool) -> bool {
 /// title locked open over flush-left calls in the UI sans face, with `Output` moving after the
 /// script's file changes when `after_changes` is true.
 pub fn execute<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_changes: bool) -> El {
-    let raw_calls = c.metadata()["toolCalls"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let any_calls = raw_calls.iter().any(|v| v["tool"].is_string());
+    let any_calls = c.summary().execute.as_deref().is_some_and(|e| e.has_any_tool_str);
     let error = error(c);
     let out = if error.is_some() || after_changes { std::borrow::Cow::Borrowed("") } else { script_output_cow(c) };
     let output_here = !out.is_empty();
@@ -86,13 +82,15 @@ pub fn execute<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_changes
     let mut d = Display::of(s, cx, c, opens);
     d.fold = if opens { Fold::Expanded } else { Fold::Collapsed };
     let t = Trigger { title: opencode_i18n::t!("ui.tool.execute").into(), compact: true, ..Default::default() };
-    let has_code = c.summary().map_or_else(|| field(c.input(), "code").is_some_and(|x| !x.trim_end().is_empty()), |sum| sum.has_code);
+    let has_code = c.summary().has_code();
     let view_code = (has_code && *c.status != ToolStatus::Pending).then(|| view_code_button::<S>(p, cx.session, c.id).ml(4.0));
     let line = trigger(s, p, cx, c, d, t, Press::None, view_code);
     let root = col().w_full().hover_group_focus().hover_motion(INSTANT, INSTANT).child(line);
     if !opens {
         return root;
     }
+    let meta = c.metadata();
+    let raw_calls = meta["toolCalls"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let (presses, limit) = shown_calls(s, c.id);
     let total = if any_calls { raw_calls.iter().filter(|v| v["tool"].is_string()).count() } else { 0 };
     let hidden = total.saturating_sub(limit);
@@ -135,11 +133,7 @@ pub fn shown_calls<S: TimelineHost>(s: &S, id: &str) -> (usize, usize) {
 
 /// Whether an `execute` call failed, without allocating or stripping ANSI.
 pub fn has_error(c: &Call) -> bool {
-    *c.status == ToolStatus::Error
-        || match c.summary() {
-            Some(sum) => sum.meta_error == Some(true),
-            None => c.metadata()["error"] == Value::Bool(true),
-        }
+    *c.status == ToolStatus::Error || c.summary().meta_error == Some(true)
 }
 
 fn calls_key(id: &str) -> String {

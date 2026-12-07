@@ -38,10 +38,9 @@ pub use inbox::{Delivery, Inbox, InboxChange, InboxItem, NoticeEffect, NoticeEve
 pub use job::{JobInfo, JobKind, JobKindFilter, JobListQuery, JobLoadPhase, JobStatus, JobTime, JobTracker, JobTrackerEffect, JobTrackerEvent, is_job_event, merge_job_list, parse_job, parse_job_updated, parse_jobs};
 pub use notice::{Finished, Notice, NoticeKind, Outcome, Retry, StepError, is_notice_event, parse_inbox_notice};
 pub use parse::{MessageStub, MessageStubKind, WireMessagePage, parse_fixture_json, parse_message, parse_message_owned, parse_messages, parse_messages_owned, parse_messages_slice, parse_projects, parse_session, parse_sessions, parse_wire_page};
-use parse::tool_title;
 pub use pending::{Field, FieldKind, FieldOption, Pending, parse_form, parse_permission};
 pub use plugin::{PluginFeatures, PluginInfo, PluginSource, PluginState, SkillInfo, parse_plugin, parse_plugins, parse_skill, parse_skills, plugin_labels};
-pub use tool::{CODEMODE_LLM_TOOL, CODEMODE_SEARCH_TOOL, CollapsedCallSummary, ExecuteGroupFacts, ExecuteScriptCounts, ExecuteSummary, FLATTEN_THRESHOLD, FileChangeStatus, ToolFileSummary, ToolPayload, ToolSummary, current_tool_name, normalize_codemode_tool_name, normalize_execute_input_str, normalize_execute_input_value, shell_message, split_tool_namespace, tool_error, tool_error_metadata, tool_output, tool_ran};
+pub use tool::{CODEMODE_LLM_TOOL, CODEMODE_SEARCH_TOOL, CollapsedCallSummary, ExecuteGroupFacts, ExecuteScriptCounts, ExecuteSummary, FLATTEN_THRESHOLD, CustomInputSummary, FileChangeStatus, InputScanResult, ToolDiagnosticSummary, ToolFileSummary, ToolPayload, ToolSummary, current_tool_name, normalize_codemode_tool_name, normalize_execute_input_str, normalize_execute_input_value, shell_message, split_tool_namespace, tool_error, tool_error_metadata, tool_output, tool_ran};
 use tool::{keep_tool_error, keep_tool_output, keep_tool_output_owned, keep_tool_ran};
 pub use transcript::{Transcript, UNSEEN};
 pub use crate::project::{LocationInfo, ProjectMeta, add_project_sandbox, parse_location, parse_managed_worktrees, parse_project, parse_worktrees, project_git, project_meta, project_sandboxes, project_sandboxes_version, set_project_sandboxes};

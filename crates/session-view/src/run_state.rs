@@ -214,7 +214,7 @@ fn running(p: &Part) -> Option<Call> {
     let sum = payload.summary();
     Some(match crate::activity::rules::current_name(name) {
         "shell" => Call::Shell,
-        "subagent" if sum.input_background == Some(true) => return None,
+        "subagent" if sum.input_background() == Some(true) => return None,
         "subagent" => Call::Subagent,
         "execute" if sum.meta_background == Some(true) => Call::Script,
         _ => Call::Other,

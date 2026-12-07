@@ -4,7 +4,7 @@
 
 use rune::{El, Tx, col, el, row, text};
 
-use super::{Call, directory, field, file_name, files_count, path};
+use super::{Call, directory, file_name, files_count};
 use crate::TimelineHost;
 use crate::focus::FocusExt;
 use crate::palette::Pal;
@@ -156,25 +156,27 @@ fn name(c: &Call) -> String {
 /// What the call was working on, as its own trigger's subtitle says it (`toolErrorSubtitle`),
 /// whole: the trigger shows its first line.
 fn subtitle<S: TimelineHost>(s: &S, session: &str, c: &Call) -> Option<String> {
+    let sum = c.summary();
+    fn non_empty(v: Option<&str>) -> Option<&str> { v.filter(|x| !x.is_empty()) }
     let text = match c.name {
-        "shell" | "bash" => field(c.input(), "command").or_else(|| field(c.metadata(), "command"))?.to_owned(),
-        "read" | "edit" | "multiedit" | "write" => file_name(path(c.input())?).to_owned(),
-        "list" | "glob" | "grep" => directory(s, session, path(c.input()).unwrap_or(s.session_directory(session).unwrap_or("/")))?,
-        "webfetch" => field(c.input(), "url")?.to_owned(),
-        "websearch" => field(c.input(), "query")?.to_owned(),
+        "shell" | "bash" => non_empty(sum.command()).or_else(|| sum.meta_command())?.to_owned(),
+        "read" | "edit" | "multiedit" | "write" => file_name(sum.path()?).to_owned(),
+        "list" | "glob" | "grep" => directory(s, session, sum.path().unwrap_or(s.session_directory(session).unwrap_or("/")))?,
+        "webfetch" => non_empty(sum.url())?.to_owned(),
+        "websearch" => sum.query()?.to_owned(),
         "skill" => super::lists::skill_name(c)?.to_owned(),
         "patch" | "apply_patch" => {
-            let n = c.summary().and_then(|sum| sum.files_len).unwrap_or_else(|| c.metadata()["files"].as_array().map_or(0, Vec::len));
+            let n = sum.files_len.unwrap_or(0);
             if n == 0 {
                 return None;
             }
             files_count(n)
         }
-        "question" => match c.input()["questions"].as_array().map_or(0, Vec::len) {
+        "question" => match sum.questions_len().unwrap_or(0) {
             0 => return None,
             n => format!("{n} {}", opencode_i18n::plural_text(opencode_i18n::plural_key!("ui.common.question"), n as u64)),
         },
-        "subagent" | "task" => field(c.input(), "description")?.to_owned(),
+        "subagent" | "task" => non_empty(sum.description())?.to_owned(),
         _ => return None,
     };
     Some(text).filter(|t| !t.is_empty())

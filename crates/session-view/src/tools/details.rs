@@ -688,7 +688,7 @@ fn format_execute_output(output: &str) -> (String, Option<usize>) {
 fn is_viewable_execute(part: &Part) -> Option<&str> {
     match part {
         Part::Tool { id, name, status, payload, .. }
-            if name == "execute" && *status != ToolStatus::Pending && payload.summary().has_code =>
+            if name == "execute" && *status != ToolStatus::Pending && payload.summary().has_code() =>
         {
             Some(id.as_str())
         }
@@ -769,7 +769,8 @@ fn find(t: &opencode_kit::model::Transcript, id: &str) -> Option<Details> {
                 let t = norm(&super::plain::clean(super::output(&c))).trim_end().to_owned();
                 if t.is_empty() || t == "undefined" { String::new() } else { t }
             };
-            let code = norm(payload.input()["code"].as_str().unwrap_or("")).trim_end().to_owned();
+            let inp = payload.input();
+            let code = norm(inp["code"].as_str().unwrap_or("")).trim_end().to_owned();
             Some(Details { id: id.to_owned(), code, output, error, status: status.clone() })
         }
         _ => None,

@@ -46,12 +46,6 @@ pub fn from_str<T: DeserializeOwned>(text: &str) -> Result<T, serde_json::Error>
     }
 }
 
-fn invalid_utf8_error(bytes: &[u8]) -> serde_json::Error {
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .err()
-        .unwrap_or_else(|| serde::de::Error::custom("invalid UTF-8"))
-}
-
 /// Decodes UTF-8 JSON `bytes` through `parse` (allowing zero-copy `&str` / `&RawValue`
 /// borrowing). Sanitizes any unpaired `\uD800`–`\uDFFF` escapes up front so raw JSON sub-slices
 /// retained inside [`crate::model::ToolPayload`] never fail later summary or `Value` scans.
@@ -60,13 +54,12 @@ pub fn parse_utf8_with<T>(
     mut parse: impl FnMut(&str) -> Result<T, serde_json::Error>,
 ) -> Result<T, serde_json::Error> {
     if let Some(sanitized) = sanitize_lone_surrogates(bytes) {
-        let clean = std::str::from_utf8(&sanitized).map_err(|_| invalid_utf8_error(bytes))?;
+        let clean = std::str::from_utf8(&sanitized).map_err(serde::de::Error::custom)?;
         return parse(clean);
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| invalid_utf8_error(bytes))?;
+    let text = std::str::from_utf8(bytes).map_err(serde::de::Error::custom)?;
     parse(text)
 }
-
 /// Fast-path precheck: every UTF-16 surrogate escape (`\uD800`–`\uDFFF`) begins with `\ud` or
 /// `\uD`. Advancing by 1 byte after each `\` ensures an escaped backslash before `\ud800`
 /// (`"\\\ud800"`) is never missed while skipping buffers with no `\ud`/`\uD` in one SIMD pass.

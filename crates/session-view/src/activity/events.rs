@@ -4,7 +4,6 @@
 //! their commands once opened.
 
 use opencode_kit::model::{Notice, NoticeKind, Outcome, ToolStatus};
-use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -33,10 +32,6 @@ pub struct Event {
     pub session: Option<String>,
     pub shell: Option<String>,
     pub count: Option<u64>,
-}
-
-fn text(v: &Value) -> Option<String> {
-    v.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
 /// What a subagent or background shell call says happened (`toolEvent`), without expanding raw
@@ -71,46 +66,11 @@ pub fn tool_event_summary(
     let background = if subagent {
         summary.meta_status() != Some("completed")
     } else {
-        summary.meta_status() == Some("running") || summary.input_background == Some(true)
+        summary.meta_status() == Some("running") || summary.input_background() == Some(true)
     };
     let verb = if background { Verb::Started } else { Verb::Ran };
     if *status == ToolStatus::Error {
         if super::rules::stopped_summary(status, summary) {
-            return Some(item(Verb::Stopped, false));
-        }
-        return Some(item(verb, true));
-    }
-    if follow_up {
-        return Some(item(Verb::Updated, false));
-    }
-    Some(item(verb, false))
-}
-
-/// What a subagent or background shell call says happened (`toolEvent`).
-pub fn tool_event(name: &str, title: &str, status: &ToolStatus, input: &Value, metadata: &Value) -> Option<Event> {
-    let kind = if super::rules::current_name(name) == "shell" { Kind::Shell } else { Kind::Subagent };
-    if *status == ToolStatus::Pending {
-        return None;
-    }
-    let subagent = kind == Kind::Subagent;
-    let follow_up = subagent && text(&input["sessionID"]).is_some();
-    let item = |verb, failed| Event {
-        verb,
-        kind,
-        failed,
-        title: text(if subagent { &input["description"] } else { &input["command"] }).or_else(|| (subagent && !title.is_empty()).then(|| title.to_owned())),
-        agent: if subagent { text(&input["agent"]).or_else(|| text(&input["subagent_type"])) } else { None },
-        session: if subagent { opencode_kit::model::subagent_session(input, metadata).map(str::to_owned) } else { None },
-        shell: if subagent { None } else { text(&metadata["shellID"]) },
-        count: crate::turns::codemode::repeat_count_of(metadata),
-    };
-    if *status == ToolStatus::Running {
-        return Some(item(if follow_up { Verb::Updated } else { Verb::Started }, false));
-    }
-    let background = if subagent { metadata["status"] != "completed" } else { metadata["status"] == "running" || input["background"] == true };
-    let verb = if background { Verb::Started } else { Verb::Ran };
-    if *status == ToolStatus::Error {
-        if super::rules::stopped(status, metadata) {
             return Some(item(Verb::Stopped, false));
         }
         return Some(item(verb, true));

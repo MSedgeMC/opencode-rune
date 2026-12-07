@@ -46,33 +46,6 @@ pub fn parse_sessions(v: &Value) -> Vec<SessionInfo> {
     v["data"].as_array().or_else(|| v.as_array()).into_iter().flatten().map(parse_session).collect()
 }
 
-pub(super) fn tool_title(name: &str, input: &Value) -> String {
-    let get = |k: &str| input[k].as_str().map(str::to_owned);
-    let short = |p: String| {
-        if p.split(crate::path::SEPARATORS).count() > 3 {
-            crate::path::tail(&p, 2).to_owned()
-        } else {
-            p
-        }
-    };
-    let t = match name {
-        "shell" | "bash" => get("description").or_else(|| get("command")),
-        "read" | "write" | "edit" => get("filePath").or_else(|| get("path")).map(short),
-        "grep" | "glob" => get("pattern"),
-        "task" | "subagent" => get("description").or_else(|| get("prompt")),
-        "webfetch" => get("url"),
-        "skill" => get("name").or_else(|| get("id")),
-        _ => None,
-    };
-    let t = t.unwrap_or_default();
-    let line = t.lines().next().unwrap_or("").trim().to_owned();
-    if line.chars().count() > 120 {
-        line.chars().take(119).collect::<String>() + "…"
-    } else {
-        line
-    }
-}
-
 pub(super) fn tool_status_str(s: &str) -> ToolStatus {
     match s {
         "completed" => ToolStatus::Completed,
@@ -101,8 +74,8 @@ fn parse_part(c: &Value) -> Option<Part> {
             keep_tool_error(&mut metadata, &c["state"]["error"]);
             keep_tool_output(&mut metadata, &c["state"]["content"]);
             keep_tool_ran(&mut metadata, &c["time"]);
-            let title = tool_title(&name, &input);
             let payload = ToolPayload::new(&name, input, metadata);
+            let title = payload.title(&name);
             Part::Tool {
                 id: s(&c["id"]),
                 title,
@@ -258,8 +231,8 @@ fn parse_part_owned(mut c: Value) -> Option<Part> {
                 }
             }
             keep_tool_ran(&mut metadata, &c["time"]);
-            let title = tool_title(&name, &input);
             let payload = ToolPayload::new(&name, input, metadata);
+            let title = payload.title(&name);
             Part::Tool { id, title, name, status, files, payload }
         }
         _ => return None,

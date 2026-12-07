@@ -7,7 +7,6 @@
 
 use opencode_kit::model::{ToolFileSummary, ToolPayload, ToolStatus};
 use rune::{El, col};
-use serde_json::Value;
 
 use super::{Call, Ctx};
 use crate::TimelineHost;
@@ -17,12 +16,6 @@ use crate::palette::Pal;
 /// card's call and disclosure key.
 pub fn change_id(msg: &str, script: &str, index: usize) -> String {
     format!("{msg}-{script}-file-{index}")
-}
-
-/// Whether change `file` draws as a card rather than a row of counts.
-pub fn is_card(file: &Value) -> bool {
-    use crate::activity::rules::count;
-    file["patch"].is_string() && (count(&file["additions"]) > 0 || count(&file["deletions"]) > 0)
 }
 
 /// Between a patch group and whatever is beside it (`--timeline-gap-s`, `timeline-next.css`).

@@ -462,7 +462,7 @@ fn script_line<S: TimelineHost>(s: &S, id: &str) -> Option<String> {
             _ => None,
         }).flat_map(|a| a.parts.iter().rev()).find_map(|p| match p {
             Part::Tool { name, payload, .. } if name == "execute" && payload.summary().job_id() == Some(id) => {
-                payload.summary().code_first_line.as_deref().map(crate::tools::plain::one_line)
+                payload.summary().code_first_line().map(crate::tools::plain::one_line)
             }
             _ => None,
         })
