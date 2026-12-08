@@ -41,8 +41,6 @@ const LINE: f32 = 4.0;
 /// From the last line's box to the buttons: their filled faces have no half-leading, so 16
 /// here reads as the 12 between lines of words.
 const ACTIONS: f32 = 16.0;
-/// Room the patterns' list keeps under its last line, inside its scroller, for the edge fade.
-const PATTERNS_TAIL: f32 = 8.0;
 /// A long list of patterns scrolls inside the dock past this height (`message-part.css:1748`, `opencode#68043`).
 const PATTERNS_MAX_H: f32 = 240.0;
 /// The tool's arguments scroll past this (`permission-input`'s `max-height`).
@@ -321,11 +319,10 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         }));
         crate::scroller::scroller("permission-input").build::<S>(p, col().w_full().max_h(INPUT_MAX_H).mt(GROUP - LINE), list)
     });
-    let tail = if resources.is_empty() { 0.0 } else { PATTERNS_TAIL };
     let patterns = (!resources.is_empty()).then(|| {
         // The user approves every command in this list, so its scrollbar thumb stays visible without
         // hover whenever the list overflows (`message-part.css:1747-1766`, `opencode#68250`).
-        let list = col().key("permission-pattern-list").w_full().gap(6.0).pb(PATTERNS_TAIL).children(resources.iter().enumerate().map(|(i, r)| {
+        let list = col().key("permission-pattern-list").w_full().gap(6.0).children(resources.iter().enumerate().map(|(i, r)| {
             text(r.clone()).key(format!("pattern-{i}")).font(CODE).color(p.text).wrap_anywhere()
         }));
         crate::scroller::scroller("permission-patterns")
@@ -350,10 +347,8 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     let footer = row()
         .key("permission-footer")
         .w_full()
-        .pt(ACTIONS - tail)
-        .pr(INSET)
-        .pb(INSET)
-        .pl(INSET)
+        .padding(INSET)
+        .pt(ACTIONS)
         .center_y()
         .child(spacer())
         .child(
