@@ -42,7 +42,10 @@ impl ForkHost for App {
     }
 
     fn insert_transcript(&mut self, session: String, transcript: Transcript) {
-        self.transcripts.insert(session, transcript);
+        self.transcript_edits.edit_or_insert(&mut self.transcripts, &session, |t, _| {
+            *t = transcript;
+            (Some(0), ())
+        });
     }
 
     fn open_session(&mut self, session: &str, tx: &mut Tx) {
@@ -107,10 +110,14 @@ impl App {
     }
 
     pub fn fork_from(&mut self, session: &str, message_id: &str, tx: &mut Tx) -> bool {
+        self.unpack_all_cold(session);
         fork_from(self, session, message_id, tx)
     }
 
     pub fn open_fork_dialog(&mut self, tx: &mut Tx) -> bool {
+        if let Some(id) = self.active_session_id().map(str::to_owned) {
+            self.unpack_all_cold(&id);
+        }
         open(self, tx)
     }
 

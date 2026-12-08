@@ -36,6 +36,18 @@ fn error(status: &ToolStatus, payload: &ToolPayload) -> Option<String> {
     Some(e.replace("Error: ", "").trim().to_owned()).filter(|e| !e.is_empty())
 }
 
+/// Whether the question row renders an expanded body below its 28 pt header line.
+pub(crate) fn is_open<S: TimelineHost>(s: &S, id: &str, status: &ToolStatus, payload: &ToolPayload) -> bool {
+    match error(status, payload) {
+        Some(e) if e.contains("dismissed this question") => false,
+        Some(_) => {
+            let call = crate::tools::Call::from_payload(id, "question", status, payload);
+            crate::disclosure::is_open(s, &crate::tools::key(id), crate::tools::default_open(s, &call))
+        }
+        None => cached_answers(payload).1.is_some() && crate::disclosure::is_open(s, &format!("question-{id}"), true),
+    }
+}
+
 pub fn view<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, status: &ToolStatus, payload: &ToolPayload) -> El {
     let key = format!("question-{id}");
     match error(status, payload) {
@@ -116,7 +128,7 @@ fn answered<S: TimelineHost>(s: &S, p: &Pal, key: &str, payload: &ToolPayload) -
         let answers = crate::disclosure::reveal(s.knobs(), col().key("answers").w_full().pl(12.0).pt(8.0).pb(4.0).gap(12.0).children(items));
         // Shutting, the answers' height drops now so the row springs at once, while they stay
         // painted under its clip until the fold lands.
-        c = c.child(if shutting { crate::disclosure::closing_holder(answers) } else { answers });
+        c = c.child(crate::disclosure::body_slot(answers, shutting));
     }
     c
 }

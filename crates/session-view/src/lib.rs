@@ -627,6 +627,7 @@ pub fn poll_math<S: TimelineHost>(s: &S) -> bool {
 /// All ⌘⇧K knob groups owned by `session-view`.
 pub const KNOB_GROUPS: &[rune_knobs::Group] = &[
     knobs::TIMELINE_GROUP,
+    knobs::TABLES,
     disclosure::GROUP,
     knobs::WORKING,
     compaction::GROUP,

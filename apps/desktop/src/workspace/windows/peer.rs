@@ -239,11 +239,7 @@ impl ServerPeer {
             .data
             .transcripts
             .values()
-            .flat_map(|t| t.messages.iter())
-            .filter_map(|m| match m {
-                opencode_kit::model::Message::User { id, .. } => Some(id.clone()),
-                _ => None,
-            })
+            .flat_map(|t| t.user_message_ids().into_iter().map(str::to_owned))
             .chain(vault.data.inboxes.values().flat_map(|i| i.items.iter().map(|it| it.id.clone())))
             .collect()
     }
@@ -278,11 +274,7 @@ impl Link {
         local
             .transcripts
             .values()
-            .flat_map(|t| t.messages.iter())
-            .filter_map(|m| match m {
-                opencode_kit::model::Message::User { id, .. } => Some(id.clone()),
-                _ => None,
-            })
+            .flat_map(|t| t.user_message_ids().into_iter().map(str::to_owned))
             .chain(local.inboxes.values().flat_map(|i| i.items.iter().map(|it| it.id.clone())))
             .collect()
     }
@@ -353,6 +345,31 @@ impl Link {
             None => {
                 let local = self.local.borrow();
                 Some(f(Tracked::untracked(&local.sessions), Tracked::untracked(&local.running)))
+            }
+        }
+    }
+
+    /// Shared [`ServerPeer`] pointer identity for deduplicating memory accounting across servers.
+    pub(crate) fn peer_id(&self) -> Option<usize> {
+        self.peer.as_ref().map(|p| Rc::as_ptr(p) as usize)
+    }
+
+    /// Reads this server's `sessions` and `transcripts` without swapping or subscribing when its
+    /// vault is at home (or local before joining a peer).
+    pub(crate) fn with_home_data<R>(
+        &self,
+        f: impl FnOnce(&[SessionInfo], &HashMap<String, Transcript>) -> R,
+    ) -> Option<R> {
+        match &self.peer {
+            Some(peer) => {
+                let vault = peer.vault.try_borrow().ok()?;
+                (vault.at == At::Home).then(|| {
+                    f(Tracked::untracked(&vault.data.sessions), Tracked::untracked(&vault.data.transcripts))
+                })
+            }
+            None => {
+                let local = self.local.try_borrow().ok()?;
+                Some(f(Tracked::untracked(&local.sessions), Tracked::untracked(&local.transcripts)))
             }
         }
     }

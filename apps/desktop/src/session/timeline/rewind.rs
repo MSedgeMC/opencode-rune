@@ -26,6 +26,9 @@ impl RewindHost for App {
     }
 
     fn set_session_revert(&mut self, session: &str, revert: Option<String>) {
+        if let Some(boundary) = revert.as_deref() {
+            self.unpack_cold_for_revert(session, boundary);
+        }
         if let Some(info) = self.sessions.iter_mut().find(|i| i.id == session) {
             info.revert = revert;
         }
@@ -52,6 +55,22 @@ impl RewindHost for App {
     }
 
     fn apply_draft(&mut self, session: &str, draft: SavedDraft) {
+        // Leave any open queue edit first so `Queue` doesn't stay `Editing` over the rewound
+        // prompt (which would also make `capture_draft` read `edit.stash` on rollback), without
+        // letting a stashed shell mode undo `exit_shell`.
+        if let Some(
+            crate::queue::machine::State::Editing { edit }
+            | crate::queue::machine::State::EditingWhileMutating { edit, .. },
+        ) = self
+            .kernel
+            .slots
+            .get_mut(&crate::queue::QUEUE_OPS)
+            .get_mut(session)
+            .map(|q| &mut q.state)
+        {
+            edit.stash.shell = false;
+        }
+        self.leave_session_queue_edit(session);
         App::apply_draft(self, session, draft);
     }
 
@@ -170,8 +189,15 @@ impl RewindHost for App {
 impl App {
     /// Captures `session`'s current composer draft, attachments and quotes.
     pub fn capture_draft(&self, session: &str) -> SavedDraft {
-        if let Some((stash, _, _)) = self.active_queue_edit_stash(session) {
-            return SavedDraft { entry: Entry { text: stash.entry.text, pills: stash.entry.pills }, caret: stash.caret, files: stash.files, paths: stash.paths, quotes: stash.quotes };
+        if let Some((stash, context, _)) = self.active_queue_edit_stash(session) {
+            return SavedDraft {
+                entry: Entry { text: stash.entry.text, pills: stash.entry.pills },
+                caret: stash.caret,
+                files: stash.files,
+                paths: stash.paths,
+                context,
+                quotes: stash.quotes,
+            };
         }
         if self.composer_holds(session) {
             return SavedDraft {
@@ -179,6 +205,7 @@ impl App {
                 caret: self.composer.range().1.min(self.composer.text.len()),
                 files: self.composer_ext.attach.files.clone(),
                 paths: self.composer_ext.attach.paths.clone(),
+                context: self.composer_ext.attach.context.clone(),
                 quotes: self.kernel.slots.get(&crate::quote::QUOTE).quotes(),
             };
         }
@@ -186,7 +213,7 @@ impl App {
         let text = r.drafts.get(session).cloned().unwrap_or_default();
         let parked = r.parked.get(session).cloned().unwrap_or_default();
         let caret = parked.caret.filter(|&c| text.is_char_boundary(c)).unwrap_or(text.len());
-        SavedDraft { entry: Entry { text, pills: parked.pills }, caret, files: parked.files, paths: parked.paths, quotes: parked.quotes }
+        SavedDraft { entry: Entry { text, pills: parked.pills }, caret, files: parked.files, paths: parked.paths, context: parked.context, quotes: parked.quotes }
     }
 
     /// Replaces `session`'s composer draft, attachments and quotes (now if open, or for when it opens).
@@ -199,7 +226,7 @@ impl App {
             Some(draft.caret),
             draft.files,
             draft.paths,
-            Vec::new(),
+            draft.context,
             draft.quotes,
         );
         self.park_draft(session.to_owned(), draft.entry.text, parked);
@@ -211,6 +238,7 @@ impl App {
         self.composer.focused = focused;
         self.composer_ext.attach.files = draft.files;
         self.composer_ext.attach.paths = draft.paths;
+        self.composer_ext.attach.context = draft.context;
         let _ = self.kernel.slots.get_mut(&crate::quote::QUOTE).take();
         for q in draft.quotes {
             self.kernel.slots.get_mut(&crate::quote::QUOTE).push(q);
@@ -230,10 +258,16 @@ impl App {
     }
 
     pub fn undo_last(&mut self, tx: &mut Tx) -> bool {
+        if let Some(id) = self.active_session_id().map(str::to_owned) {
+            self.unpack_all_cold(&id);
+        }
         undo_last(self, tx)
     }
 
     pub fn redo_revert(&mut self, tx: &mut Tx) -> bool {
+        if let Some(id) = self.active_session_id().map(str::to_owned) {
+            self.unpack_all_cold(&id);
+        }
         redo_revert(self, tx)
     }
 
@@ -251,6 +285,9 @@ impl App {
     }
 
     pub(crate) fn commit_staged_revert(&mut self, session: &str) -> bool {
+        if let Some(boundary) = self.session(session).and_then(|i| i.revert.clone()) {
+            self.unpack_cold_for_revert(session, &boundary);
+        }
         commit_staged_revert(self, session)
     }
 
