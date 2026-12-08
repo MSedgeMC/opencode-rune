@@ -30,13 +30,16 @@ if (-not $TargetDir) {
 $TargetDir = [IO.Path]::GetFullPath($TargetDir)
 if (-not $Out) { $Out = Join-Path $TargetDir 'package' }
 
-$CefVersion = '156.0.26+g8ea0c73+chromium-156.0.8078.88'
+# CEF archives: the Magnetite release carries the proprietary codecs (H.264, AAC, HEVC) the
+# official builds leave out; it publishes no windows-arm64 build, so that target keeps the stock
+# Spotify build, without them. CEF_DIST_BASE_URL overrides the Magnetite release.
+$CefDistBaseUrl = if ($env:CEF_DIST_BASE_URL) { $env:CEF_DIST_BASE_URL } else { 'https://github.com/magnetite-browser/magnetite-cef/releases/download/156.0.31-19' }
 $Targets = @{
-  x64   = @{ Platform = 'windows64'; Dir = 'cef_windows_x86_64'; Triple = 'x86_64-pc-windows-msvc'; Sha256 = '2b0aa070793a6bb858b737f5edf9cb01a3ef7b9adcad5efe1e08affaf250f809' }
-  arm64 = @{ Platform = 'windowsarm64'; Dir = 'cef_windows_aarch64'; Triple = 'aarch64-pc-windows-msvc'; Sha256 = 'de261a5a24862082c1a0bfd7ffb6a0bb2c074bced7598b3bd69e3cdbadbb395d' }
+  x64   = @{ Platform = 'windows64'; Dir = 'cef_windows_x86_64'; Triple = 'x86_64-pc-windows-msvc'; Sha256 = '43488fe9b72f25f2d0a22f30d5210f62c07250f5f0954b322d289fa82ff88497'; CefVersion = '156.0.31+ge603d97+chromium-156.0.8078.146'; BaseUrl = $CefDistBaseUrl }
+  arm64 = @{ Platform = 'windowsarm64'; Dir = 'cef_windows_aarch64'; Triple = 'aarch64-pc-windows-msvc'; Sha256 = '2aa778651c3720e9ee1a53e568540d65cabfe94cc371a5cb6b64f5c3ec5b51bc'; CefVersion = '156.0.31+ge603d97+chromium-156.0.8078.100'; BaseUrl = 'https://cef-builds.spotifycdn.com' }
 }
 $T = $Targets[$Arch]
-$CefBuild = $CefVersion.Split('+')[0]
+$CefBuild = $T.CefVersion.Split('+')[0]
 
 $installer = Get-Content -Raw (Join-Path $Repo 'crates\browser-pane\src\installer.rs')
 $Revision = [regex]::Match($installer, 'pub const ENGINE_REVISION: u32 = (\d+);').Groups[1].Value
@@ -44,7 +47,7 @@ if (-not $Revision) { throw 'ENGINE_REVISION not found in crates/browser-pane/sr
 $Version = "$CefBuild.$Revision"
 $lock = Get-Content -Raw (Join-Path $Engine 'Cargo.lock')
 if ($lock -notmatch "name = `"cef-dll-sys`"\r?\nversion = `"[^`"]+\+$([regex]::Escape($CefBuild))`"") {
-  throw "Cargo.lock's cef-dll-sys isn't CEF ${CefBuild}: update `$CefVersion and the SHA-256s here with it."
+  throw "Cargo.lock's cef-dll-sys isn't CEF ${CefBuild}: update the CEF version and the SHA-256s here with it."
 }
 
 $cefRuntimeFiles = @('libcef.dll', 'dxcompiler.dll', 'resources.pak', 'icudtl.dat', 'chrome_200_percent.pak', 'v8_context_snapshot.bin', 'chrome_100_percent.pak', 'CREDITS.html', 'LICENSE.txt')
@@ -85,13 +88,20 @@ if (-not $ArchiveOnly) {
 # 1. CEF, laid out as cef-dll-sys expects it under CEF_PATH (<build>\<dir>, with archive.json).
 $env:CEF_PATH = Join-Path $TargetDir 'cef'
 $cefDir = Join-Path $env:CEF_PATH "$CefBuild\$($T.Dir)"
-$archiveName = "cef_binary_${CefVersion}_$($T.Platform)_minimal.tar.bz2"
+$archiveName = "cef_binary_$($T.CefVersion)_$($T.Platform)_minimal.tar.bz2"
+# cef-dll-sys downloads Spotify's stock 156.0.31 into the same folder when a build runs without this
+# script first; it has no codecs, so it must not be packaged in place of the pinned build.
+if ((Test-Path (Join-Path $cefDir 'archive.json')) -and
+    -not (Select-String -Quiet -SimpleMatch -Pattern "cef_binary_$($T.CefVersion)_$($T.Platform)_minimal.tar.bz2" -Path (Join-Path $cefDir 'archive.json'))) {
+  Write-Host "Replacing $cefDir: not the pinned codec build"
+  Remove-Item -Recurse -Force $cefDir
+}
 if (-not (Test-Path (Join-Path $cefDir 'archive.json'))) {
   $download = Join-Path $env:CEF_PATH $archiveName
   if (-not (Test-Path $download)) {
     New-Item -ItemType Directory -Force $env:CEF_PATH | Out-Null
     Write-Host "Downloading $archiveName"
-    curl.exe -fL --retry 3 -o "$download.part" ('https://cef-builds.spotifycdn.com/' + [uri]::EscapeDataString($archiveName))
+    curl.exe -fL --retry 3 -o "$download.part" ($T.BaseUrl + '/' + [uri]::EscapeDataString($archiveName))
     if ($LASTEXITCODE -ne 0) { throw "couldn't download $archiveName" }
     Move-Item -Force "$download.part" $download
   }

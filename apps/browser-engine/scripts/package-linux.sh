@@ -8,8 +8,9 @@
 #   cef:                OpenCode-Browser-CEF-<cef>-linux-<arch>.tar.zst (target linux-<arch>-cef; no Cargo build)
 #   wrapper:            OpenCode-Browser-Engine-Wrapper-<cef>.<rev>-linux-<arch>.tar.zst (target linux-<arch>-wrapper)
 #
-# CEF is Spotify's prebuilt minimal distribution, fetched once and checked against the SHA-256
-# pinned below; cef-dll-sys in Cargo.lock must name the same CEF build.
+# CEF is the Magnetite prebuilt minimal distribution with the proprietary codecs (H.264, AAC,
+# HEVC) the official builds leave out, fetched once and checked against the SHA-256 pinned below;
+# cef-dll-sys in Cargo.lock must name the same CEF build. CEF_DIST_BASE_URL overrides the release.
 set -euo pipefail
 
 engine=$(cd "$(dirname "$0")/.." && pwd)
@@ -82,7 +83,7 @@ case "$arch" in
     expected_machine=x86_64
     cef_platform=linux64
     cef_dir_name=cef_linux_x86_64
-    cef_sha256=600ac0b8f37cb953f884e7c89998a6c200d24959aa74820ad431b61d5ebcf360
+    cef_sha256=cb367fda451c7fdc3925ceb31720ffa00bc5c99310d46645c2a83707adac7c00
     target_key=linux-x64
     ;;
   arm64 | aarch64)
@@ -90,7 +91,7 @@ case "$arch" in
     expected_machine=aarch64
     cef_platform=linuxarm64
     cef_dir_name=cef_linux_aarch64
-    cef_sha256=aa652f6c583214114b8aed209313f2a81ade8b4f92d30681768d0f1f8332e0e3
+    cef_sha256=610ef3f22fbc3d42f0abf172d4f8cf363c7294d257084dbb29bbf8bcdfa5857d
     target_key=linux-arm64
     ;;
   *)
@@ -104,7 +105,8 @@ esac
   exit 1
 }
 
-cef_full_version='156.0.26+g8ea0c73+chromium-156.0.8078.88'
+cef_full_version='156.0.31+ge603d97+chromium-156.0.8078.146'
+cef_dist_base_url="${CEF_DIST_BASE_URL:-https://github.com/magnetite-browser/magnetite-cef/releases/download/156.0.31-19}"
 cef_build=$(grep -A1 '^name = "cef-dll-sys"$' "$engine/Cargo.lock" | sed -n 's/^version = ".*+\(.*\)"$/\1/p')
 if [ "$cef_build" != "${cef_full_version%%+*}" ]; then
   echo "Cargo.lock's cef-dll-sys is CEF $cef_build, not ${cef_full_version%%+*}: update cef_full_version and the pinned SHA-256s in package-linux.sh." >&2
@@ -116,16 +118,22 @@ mkdir -p "$CEF_PATH"
 archive_name="cef_binary_${cef_full_version}_${cef_platform}_minimal.tar.bz2"
 versioned_dir="$CEF_PATH/$cef_build"
 cef_dir="$versioned_dir/$cef_dir_name"
+# cef-dll-sys downloads Spotify's stock 156.0.31 into the same folder when a build runs without
+# this script first; it has no codecs, so it must not be packaged in place of the pinned build.
+if [ -f "$cef_dir/archive.json" ] &&
+   ! grep -Fq "cef_binary_${cef_full_version}_${cef_platform}_minimal.tar.bz2" "$cef_dir/archive.json"; then
+  echo "Replacing $cef_dir: not the pinned codec build" >&2
+  rm -rf "$cef_dir"
+fi
 if [ ! -d "$versioned_dir" ] && [ -f "$CEF_PATH/archive.json" ] && [ -f "$CEF_PATH/libcef.so" ] &&
-   grep -Fq "cef_binary_${cef_build}+" "$CEF_PATH/archive.json" &&
-   grep -Fq "_${cef_platform}_minimal.tar.bz2" "$CEF_PATH/archive.json"; then
+   grep -Fq "cef_binary_${cef_full_version}_${cef_platform}_minimal.tar.bz2" "$CEF_PATH/archive.json"; then
   cef_dir="$CEF_PATH"
 elif [ ! -f "$cef_dir/archive.json" ] || [ ! -f "$cef_dir/libcef.so" ]; then
   download="$CEF_PATH/$archive_name"
   if [ ! -f "$download" ]; then
     url_name="${archive_name//+/%2B}"
     echo "Downloading $archive_name" >&2
-    curl -fsSL --retry 3 -o "$download.part" "https://cef-builds.spotifycdn.com/$url_name"
+    curl -fsSL --retry 3 -o "$download.part" "${cef_dist_base_url%/}/$url_name"
     mv -f "$download.part" "$download"
   fi
   actual_sha256=$(sha256sum "$download" | cut -d' ' -f1)
