@@ -552,14 +552,13 @@ fn finish_inbox(host: &mut dyn QueueHost, sid: &str, change: InboxChange) -> boo
     match change {
         InboxChange::None => notices,
         InboxChange::Changed => true,
-        InboxChange::Delivered(item) => {
+        InboxChange::Delivered(item, origin) => {
             if !item.files.is_empty() {
                 model::set_user_files(&item.id, item.files);
             }
             if let Some(t) = host.transcripts_mut().get_mut(sid)
                 && !t.messages.iter().any(|m| m.id() == item.id)
             {
-                let origin = model::inbox_origin(&item.id);
                 t.messages.push(Message::User { id: item.id, text: item.text, origin });
             }
             true

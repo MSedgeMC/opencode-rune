@@ -102,7 +102,7 @@ fn seed(s: &mut App) {
             completed: Some(1),
             parts: vec![Part::Text {
                 text: "All six provenance sources are wired and ready for review.".into(),
-            }],
+            }].into(),
             ..Default::default()
         }),
     ];

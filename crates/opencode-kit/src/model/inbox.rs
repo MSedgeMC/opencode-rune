@@ -86,9 +86,16 @@ pub fn inbox_payload(id: &str) -> Option<Value> {
     inbox_payload_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(id).cloned()
 }
 
-/// The parsed message provenance (`metadata.origin`) of inbox item `id`, if any.
+/// The parsed message provenance (`metadata.origin`) of inbox item `id`, without cloning the payload.
 pub fn inbox_origin(id: &str) -> Option<crate::origin::Origin> {
-    inbox_payload(id).and_then(|p| crate::origin::Origin::parse(&p["metadata"]))
+    if INBOX_PAYLOAD_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    inbox_payload_store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(id)
+        .and_then(|p| crate::origin::Origin::parse(&p["metadata"]))
 }
 /// Drops the raw admission payload once a queued/steered prompt is delivered to the transcript:
 /// delivered `Message::User` reuses the inbox item's id, so `retain_user_messages` would otherwise
@@ -125,8 +132,8 @@ pub(crate) fn retain_inbox_payloads(keep: &dyn Fn(&str) -> bool) -> bool {
 pub enum InboxChange {
     None,
     Changed,
-    /// The item left the inbox for the transcript.
-    Delivered(InboxItem),
+    /// The item left the inbox for the transcript, carrying any parsed provenance before payload cleanup.
+    Delivered(InboxItem, Option<crate::origin::Origin>),
 }
 
 /// A background shell or subagent's notice on its way to the model (`visibleTimelineMessages`):
@@ -293,9 +300,10 @@ impl Inbox {
             "session.inbox.delivery.changed" => Delivery::parse(&d["delivery"]).is_some_and(|to| self.set_delivery(id, to)),
             "session.inbox.cancelled" => self.remove(id).is_some(),
             "session.inbox.delivered" => {
+                let origin = inbox_origin(id);
                 forget_inbox_payload(id);
                 match self.remove(id) {
-                    Some(item) => return InboxChange::Delivered(item),
+                    Some(item) => return InboxChange::Delivered(item, origin),
                     None => false,
                 }
             }

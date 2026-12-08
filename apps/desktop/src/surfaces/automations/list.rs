@@ -181,7 +181,7 @@ fn list_row(p: &Pal, entry: &Entry, running: bool, selected: bool) -> El {
             tx.instant();
             let st = s.kernel.slots.get_mut(&AUTOMATIONS);
             st.selected = Some(key.clone());
-            st.pending_open_id = None;
+            st.open_target = super::OpenTarget::Idle;
         })
         .child(glyph_box)
         .child(lines)

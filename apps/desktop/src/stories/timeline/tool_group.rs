@@ -70,7 +70,7 @@ fn add_live_long_group(s: &mut App, session: &str) {
     let parts: Vec<Part> = (0..LIVE_TOOLS)
         .map(|k| live_tool_part(k, if k + 1 == LIVE_TOOLS { ToolStatus::Running } else { ToolStatus::Completed }))
         .collect();
-    t.messages.push(Message::User { id: "msg_zzfold0".into(), text: "Audit every scroll anchor and fold transition across the timeline crates.".into() });
+    t.messages.push(Message::User { id: "msg_zzfold0".into(), text: "Audit every scroll anchor and fold transition across the timeline crates.".into(), origin: None });
     t.messages.push(Message::Assistant(Assistant { id: "msg_zzfold1".into(), completed: None, parts: parts.into(), ..Default::default() }));
     s.running.insert(session.to_owned());
 }
@@ -481,10 +481,10 @@ fn codemode_flattened_scene(s: &mut App) {
         metadata: json!({ "toolCalls": fanout_calls }),
     };
     t.messages = vec![
-        Message::User { id: "msg_cm_u1".into(), text: "Inspect Figma frame and scan 12 files.".into() },
+        Message::User { id: "msg_cm_u1".into(), text: "Inspect Figma frame and scan 12 files.".into(), origin: None },
         Message::Assistant(Assistant { id: "msg_cm_a1".into(), completed: Some(1), parts: vec![flat_exec].into(), ..Default::default() }),
         Message::Assistant(Assistant { id: "msg_cm_a2".into(), completed: Some(2), parts: vec![Part::Text { text: "Flattened Code Mode calls above.".into() }].into(), ..Default::default() }),
-        Message::User { id: "msg_cm_u2".into(), text: "Scan all 12 files in a fan-out loop.".into() },
+        Message::User { id: "msg_cm_u2".into(), text: "Scan all 12 files in a fan-out loop.".into(), origin: None },
         Message::Assistant(Assistant { id: "msg_cm_a3".into(), completed: Some(3), parts: vec![fanout_exec].into(), ..Default::default() }),
         Message::Assistant(Assistant { id: "msg_cm_a4".into(), completed: Some(4), parts: vec![Part::Text { text: "Unflattened fan-out Script row above.".into() }].into(), ..Default::default() }),
     ];
@@ -552,7 +552,7 @@ fn codemode_script_cards_scene(s: &mut App) {
         }),
     };
     t.messages = vec![
-        Message::User { id: "msg_cmsc_u1".into(), text: "Export assets and update config, client, banner, and bundle.".into() },
+        Message::User { id: "msg_cmsc_u1".into(), text: "Export assets and update config, client, banner, and bundle.".into(), origin: None },
         Message::Assistant(Assistant { id: "msg_cmsc_a1".into(), completed: Some(1), parts: vec![exec].into(), ..Default::default() }),
         Message::Assistant(Assistant { id: "msg_cmsc_a2".into(), completed: Some(2), parts: vec![Part::Text { text: "Updated all four files.".into() }].into(), ..Default::default() }),
     ];
@@ -589,7 +589,7 @@ fn codemode_waiting_shell_scene(s: &mut App) {
         metadata: json!({}),
     };
     t.messages = vec![
-        Message::User { id: "msg_cmws_u1".into(), text: "Run the test suite via Code Mode.".into() },
+        Message::User { id: "msg_cmws_u1".into(), text: "Run the test suite via Code Mode.".into(), origin: None },
         Message::Assistant(Assistant { id: "msg_cmws_a1".into(), completed: None, parts: vec![exec, trailing_read].into(), ..Default::default() }),
     ];
     s.running.insert(sid.into());
@@ -638,7 +638,7 @@ fn codemode_flattened_experiment_scene(s: &mut App) {
         }),
     };
     t.messages = vec![
-        Message::User { id: "msg_cmexp_u1".into(), text: "Enable the Code Mode timeline flag and check ENG-42.".into() },
+        Message::User { id: "msg_cmexp_u1".into(), text: "Enable the Code Mode timeline flag and check ENG-42.".into(), origin: None },
         Message::Assistant(Assistant { id: "msg_cmexp_a1".into(), completed: Some(1), parts: vec![exec].into(), ..Default::default() }),
         Message::Assistant(Assistant { id: "msg_cmexp_a2".into(), completed: Some(2), parts: vec![Part::Text { text: "Updated src/config.ts and fetched ENG-42.".into() }].into(), ..Default::default() }),
     ];

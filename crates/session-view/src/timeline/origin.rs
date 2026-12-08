@@ -12,7 +12,7 @@ use rune_theme_opencode::icons as ic;
 use crate::TimelineHost;
 use crate::focus::FocusExt as _;
 use crate::palette::Pal;
-use crate::style::{BUBBLE_MAX, INSTANT, readable};
+use crate::style::{INSTANT, bubble_max, readable};
 
 use super::parts::{PROMPT_META, Place, corner_menu, prompt_body};
 
@@ -99,7 +99,8 @@ fn resolved_incoming_label<S: TimelineHost>(s: &S, origin: IncomingOrigin<'_>) -
         IncomingOrigin::Session { session_id } => s.session_ref(session_id).and_then(|r| real_title(&r.title)),
         IncomingOrigin::Automation { automation_id, name, .. } => s
             .automation_name(automation_id)
-            .filter(|t| !t.trim().is_empty())
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
             .or_else(|| name.map(str::to_owned)),
         IncomingOrigin::External { .. } => None,
     }
@@ -186,7 +187,7 @@ pub fn voice_footer<S: TimelineHost>(
         .dir_by_paragraph();
         let box_el = col()
             .key("voice-transcript")
-            .max_w(BUBBLE_MAX)
+            .max_w(bubble_max())
             .shrink()
             .mt(6.0)
             .mb(10.0)
@@ -223,7 +224,7 @@ pub fn incoming_card<S: TimelineHost>(
     let fill = p.layer1;
     let mut card = col()
         .key("bubble")
-        .max_w(BUBBLE_MAX)
+        .max_w(bubble_max())
         .shrink()
         .px(12.0)
         .py(8.0)

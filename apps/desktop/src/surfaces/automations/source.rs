@@ -509,39 +509,27 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         slot: s.kernel.slots.version(&AUTOMATIONS),
     };
     let stamp = stamp_now(s);
-    let (stamp_changed, any_rows, has_sel, loading, fixture_mode, pending_open_id) = {
+    let (stamp_changed, any_rows, has_sel, loading, fixture_mode, open_target) = {
         let st = s.kernel.slots.untracked(&AUTOMATIONS);
         let stamp_changed = st.poll_stamp.get() != Some(stamp);
         let due_passed = matches!(st.wake.get(), PollWake::Armed { due } if now + 1e-6 >= due);
-        // A cold open's row lands after its list does, so its pending open keeps the poll awake
-        // until it is found or the servers have answered.
-        if !changed && !any_landed && !stamp_changed && !due_passed && st.pending_open_id.is_none() {
+        let waiting = matches!(st.open_target, super::OpenTarget::Waiting(_));
+        if !changed && !any_landed && !stamp_changed && !due_passed && !waiting {
             return false;
         }
-        let loading = st.servers.is_empty()
-            || st.servers.values().any(|srv| matches!(srv.phase, FetchPhase::Idle | FetchPhase::Pending));
-        (
-            stamp_changed,
-            st.servers.values().any(|srv| !srv.rows.is_empty()),
-            st.selected.is_some(),
-            loading,
-            st.fixture_mode,
-            st.pending_open_id.clone(),
-        )
+        let cold_sync = !st.fixture_mode && st.servers.is_empty() && !crate::servers::runtime::listed().is_empty();
+        let loading = cold_sync || st.servers.values().any(|srv| matches!(srv.phase, FetchPhase::Idle | FetchPhase::Pending));
+        (stamp_changed, st.servers.values().any(|srv| !srv.rows.is_empty()), st.selected.is_some(), loading, st.fixture_mode, st.open_target.clone())
     };
-    if let Some(id) = pending_open_id {
-        if let Some((srv, row)) = super::find_row(s, &id) {
-            let key = entry_key(srv, &id);
-            let done = row.status == AutomationStatus::Done;
+    if let super::OpenTarget::Waiting(id) = open_target {
+        if let Some((key, done)) = super::find_row(s, &id).map(|(srv, row)| (entry_key(srv, &id), row.status == AutomationStatus::Done)) {
             let st = s.kernel.slots.get_mut(&AUTOMATIONS);
             st.selected = Some(key);
-            if done {
-                st.show_done = true;
-            }
-            st.pending_open_id = None;
+            if done { st.show_done = true; }
+            st.open_target = super::OpenTarget::Idle;
             changed = true;
         } else if !loading {
-            s.kernel.slots.get_mut(&AUTOMATIONS).pending_open_id = None;
+            s.kernel.slots.get_mut(&AUTOMATIONS).open_target = super::OpenTarget::Idle;
         }
     }
     if any_rows && ((open && stamp_changed) || changed) {
@@ -790,7 +778,7 @@ pub fn seed_fixture(s: &mut App, rows: Vec<AutomationInfo>, offered_dirs: &[&str
     st.servers = servers;
     st.query = Default::default();
     st.selected = None;
-    st.pending_open_id = None;
+    st.open_target = super::OpenTarget::Idle;
     st.show_done = false;
     st.folds = Default::default();
     st.mutate = MutatePhase::Idle;

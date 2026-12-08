@@ -50,13 +50,20 @@ pub enum DeleteModal {
     },
 }
 
+/// Deferred deep-link target when `open_by_id` ran before rows finished loading.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum OpenTarget {
+    #[default]
+    Idle,
+    Waiting(String),
+}
+
 pub struct State {
     pub servers: BTreeMap<ServerKey, ServerState>,
     pub fixture_mode: bool,
     pub query: TextEdit,
     pub selected: Option<String>,
-    /// Deferred deep-link target when `open_by_id` ran before rows finished loading.
-    pub pending_open_id: Option<String>,
+    pub open_target: OpenTarget,
     pub show_done: bool,
     /// The long prompts, code and outputs the reader opened in the inspector.
     pub folds: fold::Folds,
@@ -79,7 +86,7 @@ impl Default for State {
             fixture_mode: false,
             query: TextEdit::default(),
             selected: None,
-            pending_open_id: None,
+            open_target: OpenTarget::Idle,
             show_done: false,
             folds: fold::Folds::default(),
             mutate: MutatePhase::Idle,
@@ -140,20 +147,21 @@ pub fn name_of(s: &App, id: &str) -> Option<String> {
 /// Opens /automations and selects automation `id`, pre-seeding the active server key when rows
 /// haven't loaded yet and expanding the Done group if the matched automation is Done.
 pub fn open_by_id(s: &mut App, id: &str, tx: &mut Tx) {
-    let (key, done, pending) = match find_row(s, id) {
-        Some((srv, row)) => (source::entry_key(srv, id), row.status == AutomationStatus::Done, None),
-        None => (source::entry_key(crate::servers::runtime::active(s), id), false, Some(id.to_owned())),
+    let (key, done, target) = match find_row(s, id) {
+        Some((srv, row)) => (source::entry_key(srv, id), row.status == AutomationStatus::Done, OpenTarget::Idle),
+        None => (source::entry_key(crate::servers::runtime::active(s), id), false, OpenTarget::Waiting(id.to_owned())),
     };
     let st = s.kernel.slots.get_mut(&AUTOMATIONS);
-    if pending.is_some() {
-        // Its rows aren't loaded yet: mark every server due so `source::poll` fetches now and
-        // `loading` stays true until they arrive, instead of dropping the pending open.
+    if matches!(target, OpenTarget::Waiting(_)) {
+        // Mark settled servers due so `source::poll` refreshes now without duplicating in-flight fetches.
         for srv in st.servers.values_mut() {
-            srv.phase = source::FetchPhase::Idle;
+            if !matches!(srv.phase, source::FetchPhase::Pending) {
+                srv.phase = source::FetchPhase::Idle;
+            }
         }
     }
     st.selected = Some(key);
-    st.pending_open_id = pending;
+    st.open_target = target;
     if done {
         st.show_done = true;
     }

@@ -72,7 +72,13 @@ fn non_empty_raw(v: &Value) -> Option<String> {
 /// backslashes, or whitespace/control characters (never `javascript:`, `file:`, or `data:`).
 fn safe_url(v: &Value) -> Option<String> {
     let raw = v.as_str()?.trim();
-    if raw.contains('\\') || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if raw.contains('\\')
+        || raw.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
         return None;
     }
     let rest = raw

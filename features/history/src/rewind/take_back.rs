@@ -120,13 +120,13 @@ pub fn recall_on_limit(host: &mut dyn RewindHost, session: &str, data: &Value) -
                 {
                     return None;
                 }
-                // An incoming prompt isn't the user's own words: taking it back would put a
-                // card's text in the composer.
+                // Stop at the latest non-pending prompt: an incoming card must not recall an
+                // earlier typed message behind it (matches official app).
                 Message::User { id, text, origin } => {
-                    let pending = host.inbox(session).is_some_and(|i| i.items.iter().any(|x| x.id == *id));
-                    if !pending && !origin.as_ref().is_some_and(Origin::is_incoming) {
-                        return Some((id.clone(), text.clone()));
+                    if host.inbox(session).is_some_and(|i| i.items.iter().any(|x| x.id == *id)) {
+                        continue;
                     }
+                    return (!origin.as_ref().is_some_and(Origin::is_incoming)).then(|| (id.clone(), text.clone()));
                 }
                 Message::Assistant(_) | Message::Notice(_) => {}
             }
