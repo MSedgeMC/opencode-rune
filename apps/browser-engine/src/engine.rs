@@ -642,7 +642,8 @@ impl EngineManager {
             #[cfg(target_os = "linux")]
             HostMsg::FrameRead { tab_id, pool, frame_id } => {
                 if let Some(ring) = self.tabs.get(&tab_id).and_then(|t| t.frames.as_ref()) {
-                    self.run_frames(tab_id, ring.lock().unwrap().step(crate::dmabuf_frames::Event::Read { pool, frame_id }));
+                    let effects = ring.lock().unwrap().step(crate::dmabuf_frames::Event::Read { pool, frame_id });
+                    self.run_frames(tab_id, effects);
                 }
             }
             #[cfg(target_os = "linux")]

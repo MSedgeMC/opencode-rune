@@ -298,13 +298,8 @@ impl CpuPopupState {
         }
     }
 
+    /// Stores and composites a `PET_VIEW` frame while a popup is open (`self.shown == true`).
     fn paint_view(&mut self, width: u32, height: u32, bgra: &[u8], scale: f32) -> Vec<u8> {
-        if !self.shown {
-            self.view = None;
-            self.popup = None;
-            self.composited = false;
-            return bgra.to_vec();
-        }
         self.view = Some(BgraFrame { width, height, bgra: bgra.to_vec() });
         if let Some(frame) = self.composite(scale) {
             frame.bgra

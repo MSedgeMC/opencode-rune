@@ -41,14 +41,13 @@ impl Transport {
                 eprintln!("browser engine: transport=bgra ({reason})");
                 (Transport::Bgra, TransportEffect::ReopenTabs)
             }
-            (
-                Transport::BgraDmabuf(_),
-                Failure::Share(reason) | Failure::Source(reason) | Failure::Read(reason),
-            ) => {
+            (Transport::BgraDmabuf(_), Failure::Share(reason) | Failure::Read(reason)) => {
                 eprintln!("browser engine: transport=bgra ({reason})");
                 (Transport::Bgra, TransportEffect::ReadBackTabs)
             }
-            (Transport::Readback(_), Failure::Share(_)) | (Transport::Bgra, _) => return None,
+            (Transport::Readback(_), Failure::Share(_))
+            | (Transport::BgraDmabuf(_), Failure::Source(_))
+            | (Transport::Bgra, _) => return None,
         };
         *self = next;
         Some(effect)

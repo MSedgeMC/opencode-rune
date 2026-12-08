@@ -38,9 +38,13 @@ fn sync_write(fd: i32, phase: u64) -> Result<(), String> {
             return Ok(());
         }
         let err = std::io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::EINTR | libc::EAGAIN)) {
+        let raw = err.raw_os_error();
+        if matches!(raw, Some(libc::EINTR | libc::EAGAIN)) {
             if Instant::now() >= deadline {
                 return Err("timed out syncing dmabuf for CPU write".into());
+            }
+            if raw == Some(libc::EAGAIN) {
+                std::thread::yield_now();
             }
             continue;
         }

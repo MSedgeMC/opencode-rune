@@ -17,9 +17,10 @@
 //! driver) start directly in `Transport::Bgra` without opening shared-texture tabs.
 //!
 //! When the app rejects imported dmabufs (`HostMsg::DmabufFailed`), frames are read back from
-//! CEF's buffer to BGRA paints (`State::Readback`), keeping live tabs open. If a producer
-//! allocation, copy, or readback fails (or readback produces an all-zero transparent buffer),
-//! tabs reopen without shared textures (`Transport::Bgra`) so CEF paints BGRA directly.
+//! CEF's buffer to BGRA paints (`State::Readback`), keeping live tabs open. If CEF's inbound
+//! accelerated frame cannot be imported (e.g. `DRM_FORMAT_MOD_INVALID`), `Event::SourceFailed`
+//! reopens tabs in `Transport::BgraDmabuf` so `OnPaint` BGRA uploads into linear dmabufs. If
+//! outbound allocation, mapping, copy, or readback fails, the engine drops to `Transport::Bgra`.
 
 mod cpu_upload;
 mod egl;
@@ -170,7 +171,7 @@ impl<'a> Source<'a> {
             }
         }
         // Reject implicit modifiers so cross-API Vulkan -> EGL import never guesses tiling
-        // from BO metadata (#1681, #2640); `ProducerFailed` reopens tabs in direct CEF BGRA.
+        // from BO metadata (#1681, #2640); `Event::SourceFailed` reopens tabs in `BgraDmabuf`.
         if info.modifier == MOD_INVALID {
             return Err(format!("CEF gave implicit dmabuf modifier {MOD_INVALID:#018x} for {} ({}x{} stride={} off={offset})", trace::format_label(fourcc), size.0, size.1, p.stride));
         }
@@ -774,5 +775,3 @@ pub fn run(effects: Vec<Effect>, tab_id: u64, out: &Output, host: Option<&Browse
         }
     }
 }
-
-
