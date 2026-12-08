@@ -11,7 +11,7 @@ use opencode_kit::model::{self, Attachment, Message, Part};
 use rune::{El, FileDialogOptions, SurfaceFit, Tx, col, el, icon, row};
 
 use crate::TimelineHost;
-use crate::composer::attachments::{card, type_label};
+use crate::composer::attachments::{card, path_card, type_label};
 use crate::images::{Fetched, OUTLINE_PHOTO, Strip, opens};
 use crate::palette::Pal;
 use crate::style::BUBBLE_MAX;
@@ -32,9 +32,9 @@ pub fn view<S: TimelineHost>(s: &S, p: &Pal, id: &str, incoming: bool) -> Option
     }
     let align = |r: El| if incoming { r.justify_start() } else { r.justify_end() };
     let mut items = align(row().key("attachments").w_frac(0.82).max_w(BUBBLE_MAX).gap(8.0).flex_wrap()).items_start();
-    // A file named by path shows as its card, its path on hover; the server reads it.
+    // A file or folder named by path shows as its card, its path on hover; the server reads it.
     for (i, r) in refs.iter().enumerate() {
-        items = items.child(card(p, &r.name, type_label(&r.name)).key(format!("ref-{i}")).help(r.path.clone()));
+        items = items.child(path_card(p, r).key(format!("ref-{i}")).help(r.path.clone()));
     }
     for (i, f) in files.iter().enumerate() {
         items = items.child(if f.is_image() { thumb(s, p, id, &files, i) } else { file_card::<S>(p, i, f) });
@@ -114,7 +114,7 @@ pub(super) fn group_tool_image_ids(steps: &[crate::turns::Step<'_>]) -> Vec<Stri
         if let Some(t) = st.tool_ref()
             && crate::images::shows(t.files)
         {
-            let call_id = t.metadata["sourceCallID"].as_str().filter(|s| !s.is_empty()).unwrap_or(t.id);
+            let call_id = t.summary().source_call_id.as_deref().filter(|s| !s.is_empty()).unwrap_or(t.id);
             if !tools.iter().any(|existing: &String| existing == call_id) {
                 tools.push(call_id.to_owned());
             }

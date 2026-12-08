@@ -197,6 +197,11 @@ impl SettingsHost for App {
         App::set_auto_accept(self, on);
     }
 
+    fn project_auto_accept(&self, project_id: &str) -> Option<bool> {
+        let scope = crate::servers::runtime::active(self).scope().to_string();
+        self.settings.project_auto_accept_for(&scope, project_id)
+    }
+
     fn set_project_auto_accept(&mut self, project_id: &str, value: Option<bool>) {
         App::set_project_auto_accept(self, project_id, value);
     }
@@ -415,6 +420,11 @@ impl SettingsHost for App {
 
     fn touch_project(&mut self, id: &str) {
         App::touch_project(self, id);
+    }
+
+    fn hide_project(&mut self, id: &str, tx: &mut Tx) {
+        let server = crate::servers::runtime::active(self).clone();
+        App::close_project(self, &server, id, tx);
     }
 
     fn project_has_unread(&self, project: &Project) -> bool {

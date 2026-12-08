@@ -281,7 +281,7 @@ impl RowSpec {
                         TurnRowKind::Question => {
                             if let Some(at) = loc {
                                 let mi = *start + at.entry as usize;
-                                if let Some(Step::Tool { id, status, input, metadata, .. }) = at.step(&t.messages[*start..(mi + 1).min(t.messages.len())], script_diffs) {
+                                if let Some(Step::Tool { id, status, payload, .. }) = at.step(&t.messages[*start..(mi + 1).min(t.messages.len())], script_diffs) {
                                     let expanded = s.expanded();
                                     let qstate = expanded.get_prefixed("question-", id);
                                     let open = qstate.is_none_or(|d| d == crate::disclosure::Disclosure::Open);
@@ -296,7 +296,7 @@ impl RowSpec {
                                         (s.tool_row_action_version(id), s.session_directory(&t.session), crate::copied::stamp(s)),
                                     );
                                     return self.memo_row(p, shell, ver, || {
-                                        self.wrap(s, crate::question_row::view(s, p, &t.session, id, status, input, metadata).pt(*pt))
+                                        self.wrap(s, crate::question_row::view(s, p, &t.session, id, status, payload).pt(*pt))
                                     });
                                 }
                             }
@@ -471,7 +471,8 @@ impl RowSpec {
                     let shown = !eff_busy && has_text;
                     let interrupted = matches!(tail_state, TurnTailState::Interrupted);
                     let detail = s.timeline_detail();
-                    let fades_mask = super::tail::sync_fades(s, session, &tk, tail_state, &detail, shown, interrupted, has_text);
+                    let compacting = super::tail::live_compaction(t, s.session_revert(session));
+                    let fades_mask = super::tail::sync_fades(s, session, &tk, tail_state, &detail, compacting, shown, interrupted, has_text);
                     let footer_vis = fades_mask.is_some_and(|m| m[2]);
                     let words = crate::working::status(s, session, run_st);
                     let is_thinking = matches!(tail_state, TurnTailState::Live(LiveActivity::Thinking));
@@ -544,7 +545,7 @@ impl RowSpec {
                             cx.turn(s, detail, s.full_codemode(session), s.flatten_code_mode()),
                             run.as_str(),
                             copy_id,
-                            [*busy, draining, settling, has_text, is_active, copied],
+                            [*busy, draining, settling, has_text, is_active, copied, compacting],
                             (run_st, tail_state, words, fades_mask, working_ver),
                             tail_geom,
                             (live_thought_ver, launch_ver, retry_stamp, sources, favicons, meta),
@@ -753,9 +754,9 @@ impl RowSpec {
                     }
                     TurnRowKind::Question => {
                         if let Some(at) = loc
-                            && let Some(Step::Tool { id, status, input, metadata, .. }) = at.step(&t.messages[*start..end], script_diffs)
+                            && let Some(Step::Tool { id, status, payload, .. }) = at.step(&t.messages[*start..end], script_diffs)
                         {
-                            return self.wrap(s, crate::question_row::view(s, p, &t.session, id, status, input, metadata).pt(*pt));
+                            return self.wrap(s, crate::question_row::view(s, p, &t.session, id, status, payload).pt(*pt));
                         }
                     }
                     TurnRowKind::Thought { thinking } => {
