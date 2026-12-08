@@ -73,29 +73,6 @@ pub(super) const PROMPT_META: TextStyle = TextStyle::new(12.0, 440.0).lh(18.0).t
 /// line has over the 20 pt button (`message-part.css:507-511`).
 const MENU_INSET: f32 = 8.0 + (21.0 - 20.0) / 2.0;
 
-/// The model a prompt ran with, for its meta line: the last its turn's replies named, else the
-/// last one named before it (`projection.ts`'s `indexUserContext`), and a variant other than
-/// default after it.
-pub fn prompt_meta<S: TimelineHost>(s: &S, t: &Transcript, message: Option<usize>) -> Vec<(String, bool)> {
-    let model_of = |m: &Message| match m {
-        Message::Assistant(a) => a.model.clone().filter(|m| !m.id.is_empty() || !m.provider.is_empty()),
-        _ => None,
-    };
-    let turn = message.and_then(|i| {
-        let end = t.messages[i + 1..].iter().position(|m| matches!(m, Message::User { .. } | Message::Note { .. })).map_or(t.messages.len(), |n| i + 1 + n);
-        t.messages[i + 1..end].iter().rev().find_map(model_of)
-    });
-    let before = t.messages[..message.unwrap_or(t.messages.len())].iter().rev().find_map(model_of);
-    // A narrow window shows the agent and model in the composer instead (`message-content.tsx:339`).
-    let Some(m) = turn.or(before).filter(|_| !crate::style::narrow()) else { return Vec::new() };
-    let mut items = vec![(s.model_name(&m), false)];
-    if !m.variant.is_empty() && m.variant != "default" {
-        let mut v = m.variant.chars();
-        items.push((v.next().map(|c| c.to_uppercase().chain(v).collect()).unwrap_or_default(), true));
-    }
-    items
-}
-
 /// The bubble's chevron corner: the button over a 16 pt fade of `fill`, fading in while the
 /// bubble is hovered (or its menu is open), so words under the corner never compete with it
 /// (`message-part.css:499-525`).
@@ -205,8 +182,8 @@ pub(super) fn prompt_body<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &s
 /// Its actions open from a chevron in its top trailing corner, shown while the bubble is
 /// hovered (or its menu is open) over a 16 pt fade of the bubble's colour.
 ///
-/// `steer` (the key its Pending matches by, `RowContent::Pending`) draws an undelivered steer: on
-/// `layer-01`, with Pending in view at all times under it (`parts::pending_footer_row`).
+/// `pending` draws an undelivered steer: on `layer-01`, with Pending in view at all times under it
+/// (`parts::pending_footer_row`).
 ///
 /// A prompt that came from elsewhere (`origin`) never draws as the user's own: a `Voice` prompt
 /// keeps its bubble and gains a quiet Voice footer, and every other origin arrives as a
@@ -215,12 +192,11 @@ pub(super) fn prompt_body<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &s
 /// `quotes` are the prompt's comment cards: inside the bubble under its words (`message-content.tsx:697-699`,
 /// `message-part.css:1931-1967`), or in its place when it has none.
 #[allow(clippy::too_many_arguments)]
-pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, body: &str, origin: Option<&Origin>, place: Place, glow: f32, steer: Option<&str>, quotes: Option<El>, meta: &[(String, bool)]) -> El {
+pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, body: &str, origin: Option<&Origin>, place: Place, glow: f32, pending: bool, quotes: Option<El>) -> El {
     if let Some(incoming) = origin.and_then(super::origin::IncomingOrigin::from_origin) {
-        return super::origin::incoming_card(s, p, session, id, body, incoming, place, glow, steer, quotes, meta);
+        return super::origin::incoming_card(s, p, session, id, body, incoming, place, glow, pending, quotes);
     }
     let Place { above, below, top: over, fold } = place;
-    let pending = steer.is_some();
     let voice = match origin {
         Some(Origin::Voice { label, transcript }) if !pending => Some((label.as_deref(), transcript.as_deref())),
         _ => None,
@@ -285,7 +261,6 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
     let status = s.user_status(p, id);
     // User prompts don't show the assistant model name (and don't reserve 28 pt of dead space
     // underneath them); only an undelivered pending steer reserves room for "Pending".
-    let _ = meta;
     let c = col()
         .w_full()
         .pt(over)
@@ -302,7 +277,7 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
 /// (`RowContent::PendingFooter`). Gated by `Fades::pending_gate` via `Tx::launch_gated` so it
 /// stays invisible while any steer bubble is flying through its band and fades in smoothly the
 /// moment the bubble lands — matching `Working`'s calm, zero-collision discipline.
-pub fn pending_footer_row<S: TimelineHost>(s: &S, p: &Pal) -> El {
+pub fn pending_footer_row<S: TimelineHost>(s: &S, p: &Pal, incoming: bool) -> El {
     let label = text(opencode_i18n::t!("ui.message.pending")).key("pending").font(PROMPT_META).color(p.faint);
     let label = if s.reduced_motion() {
         label
@@ -314,7 +289,8 @@ pub fn pending_footer_row<S: TimelineHost>(s: &S, p: &Pal) -> El {
                     .springs(rune::SpringPair::new(rune::Spring::NONE, rune::Spring::new(0.05, 0.0))),
             )
     };
-    row().key("pending-footer").w_full().pt(6.0).h(24.0).justify_end().child(label)
+    let footer = row().key("pending-footer").w_full().pt(6.0).h(24.0);
+    (if incoming { footer.justify_start() } else { footer.justify_end() }).child(label)
 }
 
 /// Whether `s` contains any right-to-left script character or bidi override/isolate mark

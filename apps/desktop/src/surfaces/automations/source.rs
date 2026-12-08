@@ -509,6 +509,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         slot: s.kernel.slots.version(&AUTOMATIONS),
     };
     let stamp = stamp_now(s);
+    let listed = crate::servers::runtime::listed();
     let (stamp_changed, any_rows, has_sel, loading, fixture_mode, open_target) = {
         let st = s.kernel.slots.untracked(&AUTOMATIONS);
         let stamp_changed = st.poll_stamp.get() != Some(stamp);
@@ -517,7 +518,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         if !changed && !any_landed && !stamp_changed && !due_passed && !waiting {
             return false;
         }
-        let cold_sync = !st.fixture_mode && st.servers.is_empty() && !crate::servers::runtime::listed().is_empty();
+        let cold_sync = !st.fixture_mode && st.servers.is_empty() && listed.iter().any(|l| !l.signed_out);
         let loading = cold_sync || st.servers.values().any(|srv| matches!(srv.phase, FetchPhase::Idle | FetchPhase::Pending));
         (stamp_changed, st.servers.values().any(|srv| !srv.rows.is_empty()), st.selected.is_some(), loading, st.fixture_mode, st.open_target.clone())
     };
@@ -555,7 +556,6 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         st.poll_stamp.set(Some(stamp_now(s)));
         return changed;
     }
-    let listed = crate::servers::runtime::listed();
     // Poll faster while a run is in progress so its output appears soon after it finishes (`opencode#68521`).
     let interval_for = |srv: &ServerState| -> f64 {
         if open && srv.rows.iter().any(|r| r.running) {

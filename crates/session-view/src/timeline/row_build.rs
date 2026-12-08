@@ -424,7 +424,7 @@ impl RowSpec {
                         );
                         return self.memo_row(p, shell, ver, || {
                             let run = Place { above: *above, below: *below, top: *top, fold: resolved_fold };
-                            self.wrap_turn(s, turn, more, text, user_bubble(s, p, &t.session, id, text, origin.as_ref(), run, 0.0, None, None, &[]))
+                            self.wrap_turn(s, turn, more, text, user_bubble(s, p, &t.session, id, text, origin.as_ref(), run, 0.0, false, None))
                         });
                     }
                 }
@@ -625,9 +625,8 @@ impl RowSpec {
                         origin.as_ref(),
                         run,
                         glow,
-                        None,
+                        false,
                         crate::user_parts::quotes_on_message(s, p, &t.session, id, text, false),
-                        &[],
                     );
                     if !s.assistive() {
                         return self.wrap(s, bubble);
@@ -636,7 +635,7 @@ impl RowSpec {
                 }
                 _ => unreachable!(),
             },
-            RowContent::Pending { id, pending_key, above, below, top } => {
+            RowContent::Pending { id, above, below, top } => {
                 let item = s.inbox_for(&t.session).and_then(|i| i.items.iter().find(|i| &i.id == id));
                 match item {
                     Some(item) => {
@@ -655,7 +654,7 @@ impl RowSpec {
                         };
                         let origin = model::inbox_origin(id);
                         let run = Place { above: *above, below: *below, top: *top, fold: crate::fold::Fold { viewport, past } };
-                        user_bubble(s, p, &t.session, id, &label, origin.as_ref(), run, 0.0, Some(pending_key), cards, &[])
+                        user_bubble(s, p, &t.session, id, &label, origin.as_ref(), run, 0.0, true, cards)
                     }
                     None => col(),
                 }
@@ -685,7 +684,7 @@ impl RowSpec {
                 Message::Compaction(c) => crate::compaction::view(s, p, c, *piece, *run),
                 _ => unreachable!(),
             },
-            RowContent::PendingFooter => parts::pending_footer_row(s, p),
+            RowContent::PendingFooter { incoming } => parts::pending_footer_row(s, p, *incoming),
             RowContent::CompactionQueued(run) => crate::compaction::queued(s, p, *run),
             RowContent::TurnDivider(run) => crate::compaction::divider_of(
                 s,

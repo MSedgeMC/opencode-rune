@@ -61,11 +61,7 @@ pub fn parse_inbox_item(v: &Value) -> Option<InboxItem> {
     }
     let delivery = Delivery::parse(&item["delivery"])?;
     let id = s(id);
-    {
-        let mut store = inbox_payload_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        store.insert(id.clone(), payload.clone());
-        INBOX_PAYLOAD_COUNT.store(store.len(), Ordering::Release);
-    }
+    set_inbox_payload(&id, payload.clone());
     Some(InboxItem { id, text, delivery, files: parse_attachments(&payload["files"]) })
 }
 
@@ -76,6 +72,13 @@ static INBOX_PAYLOAD_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::
 fn inbox_payload_store() -> &'static Mutex<HashMap<String, Value>> {
     static STORE: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
     STORE.get_or_init(Default::default)
+}
+
+/// Records the raw server admission payload of inbox item `id` (for example on optimistic queue restore).
+pub fn set_inbox_payload(id: &str, payload: Value) {
+    let mut store = inbox_payload_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    store.insert(id.to_owned(), payload);
+    INBOX_PAYLOAD_COUNT.store(store.len(), Ordering::Release);
 }
 
 /// The payload of inbox item `id`, once listed or admitted.
@@ -97,6 +100,13 @@ pub fn inbox_origin(id: &str) -> Option<crate::origin::Origin> {
         .get(id)
         .and_then(|p| crate::origin::Origin::parse(&p["metadata"]))
 }
+/// Parses and drops the raw admission payload of inbox item `id`, returning its provenance.
+pub fn take_inbox_origin(id: &str) -> Option<crate::origin::Origin> {
+    let origin = inbox_origin(id);
+    forget_inbox_payload(id);
+    origin
+}
+
 /// Drops the raw admission payload once a queued/steered prompt is delivered to the transcript:
 /// delivered `Message::User` reuses the inbox item's id, so `retain_user_messages` would otherwise
 /// pin its raw JSON (including inline base64 attachments) for the transcript's entire lifetime.
@@ -300,8 +310,7 @@ impl Inbox {
             "session.inbox.delivery.changed" => Delivery::parse(&d["delivery"]).is_some_and(|to| self.set_delivery(id, to)),
             "session.inbox.cancelled" => self.remove(id).is_some(),
             "session.inbox.delivered" => {
-                let origin = inbox_origin(id);
-                forget_inbox_payload(id);
+                let origin = take_inbox_origin(id);
                 match self.remove(id) {
                     Some(item) => return InboxChange::Delivered(item, origin),
                     None => false,

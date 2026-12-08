@@ -64,12 +64,11 @@ pub enum RowContent {
     User { message: usize, above: bool, below: bool, top: f32 },
     /// An undelivered steer: the bubble it becomes once delivered, muted and marked Pending,
     /// under the same row key so delivery keeps it in place.
-    /// `pending_key`: what its Pending matches by (`span`), one per run of joined steers.
-    Pending { id: String, pending_key: String, above: bool, below: bool, top: f32 },
-    /// The single right-aligned "Pending" footer sitting in its own row below all undelivered
-    /// steers so new steers inserting above push it smoothly downward without ever clipping or
-    /// remounting it.
-    PendingFooter,
+    Pending { id: String, above: bool, below: bool, top: f32 },
+    /// The single "Pending" footer sitting in its own row below all undelivered steers so new
+    /// steers inserting above push it smoothly downward without ever clipping or remounting it.
+    /// Start-aligned when the trailing pending steer is an incoming origin card, end-aligned otherwise.
+    PendingFooter { incoming: bool },
     /// A switched agent or model, a move, updated instructions (`turn_errors`), and what sits
     /// beside it should it draw as a divider, and the room over it as a line (`rhythm`).
     Notice { message: usize, alongside: Option<usize>, from: Option<usize>, run: Run, pt: f32 },
@@ -441,7 +440,7 @@ pub fn row_message<S: TimelineHost>(s: &S, t: &Transcript, key: &str) -> Option<
         RowContent::Turn { start, .. } | RowContent::ToolImages { start, .. } => Some(*start),
         RowContent::TurnDiff { idle, .. } => Some(*idle),
         RowContent::UserImages { id, .. } => t.messages.iter().position(|m| m.id() == id),
-        RowContent::Pending { .. } | RowContent::PendingFooter | RowContent::PendingNotice(..) | RowContent::CompactionQueued(_) | RowContent::TurnDivider(_) => None,
+        RowContent::Pending { .. } | RowContent::PendingFooter { .. } | RowContent::PendingNotice(..) | RowContent::CompactionQueued(_) | RowContent::TurnDivider(_) => None,
     }
 }
 

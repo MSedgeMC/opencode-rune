@@ -24,14 +24,14 @@ const TRANSCRIPT_TEXT: TextStyle = TextStyle::new(12.0, 440.0).lh(18.0);
 
 /// Borrowed view of an incoming (non-Voice) `Origin` for `incoming_card` and `provenance_header`.
 #[derive(Clone, Copy)]
-pub enum IncomingOrigin<'a> {
+pub(super) enum IncomingOrigin<'a> {
     Session { session_id: &'a str },
     Automation { automation_id: &'a str, name: Option<&'a str>, run: Option<u64> },
     External { label: &'a str, url: Option<&'a str> },
 }
 
 impl<'a> IncomingOrigin<'a> {
-    pub fn from_origin(origin: &'a Origin) -> Option<Self> {
+    pub(super) fn from_origin(origin: &'a Origin) -> Option<Self> {
         match origin {
             Origin::Session { session_id } => Some(Self::Session { session_id }),
             Origin::Automation { automation_id, name, run } => Some(Self::Automation {
@@ -108,7 +108,7 @@ fn resolved_incoming_label<S: TimelineHost>(s: &S, origin: IncomingOrigin<'_>) -
 
 /// Quiet muted footer under a `Origin::Voice` bubble: `Voice` (or `Voice · <label>`) plus an
 /// optional subtle `Transcript` toggle that expands/collapses the raw transcript.
-pub fn voice_footer<S: TimelineHost>(
+pub(super) fn voice_footer<S: TimelineHost>(
     s: &S,
     p: &Pal,
     id: &str,
@@ -205,7 +205,7 @@ pub fn voice_footer<S: TimelineHost>(
 /// Subtle left-aligned incoming/triggered card for `Origin::Session`, `Origin::Automation`,
 /// and `Origin::External` messages (both delivered and pending steers).
 #[allow(clippy::too_many_arguments)]
-pub fn incoming_card<S: TimelineHost>(
+pub(super) fn incoming_card<S: TimelineHost>(
     s: &S,
     p: &Pal,
     session: &str,
@@ -214,11 +214,9 @@ pub fn incoming_card<S: TimelineHost>(
     origin: IncomingOrigin<'_>,
     place: Place,
     glow: f32,
-    steer: Option<&str>,
+    pending: bool,
     quotes: Option<El>,
-    meta: &[(String, bool)],
 ) -> El {
-    let pending = steer.is_some();
     let menu = s.user_menu(p, session, id, body, pending);
     let open = s.user_menu_open_on(id);
     let fill = p.layer1;
@@ -260,7 +258,6 @@ pub fn incoming_card<S: TimelineHost>(
     let status = s.user_status(p, id);
     // An incoming card shows no model name under it, as the user's own bubbles don't; an
     // undelivered steer's Pending sits in the timeline's one Pending footer row below them all.
-    let _ = (meta, steer);
     let c = col()
         .w_full()
         .pt(place.top)
@@ -282,9 +279,9 @@ fn provenance_header<S: TimelineHost>(s: &S, p: &Pal, origin: IncomingOrigin<'_>
             let tip = opencode_i18n::t!("rune.origin.fromSession", session = full_name);
             if s.can_open_session() {
                 let sid = session_id.to_owned();
-                header_link::<S>(p, label, Some(tip), move |s, tx| s.open_session(&sid, tx))
+                header_link::<S>(p, label, tip, move |s, tx| s.open_session(&sid, tx))
             } else {
-                header_plain(p, label, Some(tip))
+                header_plain(p, label, tip)
             }
         }
         IncomingOrigin::Automation { automation_id, run, .. } => {
@@ -303,19 +300,19 @@ fn provenance_header<S: TimelineHost>(s: &S, p: &Pal, origin: IncomingOrigin<'_>
             let tip = fmt(&full_name);
             if s.can_open_automation() {
                 let aid = automation_id.to_owned();
-                header_link::<S>(p, label, Some(tip), move |s, tx| s.open_automation(&aid, tx))
+                header_link::<S>(p, label, tip, move |s, tx| s.open_automation(&aid, tx))
             } else {
-                header_plain(p, label, Some(tip))
+                header_plain(p, label, tip)
             }
         }
         IncomingOrigin::External { label, url } => match url {
             Some(href) => {
                 let target = href.to_owned();
-                header_link::<S>(p, label.to_owned(), Some(href.to_owned()), move |s, tx| {
+                header_link::<S>(p, label.to_owned(), href.to_owned(), move |s, tx| {
                     s.open_link(&target, tx);
                 })
             }
-            None => header_plain(p, label.to_owned(), Some(label.to_owned())),
+            None => header_plain(p, label.to_owned(), label.to_owned()),
         },
     };
     let mut header = row()
@@ -331,26 +328,23 @@ fn provenance_header<S: TimelineHost>(s: &S, p: &Pal, origin: IncomingOrigin<'_>
     header
 }
 
-fn header_plain(p: &Pal, label: String, tooltip: Option<String>) -> El {
-    let mut el = text(label)
+fn header_plain(p: &Pal, label: String, tooltip: String) -> El {
+    text(label)
         .key("origin-label")
         .font(PROMPT_META)
         .color(p.faint)
         .truncate()
-        .dir(Direction::Auto);
-    if let Some(tip) = tooltip {
-        el = el.help(tip);
-    }
-    el
+        .dir(Direction::Auto)
+        .help(tooltip)
 }
 
 fn header_link<S: TimelineHost>(
     p: &Pal,
     label: String,
-    tooltip: Option<String>,
+    tooltip: String,
     on_open: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
-    let mut btn = row()
+    row()
         .key("origin-link")
         .role("button")
         .label(label.clone())
@@ -381,9 +375,6 @@ fn header_link<S: TimelineHost>(
                 .truncate()
                 .dir(Direction::Auto),
         )
-        .child(icon(&ic::OUTLINE_ARROW_UP_RIGHT, 12.0).color(p.icon_faint).group_color(p.icon_muted));
-    if let Some(tip) = tooltip {
-        btn = btn.help(tip);
-    }
-    btn
+        .child(icon(&ic::OUTLINE_ARROW_UP_RIGHT, 12.0).color(p.icon_faint).group_color(p.icon_muted))
+        .help(tooltip)
 }

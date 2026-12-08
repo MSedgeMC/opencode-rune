@@ -357,6 +357,7 @@ pub fn withdraw(host: &mut dyn QueueHost, session: &str, id: &str) {
 /// Withdraws a queued prompt into the composer, after anything already typed there, once the
 /// server lets it go; until then its row shows it pending.
 pub fn undo_queued(host: &mut dyn QueueHost, session: &str, id: &str) {
+    if model::inbox_origin(id).is_some_and(|o| o.is_incoming()) { return; }
     let Some(item) = host.inboxes().get(session).and_then(|i| i.items.iter().find(|i| i.id == id)).cloned() else { return };
     // An item listed by the server has its files only on the item.
     let files = model::user_files(&item.id);
@@ -540,6 +541,16 @@ fn finish_inbox(host: &mut dyn QueueHost, sid: &str, change: InboxChange) -> boo
         }
         inbox.take_notice_effects()
     };
+    if !seen.is_empty() {
+        for id in &seen {
+            if let Some(origin) = model::take_inbox_origin(id)
+                && let Some(t) = host.transcripts_mut().get_mut(sid)
+                && let Some(Message::User { origin: held @ None, .. }) = t.messages.iter_mut().find(|m| m.id() == id)
+            {
+                *held = Some(origin);
+            }
+        }
+    }
     // A background shell or subagent's notice the server delivered keeps its row as a message.
     let notices = !delivered.is_empty();
     for model::NoticeEffect::ToTranscript(n) in delivered {

@@ -233,7 +233,8 @@ pub(super) fn write_origin(w: &mut W, origin: Option<&Origin>, max_transcript: O
             w.0.push(2);
             w.s(automation_id);
             w.os(name.as_deref());
-            w.oi(run.map(|n| n as i64));
+            w.b(run.is_some());
+            if let Some(n) = run { w.u64(*n); }
         }
         Some(Origin::Voice { label, transcript }) => {
             w.0.push(3);
@@ -255,7 +256,7 @@ pub(super) fn read_origin(r: &mut R<'_>) -> Option<Option<Origin>> {
         2 => Some(Origin::Automation {
             automation_id: r.s()?,
             name: r.os()?,
-            run: r.oi()?.and_then(|n| u64::try_from(n).ok()),
+            run: if r.b()? { Some(r.u64()?) } else { None },
         }),
         3 => Some(Origin::Voice { label: r.os()?, transcript: r.os()? }),
         4 => Some(Origin::External { label: r.s()?, url: r.os()? }),
