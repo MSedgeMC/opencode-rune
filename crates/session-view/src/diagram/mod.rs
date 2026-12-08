@@ -95,6 +95,11 @@ pub fn prepare<S: TimelineHost>(s: &S) {
     s.media_store().begin_frame();
 }
 
+/// The diagram currently open full size (for `Markdown::diagram_frame_key`).
+pub fn shown_id() -> Option<u64> {
+    SHOWN.get()
+}
+
 fn id_of(source: &str) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     source.hash(&mut h);
@@ -104,6 +109,11 @@ fn id_of(source: &str) -> u64 {
 impl Diagrams {
     pub fn is_open(&self) -> bool {
         self.open.is_some()
+    }
+
+    /// The id of the diagram currently open full size (reads through `Tracked<Diagrams>`).
+    pub fn open_id(&self) -> Option<u64> {
+        self.open.as_ref().map(|o| o.id)
     }
 
     /// The open diagram's id, when reply `body` has it: a row memo's version, so its card
@@ -124,7 +134,8 @@ impl Diagrams {
 pub fn open<S: TimelineHost>(s: &mut S, id: u64, tx: &mut Tx) -> bool {
     let Some(seen) = s.diagrams().seen.get(&id).cloned() else { return false };
     tx.instant();
-    s.diagrams_mut().open = Some(Open { id, seen, phase: Phase::Opening, zoom: 1.0, pan: [0.0, 0.0], gesture: Gesture::Idle });
+    let phase = if s.reduced_motion() { Phase::Open } else { Phase::Opening };
+    s.diagrams_mut().open = Some(Open { id, seen, phase, zoom: 1.0, pan: [0.0, 0.0], gesture: Gesture::Idle });
     true
 }
 
@@ -136,6 +147,13 @@ pub fn open_source<S: TimelineHost>(s: &mut S, source: &str, tx: &mut Tx) -> boo
 
 /// Shrinks the open diagram back into its card.
 pub fn close<S: TimelineHost>(s: &mut S, tx: &mut Tx) {
+    if s.reduced_motion() {
+        if s.diagrams().open.is_some() {
+            s.diagrams_mut().open = None;
+            tx.instant();
+        }
+        return;
+    }
     if let Some(left) = close_later(s) {
         tx.animated();
         tx.wake_after(std::time::Duration::from_secs_f64(left));

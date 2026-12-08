@@ -14,7 +14,7 @@ use crate::focus::FocusExt as _;
 use crate::palette::Pal;
 use crate::style::{BUBBLE_MAX, INSTANT, readable};
 
-use super::parts::{PROMPT_META, Place, corner_menu, meta_line, meta_room, prompt_body};
+use super::parts::{PROMPT_META, Place, corner_menu, prompt_body};
 
 /// Disclosure key prefix for expanded Voice transcripts in `TimelineHost::expanded`.
 pub const TRANSCRIPT_PREFIX: &str = "origin-transcript:";
@@ -246,7 +246,7 @@ pub fn incoming_card<S: TimelineHost>(
         );
     }
 
-    let (_shown, body_els) = prompt_body(s, p, id, body, pending, place.fold, quotes);
+    let (_shown, body_els) = prompt_body(s, p, session, id, body, pending, place.fold, quotes);
     let header = provenance_header(s, p, origin, !body_els.is_empty());
     card = card.child(header).children(body_els);
 
@@ -255,20 +255,18 @@ pub fn incoming_card<S: TimelineHost>(
         card = card.child(corner_menu(fill, rtl, button, open));
     }
 
-    let mut face = crate::images::menu::on_message::<S>(card, session, id);
+    let face = crate::images::menu::on_message::<S>(card, session, id);
     let status = s.user_status(p, id);
-    let smooth = s.smooth_timeline();
-    if status.is_none() && !place.below && (smooth || !meta.is_empty() || pending) {
-        face = face.child(meta_line(p, meta, pending, open, smooth, true));
-    }
-
+    // An incoming card shows no model name under it, as the user's own bubbles don't; an
+    // undelivered steer's Pending sits in the timeline's one Pending footer row below them all.
+    let _ = (meta, steer);
     let c = col()
         .w_full()
         .pt(place.top)
         .child(row().w_full().justify_start().child(row().w_frac(0.82).justify_start().child(face)));
     match status {
         Some(status) => c.child(row().key("actions").w_full().h(20.0).mt(8.0).justify_start().child(status)),
-        None => c.child(meta_room(p, id, steer, place.below, smooth, true)),
+        None => c,
     }
 }
 

@@ -5,7 +5,7 @@ use crate::TimelineHost;
 use crate::focus::FocusExt as _;
 use crate::fold::Fold;
 use crate::palette::Pal;
-use crate::style::{BUBBLE, INSTANT};
+use crate::style::INSTANT;
 pub use crate::style::{BUBBLE_MAX, markdown_style, markdown_tinted, markdown_with_highlights, readable};
 
 /// Where a prompt's bubble sits in its run (see `user_bubble`), and where it lays out.
@@ -96,12 +96,26 @@ pub fn prompt_meta<S: TimelineHost>(s: &S, t: &Transcript, message: Option<usize
     items
 }
 
-/// Builds a prompt's formatted text, mention badges, inline quotes, and long-prompt fold
-/// shared by both right-aligned user bubbles and left-aligned incoming origin cards.
-pub(super) fn prompt_body<S: TimelineHost>(s: &S, p: &Pal, id: &str, body: &str, pending: bool, fold: Fold, quotes: Option<El>) -> (String, Vec<El>) {
+/// The bubble's chevron corner: the button over a 16 pt fade of `fill`, fading in while the
+/// bubble is hovered (or its menu is open), so words under the corner never compete with it
+/// (`message-part.css:499-525`).
+pub(super) fn corner_menu(fill: Color, rtl: bool, button: El, open: bool) -> El {
+    let (from, to) = if rtl { (fill, fill.alpha(0.0)) } else { (fill.alpha(0.0), fill) };
+    let fade = el().key("menu-fade").w(16.0).h(20.0).linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, from), (1.0, to)]);
+    let under = el().key("menu-under").size(20.0, 20.0).fill(fill).child(button);
+    let corner = if rtl { row().pin(Some(MENU_INSET), Some(MENU_INSET), None, None).child(under).child(fade) } else { row().pin(None, Some(MENU_INSET), Some(MENU_INSET), None).child(fade).child(under) };
+    let corner = corner.key("menu").unmirrored().dir(rune::Direction::Ltr).h(20.0).corners([4.0; 4]);
+    if open || crate::style::hover_none() { corner.opacity(1.0).opacity_motion(INSTANT) } else { corner.group_opacity(0.0, 1.0) }
+}
+
+/// Builds a prompt's formatted text, mention badges, links, inline quotes and long-prompt fold,
+/// shared by the user's right-aligned bubble and the left-aligned incoming card.
+pub(super) fn prompt_body<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, body: &str, pending: bool, fold: Fold, quotes: Option<El>) -> (String, Vec<El>) {
     let ink = if pending { p.muted } else { p.text };
-    // Mentions read as badges; a badge copies as its text.
-    let (shown, badges, links, paths) = crate::user_parts::bubble_badges(s, p, id, body);
+    // Mentions read as badges (copying as their text); plain http(s) URLs become clickable links
+    // (`packages/session-ui/src/message/message-content.tsx` `CurrentHighlightedText`,
+    // `packages/session-ui/src/components/message-part.css:195-213`).
+    let (shown, badges, spans, links, paths) = crate::user_parts::bubble_badges(s, p, id, body, ink);
     let highlights = if !pending { s.find_text_highlights(p, &format!("u-{id}")) } else { Vec::new() };
     // File and folder badges, and (when the prompt contains RTL text) the paths, calls, flags
     // and file names typed around them, each keep their own left-to-right order in the line.
@@ -115,7 +129,10 @@ pub(super) fn prompt_body<S: TimelineHost>(s: &S, p: &Pal, id: &str, body: &str,
     } else {
         Vec::new()
     };
-    let mut words = text(shown.clone()).key(format!("text-{id}")).font(BUBBLE).color(ink).wrap_anywhere().pills(badges).text_highlights(highlights);
+    let mut words = text(shown.clone()).key(format!("text-{id}")).font(crate::style::bubble_font(p.dark)).color(ink).wrap_anywhere().pills(badges).text_highlights(highlights);
+    if !spans.is_empty() {
+        words = words.spans(spans);
+    }
     for r in paths.into_iter().chain(units) {
         words = words.isolate(r, rune::Direction::Ltr);
     }
@@ -123,19 +140,30 @@ pub(super) fn prompt_body<S: TimelineHost>(s: &S, p: &Pal, id: &str, body: &str,
         for link in links {
             words = words.link(link);
         }
+        let msg_session = (!session.is_empty()).then(|| session.to_owned());
+        let msg_id = id.to_owned();
         words = words
             .on_link(|s: &mut S, link: &str, tx: &mut Tx| {
-                // A chip, not an address: a middle click on it does nothing.
-                if tx.button() == rune::PointerButton::Middle {
-                    return;
-                }
                 if let Some(sid) = crate::user_parts::session_of_link(link) {
-                    s.open_session(sid, tx);
+                    // A chip, not an address: a middle click on it does nothing.
+                    if tx.button() != rune::PointerButton::Middle {
+                        s.open_session(sid, tx);
+                    }
+                } else {
+                    tx.instant();
+                    s.open_link(link, tx);
                 }
             })
-            .on_link_secondary(|s: &mut S, link: &str, press, tx: &mut Tx| {
+            .on_link_secondary(move |s: &mut S, link: &str, press, tx: &mut Tx| {
                 if let Some(sid) = crate::user_parts::session_of_link(link) {
                     s.session_chip_menu(sid, press, tx);
+                } else if !s.reply_link_menu(link, press, tx) {
+                    let at = crate::images::menu::MenuAt {
+                        session: msg_session.clone().or_else(|| s.active_session_id().map(str::to_owned)),
+                        message: Some(msg_id.clone()),
+                        image: None,
+                    };
+                    s.context_menu(at, press, tx);
                 }
             });
     }
@@ -144,10 +172,24 @@ pub(super) fn prompt_body<S: TimelineHost>(s: &S, p: &Pal, id: &str, body: &str,
     let words = readable(p, words).dir_by_paragraph();
     let inline = quotes.is_some() && s.inline_quotes();
     let has_body = !body.trim().is_empty();
+    // Inline quotes follow the words inside the fold, 8 pt under them, so Collapse long messages
+    // folds the whole bubble; without words they give the message a bubble of its own
+    // (`message-content.tsx` `renderBody`, `bubble`).
     let (words, trailing) = if inline && has_body {
         (col().key("body").min_w(0.0).child(words).children(quotes.map(|q| q.mt(8.0))), None)
     } else {
         (words, quotes)
+    };
+    // A `0.0` sentinel requests exact boolean threshold evaluation against badge-expanded `shown`.
+    let fold = if fold.viewport == 0.0 {
+        let vp = if s.fold_user_messages() && crate::fold::needs_viewport(&shown) {
+            crate::fold::viewport_for(s, session, &shown)
+        } else {
+            crate::fold::default_viewport()
+        };
+        crate::fold::Fold { viewport: vp, past: fold.past }
+    } else {
+        fold
     };
     let mut parts = if has_body { crate::fold::view(s, p, id, &shown, words, fold, trailing.is_some()) } else { Vec::new() };
     if let Some(q) = trailing {
@@ -156,82 +198,19 @@ pub(super) fn prompt_body<S: TimelineHost>(s: &S, p: &Pal, id: &str, body: &str,
     (shown, parts)
 }
 
-/// Top-corner hover menu button over a 16 pt fade of `fill`.
-pub(super) fn corner_menu(fill: Color, rtl: bool, button: El, open: bool) -> El {
-    let (from, to) = if rtl { (fill, fill.alpha(0.0)) } else { (fill.alpha(0.0), fill) };
-    let fade = el().key("menu-fade").w(16.0).h(20.0).linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, from), (1.0, to)]);
-    let under = el().key("menu-under").size(20.0, 20.0).fill(fill).child(button);
-    let corner = if rtl { row().pin(Some(MENU_INSET), Some(MENU_INSET), None, None).child(under).child(fade) } else { row().pin(None, Some(MENU_INSET), Some(MENU_INSET), None).child(fade).child(under) };
-    let corner = corner.key("menu").unmirrored().dir(rune::Direction::Ltr).h(20.0).corners([4.0; 4]);
-    if open || crate::style::hover_none() { corner.opacity(1.0).opacity_motion(INSTANT) } else { corner.group_opacity(0.0, 1.0) }
-}
-
-/// The hover meta line under a prompt bubble or incoming card: the model, shifted clear of
-/// Pending on a steer (`message-part.css:271-458`). `start`: true for leading-aligned incoming
-/// cards, false for trailing-aligned user bubbles.
-pub(super) fn meta_line(p: &Pal, meta: &[(String, bool)], pending: bool, open: bool, smooth: bool, start: bool) -> El {
-    let pin = if start { (Some(0.0), None) } else { (None, Some(0.0)) };
-    let mut line = row().key("meta").pin(pin.0, None, pin.1, Some(-28.0)).h(20.0).gap(4.0).center_y().a11y_hidden();
-    for (k, (label, variant)) in meta.iter().enumerate() {
-        if k > 0 && !variant {
-            line = line.child(text("\u{00b7}").key(format!("sep{k}")).font(PROMPT_META).color(p.faint));
-        }
-        line = line.child(text(label.clone()).key(format!("item{k}")).font(PROMPT_META).color(p.faint));
-    }
-    // Offset the model, not the line's layout. It can return to the edge
-    // without landing on the outgoing Pending glyphs under a stationary pointer.
-    if pending {
-        let width = |t: &str| rune::text::measure(t, &[], PROMPT_META, None).0;
-        let room = width(opencode_i18n::t!("ui.message.pending")) + width("·") + 8.0;
-        let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
-        let sign = if rtl ^ start { 1.0 } else { -1.0 };
-        line = line.offset(sign * room, 0.0);
-        if !meta.is_empty() {
-            let off = Some(-4.0 - width("·"));
-            let sep_pin = if start { (off, None) } else { (None, off) };
-            line = line.child(text("·").key("pending-sep").font(PROMPT_META).color(p.faint).pin(sep_pin.0, None, sep_pin.1, None));
-        }
-    }
-    use rune::AnimExt as _;
-    line = line.offset_motion(if smooth { rune::tok::motion::SNAP.delay(rune::Transition::opacity().springs.exit.duration) } else { INSTANT });
-    // Only the hover line moves sideways; the status stays at the bubble's edge.
-    if open { line.opacity(1.0).opacity_motion(INSTANT) } else { line.group_opacity(0.0, 1.0) }
-}
-
-/// The meta line's 28 pt room (`user-message-copy-wrapper`: 8 above, 20 tall), holding the
-/// persistent Pending label on undelivered steers.
-pub(super) fn meta_room(p: &Pal, id: &str, steer: Option<&str>, below: bool, smooth: bool, start: bool) -> El {
-    let mut room = el().key("meta-room").w_full().h(if below { 0.0 } else { 28.0 });
-    if smooth {
-        room = room.child_exit(rune::Transition::opacity());
-    }
-    if steer.is_some() && !below {
-        let pin = if start { (Some(0.0), None) } else { (None, Some(0.0)) };
-        let lbl = pending_label(p).key("pending").pin(pin.0, Some(9.0), pin.1, None).a11y_hidden();
-        let lbl = if smooth {
-            // One Pending per run of joined steers (`span`): it glides down as a steer
-            // joins, and two runs never share a key.
-            lbl.matched(steer.unwrap_or(id).to_owned()).transition(rune::Transition::opacity())
-        } else {
-            lbl.transition(rune::Transition::none())
-        };
-        room = room.child(lbl);
-    }
-    room
-}
-
 /// A prompt's bubble, as Desktop's `user-message` (`message-part.css:10-567`): 14/21 text on
 /// `layer-02`, 8 by 12 inside, 10 pt corners, at most `min(82%, 64ch)` wide. A run of prompts
 /// sits 4 apart with the trailing corners tightened where they meet (`above`, `below`).
 ///
 /// Its actions open from a chevron in its top trailing corner, shown while the bubble is
-/// hovered (or its menu is open) over a 16 pt fade of the bubble's colour; under it a 20 pt
-/// line 8 below names the model (`meta`) while the bubble is hovered. A run's earlier prompts
-/// fold that line away.
+/// hovered (or its menu is open) over a 16 pt fade of the bubble's colour.
 ///
-/// `steer` (the key its Pending matches by, `RowContent::Pending`) draws an undelivered steer: on `layer-01`, with Pending in view at
-/// all times under it. Pending sits in the meta room, outside the bubble, so it never rides the
-/// bubble's flight in from the composer.
+/// `steer` (the key its Pending matches by, `RowContent::Pending`) draws an undelivered steer: on
+/// `layer-01`, with Pending in view at all times under it (`parts::pending_footer_row`).
+///
+/// A prompt that came from elsewhere (`origin`) never draws as the user's own: a `Voice` prompt
+/// keeps its bubble and gains a quiet Voice footer, and every other origin arrives as a
+/// left-aligned incoming card (`super::origin::incoming_card`).
 ///
 /// `quotes` are the prompt's comment cards: inside the bubble under its words (`message-content.tsx:697-699`,
 /// `message-part.css:1931-1967`), or in its place when it has none.
@@ -247,6 +226,8 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
         _ => None,
     };
     let has_body = !body.trim().is_empty();
+    // A voice note whose words are its transcript draws only the quiet footer; the words
+    // themselves stay in the disclosure under it.
     if let Some((label, transcript)) = voice
         && !has_body
         && quotes.is_none()
@@ -263,7 +244,7 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
     let fill = if pending { p.layer1 } else { p.layer2 };
     let mut bubble = col()
         .key("bubble")
-        .max_w(BUBBLE_MAX)
+        .max_w(crate::style::bubble_max())
         .shrink()
         .px(12.0)
         .py(8.0)
@@ -284,46 +265,56 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
         );
     }
     let inline = quotes.is_some() && s.inline_quotes();
-    let card_only = quotes.is_some() && !inline && !has_body;
-    let card_below = quotes.is_some() && !inline && has_body;
-    let (shown, body_els) = prompt_body(s, p, id, body, pending, fold, quotes);
-    let mut face = if card_only {
+    let cards = quotes.is_some();
+    let (shown, body_els) = prompt_body(s, p, session, id, body, pending, fold, quotes);
+    let mut face = if cards && !inline && !has_body {
         body_els.into_iter().next().unwrap_or(bubble).key("bubble")
-    } else if card_below {
+    } else if cards && !inline {
         bubble.w(342.0).pb(12.0).children(body_els)
     } else {
         bubble.children(body_els)
     };
     if let Some(button) = menu {
-        // The bubble's colour fades in over 16 pt behind the chevron, so words under the corner
-        // never compete with it (`message-part.css:499-525`).
         // It stands at the end of the first line, on its right when that line reads left to right
         // and on its left when it reads right to left, so it never covers the prompt's first word.
         let rtl = shown.lines().next().and_then(rune::Direction::of) == Some(rune::Direction::Rtl);
         face = face.child(corner_menu(fill, rtl, button, open));
     }
     // A right-click anywhere on the bubble opens the chevron's menu, at the pointer.
-    let mut face = crate::images::menu::on_message::<S>(face, session, id);
+    let face = crate::images::menu::on_message::<S>(face, session, id);
     let status = s.user_status(p, id);
-    let smooth = s.smooth_timeline();
-    // Voice messages place their quiet Voice footer in the meta slot instead so nothing collides.
-    if status.is_none() && voice.is_none() && !below && (smooth || !meta.is_empty() || pending) {
-        face = face.child(meta_line(p, meta, pending, open, smooth, false));
-    }
+    // User prompts don't show the assistant model name (and don't reserve 28 pt of dead space
+    // underneath them); only an undelivered pending steer reserves room for "Pending".
+    let _ = meta;
     let c = col()
         .w_full()
         .pt(over)
         .child(row().w_full().justify_end().child(row().w_frac(0.82).justify_end().child(face)));
     match status {
         Some(status) => c.child(row().key("actions").w_full().h(20.0).mt(8.0).justify_end().child(status)),
+        // A voice prompt's quiet footer holds the meta slot under its bubble.
         None if let Some((label, transcript)) = voice => c.child(super::origin::voice_footer(s, p, id, label, transcript, true)),
-        None => c.child(meta_room(p, id, steer, below, smooth, false)),
+        None => c,
     }
 }
 
-/// A steer's Pending, under its bubble's trailing edge.
-fn pending_label(p: &Pal) -> El {
-    text(opencode_i18n::t!("ui.message.pending")).font(PROMPT_META).color(p.faint)
+/// Dedicated right-aligned "Pending" row rendered once below all undelivered steers
+/// (`RowContent::PendingFooter`). Gated by `Fades::pending_gate` via `Tx::launch_gated` so it
+/// stays invisible while any steer bubble is flying through its band and fades in smoothly the
+/// moment the bubble lands — matching `Working`'s calm, zero-collision discipline.
+pub fn pending_footer_row<S: TimelineHost>(s: &S, p: &Pal) -> El {
+    let label = text(opencode_i18n::t!("ui.message.pending")).key("pending").font(PROMPT_META).color(p.faint);
+    let label = if s.reduced_motion() {
+        label
+    } else {
+        label
+            .live_opacity(s.working_state().fades.binding_pending())
+            .transition(
+                rune::Transition::asymmetric(rune::Transition::none(), rune::Transition::opacity())
+                    .springs(rune::SpringPair::new(rune::Spring::NONE, rune::Spring::new(0.05, 0.0))),
+            )
+    };
+    row().key("pending-footer").w_full().pt(6.0).h(24.0).justify_end().child(label)
 }
 
 /// Whether `s` contains any right-to-left script character or bidi override/isolate mark
@@ -358,9 +349,11 @@ pub(super) const META: TextStyle = TextStyle::new(12.0, 440.0).lh(18.0).tracking
 /// last text of the last reply with any (`copyContentID`).
 pub fn footer_text(t: &Transcript, message: usize, part: usize) -> bool {
     let text = |p: &Part| matches!(p, Part::Text { text } if !text.trim().is_empty());
-    let last = t.messages.iter().rposition(|m| matches!(m, Message::Assistant(a) if a.parts.iter().any(text)));
-    last == Some(message)
-        && matches!(&t.messages[message], Message::Assistant(a) if a.parts.iter().rposition(text) == Some(part))
+    let Some(Message::Assistant(a)) = t.messages.get(message) else { return false };
+    if a.parts.iter().rposition(text) != Some(part) {
+        return false;
+    }
+    !t.messages[message + 1..].iter().any(|m| matches!(m, Message::Assistant(a) if a.parts.iter().any(text)))
 }
 
 /// Whether part `part` of message `message` ends a turn a later prompt follows: the last text of
@@ -376,14 +369,16 @@ pub fn turn_footer_text(t: &Transcript, message: usize, part: usize) -> bool {
     !t.messages[message + 1..message + 1 + next].iter().any(|m| matches!(m, Message::Assistant(a) if a.parts.iter().any(text)))
 }
 
+/// Allocation-free predicate matching [`reply_hover`] for `RowContent::TurnText` memo keys.
+pub(super) fn has_reply_hover(t: &Transcript, mi: usize, part: usize, live: bool, footer: bool) -> bool {
+    footer || (!live && turn_footer_text(t, mi, part))
+}
+
 /// The hover group part `part` of message `mi` shares with its turn's tail, a row of its own,
 /// as Desktop shows a footer while its text part is hovered: a finished turn's own
 /// ([`settled_hover`]), or the running turn's ([`REPLY_HOVER`], `footer`: [`footer_text`]).
 pub fn reply_hover(t: &Transcript, mi: usize, part: usize, live: bool, footer: bool) -> Option<String> {
-    if !live && turn_footer_text(t, mi, part) {
-        return Some(settled_hover(t.messages[mi].id()));
-    }
-    footer.then(|| REPLY_HOVER.to_owned())
+    has_reply_hover(t, mi, part, live, footer).then(|| settled_hover(t.messages[mi].id()))
 }
 
 /// The hover group of a finished turn whose reply is message `id`.
@@ -411,18 +406,123 @@ pub fn latest_copy_message<S: TimelineHost>(s: &S, t: &Transcript) -> Option<usi
 /// than default, with no separator), then how long the turn took, from its prompt to its last
 /// finished step (`SessionTurn.duration`), as "1s" or "1m 5s", then its tokens per second
 /// once every step has streamed (`SessionTurn.tokensPerSecond`), as "42.0 tok/s".
-pub(super) fn reply_meta<S: TimelineHost>(s: &S, t: &Transcript, message: usize) -> Vec<(String, bool)> {
+/// Relative age without falling back to a date (`relativeAge`, `relative-time.ts:29-45`, `opencode#67995`).
+fn relative_age(at_ms: i64, now_ms: i64) -> String {
+    use opencode_i18n::date::{Unit, relative};
+    const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    const WEEK: i64 = 7 * DAY;
+    const MONTH: i64 = 30 * DAY;
+    const YEAR: i64 = 365 * DAY;
+    let elapsed = (now_ms - at_ms).max(0);
+    if elapsed < MINUTE {
+        opencode_i18n::t!("ui.message.time.justNow").to_owned()
+    } else if elapsed < HOUR {
+        relative(-(elapsed / MINUTE), Unit::Minute)
+    } else if elapsed < DAY {
+        relative(-(elapsed / HOUR), Unit::Hour)
+    } else if elapsed < WEEK {
+        relative(-(elapsed / DAY), Unit::Day)
+    } else if elapsed < MONTH {
+        relative(-(elapsed / WEEK), Unit::Week)
+    } else if elapsed < YEAR {
+        relative(-(elapsed / MONTH).min(11), Unit::Month)
+    } else {
+        relative(-(elapsed / YEAR), Unit::Year)
+    }
+}
+
+/// Sent-time tooltip on response duration (`SentTimeTooltip`, `message-content.tsx:130-163`, `opencode#67995`).
+/// Caches formatted absolute timestamps per `(at_minute, now_minute, locale)` so repeated row/tail
+/// builds within a minute skip `rune::LocalTime::at` (`localtime_r` / `tzsetwall_basic` on macOS)
+/// while still picking up OS timezone changes at the next minute boundary.
+fn sent_time_tooltip(at_ms: i64, now_ms: i64) -> String {
+    thread_local! {
+        static ABS_CACHE: std::cell::RefCell<(i64, String, std::collections::HashMap<i64, String>)> =
+            std::cell::RefCell::new((i64::MIN, String::new(), std::collections::HashMap::new()));
+    }
+    let rel = relative_age(at_ms, now_ms);
+    let at_min = at_ms.div_euclid(60_000);
+    let now_min = now_ms.div_euclid(60_000);
+    let locale_info = opencode_i18n::locale();
+    let locale = locale_info.id();
+    ABS_CACHE.with_borrow_mut(|(cached_min, cached_locale, map)| {
+        if *cached_min != now_min || cached_locale != locale || (map.len() >= 1024 && !map.contains_key(&at_min)) {
+            map.clear();
+            *cached_min = now_min;
+            if cached_locale != locale {
+                cached_locale.clear();
+                cached_locale.push_str(locale);
+            }
+        }
+        let abs = map.entry(at_min).or_insert_with(|| {
+            opencode_i18n::date::format(
+                opencode_i18n::date::Style::MonthDayYearTime,
+                crate::turn_errors::moment(rune::LocalTime::at(at_ms)),
+            )
+        });
+        format!("{rel} \u{00b7} {abs}")
+    })
+}
+
+/// Lightweight memo stamp for [`reply_meta`]: avoids formatting duration, tokens/sec, and
+/// sent-time tooltip strings into a temporary `Vec` on every settled footer's memo hit.
+pub(super) fn reply_meta_stamp<S: TimelineHost>(s: &S, t: &Transcript, message: usize) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    let narrow = crate::style::narrow();
+    narrow.hash(&mut h);
+    let model = (!narrow).then(|| {
+        t.messages[..=message].iter().rev().find_map(|m| match m {
+            Message::Assistant(a) => a.model.as_ref(),
+            _ => None,
+        })
+    }).flatten();
+    if let Some(m) = model.filter(|m| !m.id.is_empty() || !m.provider.is_empty()) {
+        (true, s.model_name(m), &m.variant).hash(&mut h);
+    } else {
+        false.hash(&mut h);
+    }
+    let prompt = t.messages[..message].iter().rposition(|m| matches!(m, Message::User { .. } | Message::Note { .. }));
+    let started = prompt.and_then(|i| match &t.messages[i] {
+        Message::User { id, .. } => model::user_created(id),
+        _ => None,
+    });
+    let from = prompt.map_or(0, |i| i + 1);
+    let first_step = t.messages[from..=message].iter().find_map(|m| match m {
+        Message::Assistant(a) if a.created > 0 => Some(a.created),
+        _ => None,
+    });
+    let end = t.messages[message..].iter().position(|m| matches!(m, Message::User { .. } | Message::Note { .. })).map_or(t.messages.len(), |n| message + n);
+    let done = t.messages[from..end].iter().rev().find_map(|m| match m {
+        Message::Assistant(a) => a.completed,
+        _ => None,
+    });
+    if let (Some(done), Some(since)) = (done, started.or(first_step)) {
+        let total = ((done - since).max(0) as f64 / 1000.0).round() as i64;
+        let tip_key = (done > 0).then(|| (done, s.now_minute_ms()));
+        (true, total, tip_key).hash(&mut h);
+    } else {
+        false.hash(&mut h);
+    }
+    let last = t.messages[message..end].iter().rposition(|m| matches!(m, Message::Assistant(_))).map_or(message, |n| message + n);
+    model::turn::tokens_per_second(&t.messages, last).map(f64::to_bits).hash(&mut h);
+    h.finish()
+}
+
+pub(super) fn reply_meta<S: TimelineHost>(s: &S, t: &Transcript, message: usize) -> Vec<(String, bool, Option<String>)> {
     let mut items = Vec::new();
     let model = t.messages[..=message].iter().rev().find_map(|m| match m {
-        Message::Assistant(a) => a.model.clone(),
+        Message::Assistant(a) => a.model.as_ref(),
         _ => None,
     });
     // A narrow window leaves out the model (`message-content.tsx:1172`).
     if let Some(m) = model.filter(|m| (!m.id.is_empty() || !m.provider.is_empty()) && !crate::style::narrow()) {
-        items.push((s.model_name(&m), false));
+        items.push((s.model_name(m), false, None));
         if !m.variant.is_empty() && m.variant != "default" {
             let mut v = m.variant.chars();
-            items.push((v.next().map(|c| c.to_uppercase().chain(v).collect()).unwrap_or_default(), true));
+            items.push((v.next().map(|c| c.to_uppercase().chain(v).collect()).unwrap_or_default(), true, None));
         }
     }
     let prompt = t.messages[..message].iter().rposition(|m| matches!(m, Message::User { .. } | Message::Note { .. }));
@@ -443,6 +543,7 @@ pub(super) fn reply_meta<S: TimelineHost>(s: &S, t: &Transcript, message: usize)
     });
     if let (Some(done), Some(from)) = (done, started.or(first_step)) {
         let total = ((done - from).max(0) as f64 / 1000.0).round() as i64;
+        let tip = (done > 0).then(|| sent_time_tooltip(done, s.now_minute_ms()));
         items.push((
             if total < 60 {
                 opencode_i18n::t!("ui.message.duration.seconds", count = opencode_i18n::integer(total))
@@ -450,6 +551,7 @@ pub(super) fn reply_meta<S: TimelineHost>(s: &S, t: &Transcript, message: usize)
                 opencode_i18n::t!("ui.message.duration.minutesSeconds", minutes = opencode_i18n::integer(total / 60), seconds = opencode_i18n::integer(total % 60))
             },
             false,
+            tip,
         ));
     }
     // The turn's tokens per second through its last step (`session-timeline-row.tsx:550-564`), to
@@ -457,7 +559,7 @@ pub(super) fn reply_meta<S: TimelineHost>(s: &S, t: &Transcript, message: usize)
     // `routes/session/index.tsx:2065-2067`).
     let last = t.messages[message..end].iter().rposition(|m| matches!(m, Message::Assistant(_))).map_or(message, |n| message + n);
     if let Some(tps) = model::turn::tokens_per_second(&t.messages, last) {
-        items.push((opencode_i18n::t!("ui.message.tokensPerSecond", value = opencode_i18n::fraction_digits(tps, 1, 1)), false));
+        items.push((opencode_i18n::t!("ui.message.tokensPerSecond", value = opencode_i18n::fraction_digits(tps, 1, 1)), false, None));
     }
     items
 }
@@ -516,17 +618,7 @@ fn ends_with_code(src: &str) -> bool {
             last_code = false;
         }
     }
-    last_code
-}
-
-/// The Sources chip's width: 2 in, its tiles (or the globe), 6, its words, 8 out.
-pub(super) fn chip_width(c: &crate::sources_chip::Chip) -> f32 {
-    let label = match c.count {
-        0 => opencode_i18n::t!("ui.sources.none").to_owned(),
-        n => opencode_i18n::plural!("ui.sources.count", n),
-    };
-    let icons = if c.sites.is_empty() { 18.0 } else { 16.0 + 13.0 * (c.sites.len() - 1) as f32 };
-    2.0 + icons + 6.0 + rune::text::measure(&label, &[], TextStyle::new(12.0, 440.0).lh(16.0).tracking(0.05), None).0 + 8.0
+    last_code && fence.is_none()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -553,19 +645,22 @@ pub fn markdown_view_find<S: TimelineHost>(s: &S, p: &Pal, row_key: &str, src: &
     let media = crate::images::markdown::MdMedia { message: message.map(std::rc::Rc::from), scope: Some(std::rc::Rc::from(row_key)), ..crate::images::md_media(s) };
     let render = |body: &str, section_hits, highlights| {
         crate::genui::reply(s, p, row_key, body, fade, streaming, section_hits, &tips, links.clone()).unwrap_or_else(|| {
+            let (width, bool_code_ov) = super::group_hash::markdown_width(s, body);
+            let wrap = crate::style::CodeWrap::of(s, row_key)
+                .with_overflow_frame(bool_code_ov.then(|| crate::genui::column_frame_key(s)).flatten());
             crate::style::markdown_styled_wrap::<S, _>(
                 p,
                 body,
                 fade,
                 streaming,
-                markdown_style(p, p.text, crate::genui::width(s)),
+                markdown_style(p, p.text, width),
                 highlights,
                 crate::copied::current(s),
                 Some(media.clone()),
                 &tips,
                 prompt,
                 links.clone(),
-                crate::style::CodeWrap::of(s, row_key),
+                wrap,
             )
         })
     };
@@ -586,19 +681,22 @@ pub fn markdown_view_find<S: TimelineHost>(s: &S, p: &Pal, row_key: &str, src: &
         if let Some(view) = crate::genui::reply(s, p, &seg_scope, segment, fade, streaming, hits.map(|_| (ranges.as_slice(), active)), &tips, links.clone()) {
             return view;
         }
+        let (width, bool_code_ov) = super::group_hash::markdown_width(s, segment);
+        let wrap = crate::style::CodeWrap::of(s, &seg_scope)
+            .with_overflow_frame(bool_code_ov.then(|| crate::genui::column_frame_key(s)).flatten());
         crate::style::markdown_styled_wrap::<S, _>(
             p,
             segment,
             fade,
             streaming,
-            markdown_style(p, p.text, crate::genui::width(s)),
+            markdown_style(p, p.text, width),
             highlights,
             crate::copied::current(s),
             Some(media.clone()),
             &tips,
             prompt,
             links.clone(),
-            crate::style::CodeWrap::of(s, &seg_scope),
+            wrap,
         )
     }).unwrap_or_else(|| render(src, hits, s.find_markdown_highlights(p, row_key)));
     match message {
