@@ -602,7 +602,6 @@ pub fn md_media<S: TimelineHost>(s: &S) -> markdown::MdMedia {
         directory: s.active_session_id().and_then(|id| s.session_directory(id)).map(std::rc::Rc::from),
         viewing: store.viewing.as_ref().map(|v| v.id.clone()),
         flight: viewer::flight(s),
-        column_w: crate::genui::width(s),
         message: None,
         scope: None,
     }

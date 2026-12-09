@@ -46,13 +46,14 @@ fn bordered_stage(p: &Pal, e: El, interactive: bool) -> El {
 }
 
 /// Sizes a `Loading` or `Broken` stage from cached `[nw, nh]` when known (matching `Ready`'s
-/// natural aspect ratio up to `column_w`) and falls back to `MD_STAGE_H` only while `size` is `None`.
-fn stage_box(e: El, size: Option<[u32; 2]>, column_w: f32) -> (El, f32) {
-    let col_w = if column_w.is_finite() && column_w > 0.0 { column_w } else { crate::style::content_w() };
+/// natural aspect ratio up to `w` inside a `col().w_full()` wrapper) and falls back to
+/// `MD_STAGE_H` only while `size` is `None`.
+fn stage_box(e: El, size: Option<[u32; 2]>) -> (El, f32) {
     match size.filter(|&[nw, nh]| nw > 0 && nh > 0) {
         Some([nw, nh]) => {
             let (w, h) = (nw as f32, nh as f32);
-            if w >= col_w { (e.w_full().aspect_ratio(w / h), h * (col_w / w)) } else { (e.size(w, h), h) }
+            let col_w = crate::style::content_w().max(1.0);
+            (e.w_full().max_w(w).aspect_ratio(w / h), h * (col_w / w).min(1.0))
         }
         None => (e.w_full().h(MD_STAGE_H), MD_STAGE_H),
     }
@@ -123,8 +124,8 @@ pub fn markdown_pictures<S: TimelineHost>(p: &Pal, md: rune_kit::Markdown, m: Md
                 MdInlineState::Loading { size } => {
                     let kind = opencode_i18n::t!("ui.fileMedia.kind.image");
                     let loading_label = opencode_i18n::t!("ui.fileMedia.state.loading", kind = kind);
-                    let (box_el, _) = stage_box(el().key("img-loading"), size, m.column_w);
-                    el().w_full().child(bordered_stage(
+                    let (box_el, _) = stage_box(el().key("img-loading"), size);
+                    col().w_full().child(bordered_stage(
                         &pal,
                         box_el.radius(bento::RADIUS).fill(pal.layer2).role("img").label(loading_label),
                         false,
@@ -135,7 +136,7 @@ pub fn markdown_pictures<S: TimelineHost>(p: &Pal, md: rune_kit::Markdown, m: Md
                     let err_label = opencode_i18n::t!("ui.fileMedia.state.error", kind = kind);
                     let retry_word = opencode_i18n::t!("common.retry");
                     let a11y_label = format!("{err_label} {retry_word}");
-                    let (box_el, shown_h) = stage_box(el().key("img-failed"), size, m.column_w);
+                    let (box_el, shown_h) = stage_box(el().key("img-failed"), size);
                     let content = if shown_h < COMPACT_BROKEN_H {
                         let icon_px = (shown_h - 4.0).clamp(10.0, 18.0);
                         rune::icon(&OUTLINE_PHOTO, icon_px).color(pal.icon_faint).inert().a11y_hidden()
@@ -173,7 +174,7 @@ pub fn markdown_pictures<S: TimelineHost>(p: &Pal, md: rune_kit::Markdown, m: Md
                         Some(msg) => menu::on_message::<S>(tile, "", msg),
                         None => tile,
                     };
-                    el().w_full().child(tile)
+                    col().w_full().child(tile)
                 }
             }
         })

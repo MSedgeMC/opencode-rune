@@ -713,14 +713,13 @@ impl MdStore {
     }
 }
 
-/// What a reply's markdown needs to show pictures: the store, directory, and column width.
+/// What a reply's markdown needs to show pictures: the store and the session's directory.
 #[derive(Clone)]
 pub struct MdMedia {
     pub store: Rc<MdStore>,
     pub directory: Option<Rc<str>>,
     pub viewing: Option<String>,
     pub flight: rune::Spring,
-    pub column_w: f32,
     pub message: Option<Rc<str>>,
     pub scope: Option<Rc<str>>,
 }
