@@ -363,6 +363,7 @@ fn timeline_tiles_scene(s: &mut App) {
         t.messages = vec![Message::User {
             id: "msg_tiles_u1".into(),
             text: "Audit auth token refresh, migrate the session store, and run checks.".into(),
+            origin: None,
         }];
     }
     *s.fixture_run.variant = 5;

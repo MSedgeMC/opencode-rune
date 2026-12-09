@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use super::{Assistant, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice, NoticeKind, Origin, Outcome, Part, Retry, StepError, Tokens, ToolPayload, ToolStatus};
+use super::{Assistant, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice, NoticeKind, Outcome, Part, Retry, StepError, Tokens, ToolPayload, ToolStatus};
 use crate::mention::{MentionKind, UserMention};
 use crate::prompt::PathAttachment;
 use crate::quote::PromptComment;
@@ -294,55 +294,13 @@ impl<'a> R<'a> {
     pub(super) fn oi(&mut self) -> Option<Option<i64>> { if self.b()? { self.i().map(Some) } else { Some(None) } }
 }
 
-pub(super) fn write_origin(w: &mut W, origin: Option<&Origin>, max_transcript: Option<usize>) {
-    match origin {
-        None => w.0.push(0),
-        Some(Origin::Session { session_id }) => {
-            w.0.push(1);
-            w.s(session_id);
-        }
-        Some(Origin::Automation { automation_id, name, run }) => {
-            w.0.push(2);
-            w.s(automation_id);
-            w.os(name.as_deref());
-            w.b(run.is_some());
-            if let Some(n) = run { w.u64(*n); }
-        }
-        Some(Origin::Voice { label, transcript }) => {
-            w.0.push(3);
-            w.os(label.as_deref());
-            w.os(transcript.as_deref().filter(|t| max_transcript.is_none_or(|m| t.len() <= m)));
-        }
-        Some(Origin::External { label, url }) => {
-            w.0.push(4);
-            w.s(label);
-            w.os(url.as_deref());
-        }
-    }
-}
-
-pub(super) fn read_origin(r: &mut R<'_>) -> Option<Option<Origin>> {
-    Some(match r.u8()? {
-        0 => None,
-        1 => Some(Origin::Session { session_id: r.s()? }),
-        2 => Some(Origin::Automation {
-            automation_id: r.s()?,
-            name: r.os()?,
-            run: if r.b()? { Some(r.u64()?) } else { None },
-        }),
-        3 => Some(Origin::Voice { label: r.os()?, transcript: r.os()? }),
-        4 => Some(Origin::External { label: r.s()?, url: r.os()? }),
-        _ => return None,
-    })
-}
-
 fn message(w: &mut W, m: &Message) {
     match m {
         Message::User { id, text, origin } => {
             w.0.push(0);
             w.s(id);
             w.s(text);
-            write_origin(w, origin.as_ref(), Some(INLINE_MAX));
+            super::cold_chunks::write_origin(w, origin.as_ref(), Some(INLINE_MAX));
             user_extras(w, id);
         }
         Message::Assistant(a) => {
@@ -386,7 +344,7 @@ fn read_message(r: &mut R<'_>, version: u8, extras: Extras) -> Option<Message> {
     Some(match r.u8()? {
         0 => {
             let (id, text) = (r.s()?, r.s()?);
-            let origin = if version >= FIRST_ORIGIN_VERSION { read_origin(r)? } else { None };
+            let origin = if version >= FIRST_ORIGIN_VERSION { super::cold_chunks::read_origin(r)? } else { None };
             match extras { Extras::Restore => read_user_extras(r, &id)?, Extras::Skip => skip_extras(r)? }
             Message::User { id, text, origin }
         }
