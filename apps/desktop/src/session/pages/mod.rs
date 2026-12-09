@@ -25,7 +25,7 @@ mod shown;
 mod sync;
 mod worker;
 
-pub(crate) use cache_ref::CacheRef;
+pub(crate) use {bridge::ReadOf, cache_ref::CacheRef};
 pub use early::Early;
 pub use machines::{History, Key, LATEST, OpenEvent, Opening};
 use machines::{HOLD, Histories, HistoryEffect, HistoryEvent, Stall};
@@ -185,7 +185,7 @@ impl State {
 
     /// Whether a page before `id`'s oldest loaded message is still to read.
     pub fn more_above(&self, id: &str) -> bool {
-        matches!(self.histories.get(self.server(), id), Some(History::Idle { .. } | History::Loading { .. } | History::Failed { .. }))
+        matches!(self.histories.get(self.server(), id), Some(History::Expanding { .. } | History::Filling { .. } | History::Idle { .. } | History::Loading { .. } | History::Failed { .. }))
     }
 
     /// Whether session `id`'s history state is awaiting a `Before(cursor)` page.
@@ -651,7 +651,11 @@ impl crate::App {
     fn schedule_history(&mut self, page: &Page, tx: &mut rune::Tx) {
         let id = &page.key.id;
         if self.route == crate::Route::here(id.clone()) && !page.history && let Some(cursor) = &page.cursor {
-            // Give the latest page its first frame before expanding history.
+            let no_gaps = !self.pages.gaps.contains_key(id.as_str())
+                && !self.kernel.slots.untracked(&crate::events::STREAM_GAPS).0.contains_key(id.as_str());
+            let sse_complete = no_gaps && (self.pages.sync.is_born_live(id)
+                || self.transcripts.get(id).is_some_and(|t| t.messages.len() > page.messages.len() && matches!(t.messages.first(), Some(Message::User { .. }))));
+            if sse_complete { return; }
             let id = id.clone();
             let oldest = crate::context_window::oldest_position(&page.stubs);
             self.step_history(&id, HistoryEvent::Latest { key: page.key.clone(), cursor, oldest, now: Instant::now() }, tx);

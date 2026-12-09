@@ -225,6 +225,11 @@ impl crate::App {
         Some((id, self.transcripts.get(id).map_or(0, |t| t.messages.len())))
     }
 
+    pub(crate) fn pages_tick_history_for_story(&mut self, id: &str, now: rune::time::Instant, near_top: bool, tx: &mut rune::Tx) {
+        let ev = if near_top { super::HistoryEvent::NearTop { now } } else { super::HistoryEvent::Tick { now } };
+        self.step_history(id, ev, tx);
+    }
+
     pub fn loading_session(&self, id: &str) -> bool {
         self.opening.as_ref().is_some_and(|o| o.id == id && o.loading())
     }

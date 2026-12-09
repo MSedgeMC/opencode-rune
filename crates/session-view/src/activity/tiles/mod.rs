@@ -13,7 +13,7 @@ use rune::{Color, El, TextStyle, Transition, el, icon, row};
 use rune_knobs::{Knob, Knobs};
 
 pub use icons::{ANTENNA_TWIN_O_14, BOLT_SF_F_14, PROMPT_O_14, SHIELD_CHECK_O_14, glyph_of};
-pub use meta::{RightWord, SubagentPresentation, TimeSpec, present_script, present_subagent, right_meta, time_slot};
+pub use meta::{RightWord, SubagentPresentation, TimeSpec, present_script, present_subagent, right_meta, right_meta_with, time_slot};
 
 use crate::palette::Pal;
 

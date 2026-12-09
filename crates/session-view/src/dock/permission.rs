@@ -17,7 +17,7 @@ use rune::{El, TextStyle, Tx, col, el, icon, row, spacer, text};
 use rune_theme_opencode::icons as ic;
 
 use super::{DockHost, Variant, button, face_transition, morph};
-use crate::palette::{Elevate as _, Pal};
+use crate::palette::Pal;
 
 /// `permission-header-title`: 13 px Inter optical 530/440 on the base line height.
 const TITLE: TextStyle = TextStyle::new(13.0, 530.0).lh(20.0).tracking(-0.04);
@@ -347,10 +347,9 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
                 .children(can_save.then(|| answer("perm-always", opencode_i18n::t!("ui.permission.allowAlways"), Variant::Neutral, "always")))
                 .child(answer("perm-once", opencode_i18n::t!("ui.permission.allowOnce"), Variant::Submit, "once")),
         );
-    // Its own card (`dock-prompt[data-kind="permission"]`): mask the tray edge behind the card
-    // with an opaque `bg-base` 0.5 pt ring underneath `--v2-elevation-raised` (`composer/mod.rs:473`),
-    // keeping `raised[2]` translucent so dark's lit top edge (`raised[3]`, `alpha-light-6`) composites
-    // cleanly at the top border (`theme.css:220-224`).
+    // Hosted inside `"composer-card"` (or `request_dock`'s card on child sessions) so the outer
+    // raised surface, border ring, and soft clip persist uninterrupted across prompt <-> permission
+    // morphs with zero Frame-0 background drop and zero double-border on close.
     // Out of the Tab order; its buttons follow it.
     let card = col()
         .key(PERMISSION_FOCUS)
@@ -360,10 +359,6 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         .focusable(true)
         .tab_index(-1)
         .w_full()
-        .radius(crate::composer::RADIUS)
-        .fill(crate::composer::composer_fill(p))
-        .box_shadow(Pal::ring_out(p.bg_base))
-        .elevate(p.raised)
         .transition(fade())
         .child(body)
         .child(footer);

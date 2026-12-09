@@ -259,6 +259,13 @@ impl App {
                 *self.kernel.slots.get_mut(&TAIL_CHANGE) = TailChange::Live { route, from };
             }
         }
+        if !matches!(self.kernel.slots.untracked(&TAIL_CHANGE), TailChange::Page)
+            && session_view::TimelineHost::smooth_timeline(self)
+            && matches!(ty, "session.execution.started" | "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted")
+            && e.data["sessionID"].as_str().is_some_and(|id| self.shows_transcript(id))
+        {
+            tx.animated();
+        }
         self.react_with(e, Some(tx))
     }
 
@@ -439,9 +446,9 @@ impl App {
                 let waiting = self.inbox_for(sid).is_some_and(crate::stop::resuming);
                 self.stops.started(sid, waiting);
                 crate::rewind::take_back::forget(self, sid);
-                // The run's start, as the server stamps `time.busy`: the inbox's Working age.
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
                     s.busy = opencode_kit::model::OptTimestamp::some(data["eventCreated"].as_i64().unwrap_or(*self.now_ms));
+                    s.set_outcome(None);
                 }
                 self.running.insert(sid.to_owned())
             }
@@ -455,6 +462,8 @@ impl App {
                 }
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
                     s.idle = opencode_kit::model::OptTimestamp::some(data["eventCreated"].as_i64().unwrap_or(*self.now_ms));
+                    let out = match ty { "session.execution.succeeded" => "succeeded", "session.execution.interrupted" => "interrupted", _ => "failed" };
+                    s.set_outcome(Some(out));
                 }
                 // The server's own idle mark, like Desktop's re-read after a run ends.
                 if let Source::Live { requests: Some(r), .. } = &*self.source {
@@ -726,13 +735,10 @@ impl App {
 }
 
 impl App {
-    /// Records newly created child sessions synchronously on the SSE stream so `has_running_child`,
-    /// `root_of`, and family status know `parent` before the server read settles, then fetches the
-    /// authoritative `SessionInfo` (`packages/client/src/solid/data.ts:901-905` calls `session.sync`).
+    /// Records newly created child sessions synchronously on SSE (`data.ts:901-905`).
     fn apply_created(&mut self, ty: &str, data: &Value, sid: &str, now: i64) -> bool {
-        if ty != "session.created" || sid.is_empty() {
-            return false;
-        }
+        if ty != "session.created" || sid.is_empty() { return false; }
+        self.pages.sync.note_born_live(sid);
         let Some(parent) = data["parentID"].as_str().filter(|p| !p.is_empty()) else {
             return false;
         };

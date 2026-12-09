@@ -181,12 +181,13 @@ pub fn time_slot(p: &Pal, spec: TimeSpec<'_>) -> El {
     } else {
         format_duration(spec.ms, spec.running)
     };
-    let body = if spec.running
+    let animate = !spec.reduced_motion;
+    let body = if !coarse
         && spec.mode == SubagentTimer::Rolling
-        && !spec.reduced_motion
+        && animate
         && let Some(key) = spec.key
     {
-        let secs = (spec.ms.max(0) / 1000) as f64;
+        let secs = spec.ms.max(0) as f64 / 1000.0;
         crate::odometer::odometer_end(key, label, secs, TIME_FONT, p.faint)
     } else {
         text(label).key("time").font(TIME_FONT).color(p.faint)
@@ -196,6 +197,9 @@ pub fn time_slot(p: &Pal, spec: TimeSpec<'_>) -> El {
         .justify_end()
         .center_y()
         .child(body);
+    if animate {
+        slot = slot.animate_layout().animated_changes().motion(opencode_ui::roll::SLIDE);
+    }
     if spec.running {
         slot = slot.min_w(time_slot_min_w(spec.ms, coarse));
     }
@@ -212,26 +216,51 @@ pub fn right_meta(
     agent: Option<&str>,
     time: Option<TimeSpec<'_>>,
 ) -> Option<El> {
+    right_meta_with(p, None, word, agent, time, false)
+}
+
+/// [`right_meta`] with opt-in smooth horizontal layout glide and `InlineSwap` status-word morphing.
+pub fn right_meta_with(
+    p: &Pal,
+    word_key: Option<&str>,
+    word: Option<RightWord>,
+    agent: Option<&str>,
+    time: Option<TimeSpec<'_>>,
+    animate: bool,
+) -> Option<El> {
     let agent = agent.filter(|a| !a.is_empty());
     if word.is_none() && agent.is_none() && time.is_none() {
         return None;
     }
+    let slide = opencode_ui::roll::SLIDE;
+    let fade = || Transition::opacity().springs(rune::SpringPair::new(slide, slide));
     let hide_time = time.is_some_and(|t| t.running && t.mode == SubagentTimer::Hidden);
     let mut r = row().key("right").gap(6.0).center_y().transition(Transition::none());
+    if animate {
+        r = r.animate_layout().animated_changes().motion(slide);
+    }
+    let build_word = |w: &'static str, ink: Color, trail: f32| -> El {
+        let el = match word_key.filter(|_| animate) {
+            Some(k) => opencode_ui::inline::InlineSwap::new(k, w, UI, ink).trail(trail).build(),
+            None => {
+                let t = text(w.to_owned()).key("word").font(UI).color(ink);
+                if trail > 0.0 { t.mr(trail) } else { t }
+            }
+        };
+        if animate { el.transition(fade()) } else { el }
+    };
     let mut need_dot_before_time = false;
     if let Some(word) = word {
         match word {
             RightWord::Alert(w, ink) => {
-                let mut t = text(w.to_owned()).key("word").font(UI).color(ink);
-                if agent.is_some() || time.is_some() {
-                    t = t.mr(4.0);
-                }
-                r = r.child(t);
+                let trail = if agent.is_some() || time.is_some() { 4.0 } else { 0.0 };
+                r = r.child(build_word(w, ink, trail));
             }
             RightWord::Status(w, ink) => {
-                r = r.child(text(w.to_owned()).key("word").font(UI).color(ink));
+                r = r.child(build_word(w, ink, 0.0));
                 if agent.is_some() {
-                    r = r.child(text("\u{00b7}").key("word-sep").font(UI).color(p.faint));
+                    let sep = text("\u{00b7}").key("word-sep").font(UI).color(p.faint);
+                    r = r.child(if animate { sep.transition(fade()) } else { sep });
                 } else if time.is_some() {
                     need_dot_before_time = true;
                 }
@@ -246,8 +275,12 @@ pub fn right_meta(
     }
     if let Some(spec) = time {
         let mut tail = row().key("time-tail").gap(6.0).center_y();
+        if animate {
+            tail = tail.animate_layout().animated_changes().motion(slide);
+        }
         if need_dot_before_time {
-            tail = tail.child(text("\u{00b7}").key("sep").font(UI).color(p.faint));
+            let sep = text("\u{00b7}").key("sep").font(UI).color(p.faint);
+            tail = tail.child(if animate { sep.transition(fade()) } else { sep });
         }
         tail = tail.child(time_slot(p, spec));
         if hide_time {

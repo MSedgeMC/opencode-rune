@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use rune::{Color, El, Image, ImageCache, SurfaceFit, TextStyle, Waker, col, el, row, text};
+use rune::{El, Image, ImageCache, TextStyle, Waker, col, el, row, text};
 
 use opencode_kit::model::{Attachment, Message, Transcript};
 
@@ -702,12 +702,13 @@ pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment],
     let mut shown = Vec::new();
     let mut chips = Vec::new();
     let max_pt = if images.len() == 1 { SINGLE_THUMB_MAX_PT } else { THUMB_MAX_PT };
+    let animate = s.smooth_timeline() && !s.reduced_motion();
     for (i, f) in images.into_iter().enumerate() {
         let k = format!("img-{i}");
         match store.image_sized(f, max_pt) {
             Some(img) if img.error().is_none() => shown.push((i, k, f, TileState::Ready(img))),
-            None if store.fetched(f) == Some(Fetched::Loading) => shown.push((i, format!("{k}-loading"), f, TileState::Loading)),
-            _ if f.is_image() && f.unavailable().is_none() => shown.push((i, format!("{k}-failed"), f, TileState::Failed)),
+            None if store.fetched(f) == Some(Fetched::Loading) => shown.push((i, k, f, TileState::Loading)),
+            _ if f.is_image() && f.unavailable().is_none() => shown.push((i, k, f, TileState::Failed)),
             _ => {
                 let label = f.unavailable().map_or_else(|| f.name.clone(), str::to_owned);
                 chips.push(row().key(k).h(32.0).px(10.0).center_y().radius(8.0).fill(p.layer2).child(text(label).font(SMALL).color(p.muted)));
@@ -720,44 +721,28 @@ pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment],
         .collect();
     let bento_w = if sizes.len() > 1 { crate::genui::width(s) - inset } else { 0.0 };
     let ((bw, bh), tiles) = bento::tiles(&sizes, bento_w);
-    let mut block = el().key(key).size(bw, bh);
-    // Inset shadows paint beneath `pixels_fit`, so mirror official's `&::after` hairline overlay
-    // (`packages/session-ui/src/components/message-part.css:801-815`): 0.5 pt `border-base` at rest,
-    // fading to `border-strong` on hover (`transition: box-shadow 0.15s ease`).
-    let ring = |name: &'static str, color: Color| {
-        el().key(name).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(bento::RADIUS).box_shadow(Pal::ring_in(color)).inert().a11y_hidden()
-    };
-    let bordered = |e: El, interactive: bool| {
-        if interactive {
-            e.hover_group()
-                .hover_motion(crate::style::HOVER_FADE, crate::style::HOVER_FADE)
-                .child(ring("border", p.border).group_opacity(1.0, 0.0))
-                .child(ring("hover-border", p.q.border_strong).group_opacity(0.0, 1.0))
-        } else {
-            e.child(ring("border", p.border))
-        }
-    };
-    for ((i, k, f, st), [x, y, w, h]) in shown.into_iter().zip(tiles) {
-        let tile = el().key(k.clone()).label(f.name.clone()).size(w, h).radius(bento::RADIUS).fill(p.layer2);
+    let mut block = bento::bind_block(key, sizes.len(), bw, bh, animate, el().key(key));
+    // Mirror official's `&::after` hairline overlay (`message-part.css:801-815`).
+    let ring_interactive = (p.border, Some(p.q.border_strong));
+    let ring_static = (p.border, None);
+    for ((i, k, f, st), rect) in shown.into_iter().zip(tiles) {
+        let [x, y, w, h] = rect;
+        let tile = el().key(k.clone()).label(f.name.clone()).radius(bento::RADIUS).fill(p.layer2);
         block = block.child(match st {
             TileState::Ready(img) => {
                 let held = el().key(format!("{k}-held")).size(w, h).absolute(x, y);
-                // The tile crops to its slot rather than letterboxing inside it.
-                let thumb = bordered(tile.pixels_fit(img.pixels(), SurfaceFit::Fill).absolute(x, y), true);
-                // `[data-slot="tool-result-image"] { cursor: zoom-in }` (`message-part.css:772,799`).
+                let thumb = bento::bind_tile(key, i, rect, Some(&img), ring_interactive, animate, tile);
                 opens(s, thumb, held, Strip::new(key, strip.clone(), i), img, message).cursor(rune::Cursor::ZoomIn)
             }
-            TileState::Loading => bordered(tile.absolute(x, y), false),
+            TileState::Loading => bento::bind_tile(key, i, rect, None, ring_static, animate, tile),
             TileState::Failed => {
                 let err_label = opencode_i18n::t!("ui.fileMedia.state.error", kind = opencode_i18n::t!("ui.fileMedia.kind.image"));
-                let failed = tile
-                    .center()
-                    .absolute(x, y)
+                let rings = if f.media.is_some() { ring_interactive } else { ring_static };
+                let failed = bento::bind_tile(key, i, rect, None, rings, animate, tile.center())
                     .child(rune::icon(&OUTLINE_PHOTO, 20.0).color(p.icon_faint));
                 if f.media.is_some() {
                     let retry = f.clone();
-                    // `[data-slot="tool-result-image"][data-retry] { cursor: pointer }` (`message-part.css:821`).
-                    bordered(failed, true)
+                    failed
                         .role("button")
                         .label(err_label)
                         .cursor(rune::Cursor::Pointer)
@@ -766,7 +751,7 @@ pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment],
                             s.media_store().retry(&retry);
                         })
                 } else {
-                    bordered(failed, false).role("img").label(err_label)
+                    failed.role("img").label(err_label)
                 }
             }
         });

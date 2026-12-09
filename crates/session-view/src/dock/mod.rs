@@ -81,10 +81,12 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     question::face(s, p).or_else(|| secret::face(s, p)).or_else(|| permission::face(s, p))
 }
 
-/// Whether the face draws its own surfaces instead of the composer's card: both the Classic and
-/// composer-integrated question docks (`opencode#66825`) and the permission dock draw their own cards.
+/// Whether the face draws its own outer surface instead of sharing `"composer-card"`:
+/// question docks (`opencode#66825`) and the subagent secret dock (`opencode#68325`) draw their
+/// own cards, whereas permission morphs inside the persistent `"composer-card"` surface with zero
+/// Frame-0 card drop or double ring.
 pub fn bare<S: DockHost>(s: &S) -> bool {
-    question::id(s).is_some() || secret::id(s).is_some() || permission::asked(s).is_some()
+    question::id(s).is_some() || secret::id(s).is_some()
 }
 
 pub use opencode_ui::palette::flat;
