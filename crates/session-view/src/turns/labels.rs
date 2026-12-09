@@ -27,8 +27,8 @@ use crate::activity::label::{self as activity, Car, Clause};
 use crate::palette::Pal;
 use crate::style::UI;
 
-const CAR_FEATHER: f32 = 14.0;
-const TAIL_FEATHER: f32 = 16.0;
+const CAR_FEATHER: f32 = 18.0;
+const TAIL_FEATHER: f32 = 18.0;
 /// Fallback trailing linear fade when even the single first item of a summary (e.g. a very long
 /// edited filename in a narrow split column) exceeds the trigger width (`1.5 em` at 13 pt `UI`).
 const OVERFLOW_FADE: f32 = 19.5;
@@ -360,6 +360,11 @@ fn render_clause(p: &Pal, group_key: &str, c: &Clause, comma: bool, animate_tail
     let mut r = row().key(format!("c-{}", c.id)).center_y();
     if animate {
         r = r.motion(SLIDE).animated_changes();
+        if comma {
+            // Trailing overhang keeps `Reveal`'s feather ramp at full width while crossing the
+            // last glyph instead of tapering to 1–3 pt right on top of the final letter.
+            r = r.pr(TAIL_FEATHER).mr(-TAIL_FEATHER);
+        }
     }
 
     if comma {
@@ -406,7 +411,10 @@ fn render_car(
     let car = slice.car;
     let mut r = row().key(format!("car-{}", car.id)).gap(0.0).center_y();
     if animate {
-        r = r.animate_layout().animated_changes().motion(SLIDE);
+        // Trailing overhang (`pr` + cancelling `mr`, zero net layout advance) ensures `Reveal`'s
+        // `CAR_FEATHER` ramp stays full-width across the rightmost glyph (`d` in `Ran 1 command`)
+        // instead of collapsing to a hard vertical cut as `hidden * len -> 0`.
+        r = r.pr(CAR_FEATHER).mr(-CAR_FEATHER).animate_layout().animated_changes().motion(SLIDE);
     }
 
     if !car.verb.is_empty() {

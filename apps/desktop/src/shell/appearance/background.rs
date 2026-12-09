@@ -29,10 +29,12 @@ const HINT_H: f32 = 24.0;
 /// switch to shows at once.
 const HINT_DELAY_MS: i64 = 1000;
 /// The hint's smooth enter and exit durations, in seconds.
-const FADE_IN: f32 = 0.24;
-const FADE_OUT: f32 = 0.18;
-/// Subtle directional slide distance (points) emerging from beside the status words.
-const SLIDE_X: f32 = 4.0;
+const FADE_IN: f32 = 0.16;
+const FADE_OUT: f32 = 0.22;
+/// Subtle directional slide distance (points) emerging rightward beside the status words.
+const SLIDE_X: f32 = 6.0;
+/// Soft trailing linear-mask feather width (points) sweeping across `Move to background ⌃B`.
+const REVEAL_FEATHER: f32 = 18.0;
 
 pub struct Background {
     /// Steers sent while their session worked, by session and inbox id, until the server admits
@@ -43,8 +45,13 @@ pub struct Background {
     hint: Hint,
     /// The hint's opacity (`1.0` while [`Hint::Shown`]).
     opacity: rune::Live<f32>,
+    /// Leading-to-trailing linear mask reveal fraction (`0.0..=1.0` on `live_w_frac`).
+    reveal: rune::Live<f32>,
     /// Subtle directional offset emerging from beside the status word (`[0.0, 0.0]` while [`Hint::Shown`]).
     offset: rune::Live<[f32; 2]>,
+    /// Armed on the mount frame of a fresh `Hint::Waiting -> Hint::Shown` entrance so the
+    /// next frame publishes `set(1.0)` after `Bound::read` latches the initial hidden pose.
+    pending_reveal: bool,
 }
 
 impl Default for Background {
@@ -54,7 +61,9 @@ impl Default for Background {
             fixture_moves: Vec::new(),
             hint: Hint::default(),
             opacity: rune::Live::new(0.0),
+            reveal: rune::Live::new(0.0),
             offset: rune::Live::new([-SLIDE_X, 0.0]),
+            pending_reveal: false,
         }
     }
 }
@@ -92,8 +101,16 @@ impl Hint {
         matches!(self, Hint::Shown { .. })
     }
 
-    fn mounted(&self) -> bool {
+    fn armed(&self) -> bool {
         matches!(self, Hint::Waiting { .. } | Hint::Shown { .. } | Hint::Fading { .. })
+    }
+
+    fn drawn(&self) -> bool {
+        match self {
+            Hint::Shown { .. } | Hint::Fading { .. } => true,
+            Hint::Waiting { fade_until, .. } => *fade_until > i64::MIN,
+            Hint::Hidden | Hint::Idle { .. } => false,
+        }
     }
 }
 
@@ -103,6 +120,7 @@ enum HintEvent<'a> {
         latest: Option<(&'a str, &'a str, Option<i64>)>,
         now: i64,
         scale: f32,
+        smooth: bool,
     },
 }
 
@@ -140,7 +158,7 @@ fn rest_for(active: Option<&str>) -> Hint {
 }
 
 fn step(state: &Hint, event: HintEvent<'_>) -> (Option<Hint>, HintEffects) {
-    let HintEvent::Seen { active, latest, now, scale } = event;
+    let HintEvent::Seen { active, latest, now, scale, smooth } = event;
     let same_open = state.session().is_some() && state.session() == active;
 
     let next = match (state, latest) {
@@ -151,20 +169,34 @@ fn step(state: &Hint, event: HintEvent<'_>) -> (Option<Hint>, HintEffects) {
         (_, None) if !same_open => rest_for(active),
         (Hint::Hidden | Hint::Idle { .. }, None) => rest_for(active),
         (Hint::Waiting { session, fade_until, .. }, None) => {
-            match active_fade(*fade_until, now, scale) {
-                Some((until, _)) => Hint::Fading { session: session.clone(), until },
-                None => rest_for(active),
+            if !smooth {
+                rest_for(active)
+            } else {
+                match active_fade(*fade_until, now, scale) {
+                    Some((until, _)) => Hint::Fading { session: session.clone(), until },
+                    None => rest_for(active),
+                }
             }
         }
-        (Hint::Fading { session, until }, None) => match active_fade(*until, now, scale) {
-            Some((new_until, wake_ms)) if new_until == *until => {
-                return (None, HintEffects { wake_ms, ..HintEffects::default() });
+        (Hint::Fading { session, until }, None) => {
+            if !smooth {
+                rest_for(active)
+            } else {
+                match active_fade(*until, now, scale) {
+                    Some((new_until, wake_ms)) if new_until == *until => {
+                        return (None, HintEffects { wake_ms, ..HintEffects::default() });
+                    }
+                    Some((new_until, _)) => Hint::Fading { session: session.clone(), until: new_until },
+                    None => rest_for(active),
+                }
             }
-            Some((new_until, _)) => Hint::Fading { session: session.clone(), until: new_until },
-            None => rest_for(active),
-        },
+        }
         (Hint::Shown { session, .. }, None) => {
-            Hint::Fading { session: session.clone(), until: fade_deadline(now, scale) }
+            if !smooth {
+                rest_for(active)
+            } else {
+                Hint::Fading { session: session.clone(), until: fade_deadline(now, scale) }
+            }
         }
         (Hint::Shown { session, part }, Some((s, p, _))) if session == s && part == p => {
             return (None, HintEffects::default());
@@ -199,7 +231,9 @@ fn step(state: &Hint, event: HintEvent<'_>) -> (Option<Hint>, HintEffects) {
             if now >= until {
                 Hint::Shown { session, part }
             } else {
-                let fade_until = if state.visible() && same_open {
+                let fade_until = if !smooth {
+                    i64::MIN
+                } else if state.visible() && same_open {
                     fade_deadline(now, scale)
                 } else if same_open
                     && let Hint::Waiting { fade_until: prev, .. } | Hint::Fading { until: prev, .. } = state
@@ -223,7 +257,7 @@ fn step(state: &Hint, event: HintEvent<'_>) -> (Option<Hint>, HintEffects) {
         Hint::Fading { until, .. } => active_fade(*until, now, scale).and_then(|(_, w)| w),
         Hint::Hidden | Hint::Idle { .. } | Hint::Shown { .. } => None,
     };
-    let snap = !same_open || (!state.mounted() && next.visible());
+    let snap = !same_open || (!state.armed() && next.visible());
     let pose = (snap || next.visible() != state.visible()).then_some((next.visible(), snap));
     ((next != *state).then_some(next), HintEffects { wake_ms, pose })
 }
@@ -241,40 +275,64 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         _ => None,
     };
     let latest = active.and_then(|id| last_blocking(s, id).map(|(part, started)| (id, part, started)));
-    let prev_mounted = s.appearance_state.background.hint.mounted();
+    let prev_drawn = s.appearance_state.background.hint.drawn();
     let prev_visible = s.appearance_state.background.hint.visible();
     let scale = s.timeline_fx.working.effective_time_scale(s);
+    let smooth = session_view::TimelineHost::smooth_timeline(s);
     let (next, fx) = step(
         &s.appearance_state.background.hint,
-        HintEvent::Seen { active, latest, now: *s.now_ms, scale },
+        HintEvent::Seen { active, latest, now: *s.now_ms, scale, smooth },
     );
     if let Some(ms) = fx.wake_ms {
         tx.wake_after(std::time::Duration::from_millis(ms.max(0) as u64));
     }
-    let reduced = *s.appearance_state.reduced_motion;
     if let Some((shown, snap)) = fx.pose {
-        let bg = &s.appearance_state.background;
+        let bg = &mut s.appearance_state.background;
         let to_alpha = if shown { 1.0 } else { 0.0 };
         let away = hidden_offset();
-        if snap || reduced {
+        if snap || !smooth {
+            bg.pending_reveal = false;
             let _ = bg.opacity.snap(to_alpha);
-            let _ = bg.offset.snap(if shown || reduced { [0.0, 0.0] } else { away });
+            let _ = bg.reveal.snap(to_alpha);
+            let _ = bg.offset.snap(if shown || !smooth { [0.0, 0.0] } else { away });
+        } else if shown && !prev_drawn {
+            // Fresh entrance from unmounted `Hint::Waiting`: mount at the hidden pose on this
+            // frame so `Bound::read` latches `0.0`, then fire `set(1.0)` on the very next
+            // frame to sweep the feathered linear mask left-to-right.
+            bg.pending_reveal = true;
+            let _ = bg.opacity.snap(0.0);
+            let _ = bg.reveal.snap(0.0);
+            let _ = bg.offset.snap(away);
+            tx.wake_after(std::time::Duration::from_millis(1));
         } else {
-            if shown && !prev_visible {
-                let _ = bg.offset.snap(away);
-            }
+            bg.pending_reveal = false;
             let _ = bg.opacity.set(to_alpha);
+            let _ = bg.reveal.set(to_alpha);
             let _ = bg.offset.set(if shown { [0.0, 0.0] } else { away });
         }
-    } else if !prev_mounted
-        && next.as_ref().is_some_and(Hint::mounted)
-        && !next.as_ref().is_some_and(Hint::visible)
-    {
-        let bg = &s.appearance_state.background;
+    } else if s.appearance_state.background.pending_reveal {
+        let bg = &mut s.appearance_state.background;
+        bg.pending_reveal = false;
+        let still_visible = next.as_ref().unwrap_or(&bg.hint).visible();
+        if still_visible {
+            if smooth {
+                let _ = bg.opacity.set(1.0);
+                let _ = bg.reveal.set(1.0);
+                let _ = bg.offset.set([0.0, 0.0]);
+            } else {
+                let _ = bg.opacity.snap(1.0);
+                let _ = bg.reveal.snap(1.0);
+                let _ = bg.offset.snap([0.0, 0.0]);
+            }
+        }
+    } else if !prev_drawn && next.as_ref().is_some_and(Hint::drawn) && !next.as_ref().is_some_and(Hint::visible) {
+        let bg = &mut s.appearance_state.background;
+        bg.pending_reveal = false;
         let _ = bg.opacity.snap(0.0);
-        let _ = bg.offset.snap(if reduced { [0.0, 0.0] } else { hidden_offset() });
+        let _ = bg.reveal.snap(0.0);
+        let _ = bg.offset.snap(if !smooth { [0.0, 0.0] } else { hidden_offset() });
     }
-    let visual_changed = next.as_ref().is_some_and(|n| n.mounted() != prev_mounted || n.visible() != prev_visible);
+    let visual_changed = next.as_ref().is_some_and(|n| n.drawn() != prev_drawn || n.visible() != prev_visible);
     if let Some(hint) = next {
         s.appearance_state.background.hint = hint;
     }
@@ -391,11 +449,9 @@ pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn hint_mounted(s: &App, session: &str) -> bool {
     match &s.appearance_state.background.hint {
-        Hint::Waiting { session: at, part, fade_until, .. } => {
-            at == session
-                && (*fade_until > i64::MIN
-                    || last_blocking(s, session).is_some_and(|(id, _)| id == part))
-        }
+        // Stay unmounted during the silent 1000 ms `Hint::Waiting` delay so an invisible
+        // `Move to background ⌃B` slot never squeezes a shrinking `Thinking <heading>` beside it.
+        Hint::Waiting { session: at, fade_until, .. } => at == session && *fade_until > i64::MIN,
         Hint::Shown { session: at, part } => {
             at == session && last_blocking(s, session).is_some_and(|(id, _)| id == part)
         }
@@ -410,8 +466,15 @@ pub fn hint_version(s: &App, session: &str) -> u64 {
     if !hint_mounted(s, session) {
         return 0;
     }
+    let bg = &s.appearance_state.background;
     let mut h = std::hash::DefaultHasher::new();
-    (1u8, s.appearance_state.background.hint.visible(), crate::keymap::overrides::version()).hash(&mut h);
+    (
+        1u8,
+        bg.hint.visible(),
+        session_view::TimelineHost::smooth_timeline(s),
+        crate::keymap::overrides::version(),
+    )
+        .hash(&mut h);
     h.finish().max(1)
 }
 
@@ -420,15 +483,9 @@ pub fn hint(s: &App, p: &Pal, session: &str, lane: bool) -> Option<El> {
         return None;
     }
     let bg = &s.appearance_state.background;
-    let opacity = bg
-        .opacity
-        .smooth_with(Curve::tween(FADE_IN, Easing::EASE_OUT))
-        .rest_with(Curve::tween(FADE_OUT, Easing::EXIT));
-    let offset = bg
-        .offset
-        .smooth_with(opencode_ui::roll::SLIDE)
-        .rest_with(Curve::tween(FADE_OUT, Easing::EXIT));
-    let hint = row()
+    let visible = bg.hint.visible();
+    let smooth = session_view::TimelineHost::smooth_timeline(s);
+    let inner = row()
         .key("background-hint")
         .role("button")
         .label(hint_label())
@@ -437,16 +494,49 @@ pub fn hint(s: &App, p: &Pal, session: &str, lane: bool) -> Option<El> {
         .gap(6.0)
         .center_y()
         .radius(4.0)
-        .width_leads()
         .hover(p.hover)
         .press(p.pressed)
         .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
-        .live_opacity(opacity)
-        .live_offset(offset)
+        .transition(rune::Transition::none())
         .on_press(|s: &mut App, tx: &mut Tx| {
             s.move_to_background(tx);
         })
         .child(text(opencode_i18n::t!("session.background.moveRunning")).font(UI_MED).color(p.faint))
         .child(opencode_ui::keycap::chord(p, crate::keymap::Bind::Background.keycaps(), opencode_ui::keycap::Size::Sm, opencode_ui::keycap::Tone::Row));
-    Some(if bg.hint.visible() { hint } else { hint.inert().a11y_hidden() })
+    let inner = if visible { inner } else { inner.inert().a11y_hidden() };
+    if !smooth {
+        return Some(inner.width_leads());
+    }
+    let exit = Curve::tween(FADE_OUT, Easing::EXIT);
+    let enter_fade = Curve::tween(FADE_IN, Easing::EASE_OUT);
+    let enter_slide = opencode_ui::roll::SLIDE;
+    let (opacity, reveal, offset) = if !visible {
+        (
+            bg.opacity.smooth_with(exit).rest_with(exit),
+            bg.reveal.smooth_with(exit).rest_with(exit),
+            bg.offset.smooth_with(exit).rest_with(exit),
+        )
+    } else {
+        (
+            bg.opacity.smooth_with(enter_fade).rest_with(enter_fade),
+            bg.reveal.smooth_with(enter_slide).rest_with(enter_slide),
+            bg.offset.smooth_with(enter_slide).rest_with(enter_slide),
+        )
+    };
+    let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
+    let mask = row()
+        .key("background-hint-mask")
+        .h(HINT_H)
+        .center_y()
+        .pr(REVEAL_FEATHER)
+        .mr(-REVEAL_FEATHER)
+        .origin(if rtl { 1.0 } else { 0.0 }, 0.5)
+        .clip_fade_x_linear(0.0, REVEAL_FEATHER)
+        .width_leads()
+        .transition(rune::Transition::none())
+        .live_w_frac(reveal)
+        .live_opacity(opacity)
+        .live_offset(offset)
+        .child(inner);
+    Some(mask)
 }

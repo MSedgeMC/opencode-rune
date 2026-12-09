@@ -651,7 +651,10 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
         _ => (format!("status-thought-{session}"), String::new()),
     };
     let interactive_toggle = if drawn { thought_toggle } else { None };
-    let edge_x = if interactive_toggle.is_some() { 6.0 } else { opencode_ui::roll::EDGE_X };
+    // Keep the heading's trailing ramp constant at the 6 pt chevron gap so dropping
+    // `interactive_toggle` while `Steady` holds `Thinking <heading>` never widens the
+    // linear mask ahead of `Drum`'s width spring and dips into the last glyphs.
+    let edge_x = 6.0;
     // Always keep the heading drum mounted while the lane draws so opening/closing glides
     // smoothly with its own 8 pt leading pad instead of popping or leaving a dangling gap.
     let heading_el = crate::working::heading_row_edge(
