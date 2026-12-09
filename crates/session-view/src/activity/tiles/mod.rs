@@ -73,9 +73,9 @@ pub enum SubagentStage {
 /// How the `22 pt` squircle frames its `14 pt` outline glyph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileFrame {
-    /// Quiet borderless whisper surface fill (`S3`, default).
+    /// Quiet borderless whisper surface fill (`S3`).
     Whisper,
-    /// Hairline `1 pt` border ring with no fill (`S1`).
+    /// Hairline `1 pt` border ring with no fill (`S1`, default).
     Border,
 }
 

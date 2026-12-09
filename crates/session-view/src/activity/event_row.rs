@@ -648,12 +648,12 @@ fn subagent_tile<S: TimelineHost>(
     let shown_title = crate::tools::plain::one_line(&title);
     let (title_el, rhs_agent) = if !shown_title.is_empty() {
         (
-            text(shown_title).key("title").dir(rune::Direction::Auto).font(UI).color(p.text).truncate_fade().shrink().min_w(0.0),
+            text(shown_title).key("title").dir(rune::Direction::Auto).font(UI).color(p.muted).group_color(p.text).truncate_fade().shrink().min_w(0.0).frame_motion(rune::Anim::INSTANT),
             (!name.is_empty()).then_some(name.as_str()),
         )
     } else {
         let fallback = if !name.is_empty() { name.clone() } else { opencode_i18n::t!("ui.tool.agent.default").to_owned() };
-        (text(fallback).key("title").font(UI).color(p.muted).truncate_fade().shrink().min_w(0.0), None)
+        (text(fallback).key("title").font(UI).color(p.muted).group_color(p.text).truncate_fade().shrink().min_w(0.0).frame_motion(rune::Anim::INSTANT), None)
     };
     let slot_id = call.map(|(id, _)| id).or(e.session.as_deref()).unwrap_or(title.as_str());
     let verb_el = pres.inline_verb.map(|v| {
@@ -670,7 +670,7 @@ fn subagent_tile<S: TimelineHost>(
         .child(title_el)
         .children(crate::tools::codemode::repeat_badge(p, e.count));
     if animate {
-        left = left.animate_layout().animated_changes().motion(SLIDE);
+        left = left.animate_layout().animated_changes().motion(SLIDE).frame_motion(rune::Anim::INSTANT);
     }
     let odo_key = match (call, raw_time) {
         (Some((id, _)), Some(_)) if opts.timer == SubagentTimer::Rolling && !opts.reduced_motion => {

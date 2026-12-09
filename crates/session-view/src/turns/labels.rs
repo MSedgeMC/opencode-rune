@@ -19,7 +19,7 @@ use std::hash::{Hash, Hasher};
 
 use opencode_ui::inline::InlineSwap;
 use opencode_ui::roll::SLIDE;
-use rune::{Effect, El, SpringPair, Transition, row, text};
+use rune::{Edge, Effect, El, Reveal, SpringPair, Transition, Vec2, row, text};
 
 use super::Step;
 use crate::TimelineHost;
@@ -437,13 +437,23 @@ fn render_car(
     }
 
     if seen_before && animate {
-        // Whole-phrase opacity dissolve on the unified SLIDE clock (zero mid-glyph Reveal clip):
-        // prepended priority cars (`trailing_dot`) hold transparent until surviving cars have slid
-        // clear of their slot (`(0.86, 1.0)`), while appended trailing cars fade in cleanly from 0.
-        let fade_in = Effect {
-            opacity: 0.0,
-            opacity_window: if trailing_dot { (0.86, 1.0) } else { (0.0, 1.0) },
-            ..Effect::IDENTITY
+        // Prepended priority cars (`trailing_dot`) unroll inside the opening space on the exact
+        // same SLIDE spring driving the surviving car's rightward glide: the -8 pt leading slide
+        // keeps the feathered clip edge strictly behind the gliding neighbour (`x_clip = x_next -
+        // 8*(1-p)`), eliminating both character collision and the empty void.
+        let fade_in = if trailing_dot {
+            Effect {
+                opacity: 0.0,
+                opacity_window: (0.0, 0.25),
+                offset: Vec2::new(-8.0, 0.0),
+                reveal: Some(Reveal { edge: Edge::Leading, feather: 20.0 }),
+                ..Effect::IDENTITY
+            }
+        } else {
+            Effect {
+                opacity: 0.0,
+                ..Effect::IDENTITY
+            }
         };
         r = r.transition(
             Transition { insertion: fade_in, ..Transition::identity() }

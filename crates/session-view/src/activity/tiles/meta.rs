@@ -1,7 +1,5 @@
 //! Subagent tile status presentation, tabular elapsed durations, and trailing metadata layout.
 
-use std::cell::Cell;
-
 use rune::{Color, El, TextStyle, Transition, row, text};
 
 use super::{SubagentStage, SubagentTimer, TileState, TileStatus};
@@ -139,28 +137,6 @@ fn format_coarse(ms: i64) -> String {
     }
 }
 
-fn time_slot_min_w(ms: i64, coarse: bool) -> f32 {
-    thread_local! {
-        static CACHE: Cell<(u64, [f32; 4])> = const { Cell::new((u64::MAX, [0.0; 4])) };
-    }
-    let epoch = rune::text::font_epoch();
-    let widths = CACHE.with(|c| {
-        let (seen, w) = c.get();
-        if seen == epoch {
-            return w;
-        }
-        let m = |s: &str| rune::text::measure(s, &[], TIME_FONT, None).0.ceil();
-        let next = [m("00s"), m("00m 00s"), m("00h 00m"), m("<10s")];
-        c.set((epoch, next));
-        next
-    });
-    if coarse && ms < 10_000 {
-        return widths[3].max(widths[0]);
-    }
-    let idx = if ms < 60_000 { 0 } else if ms < 3_600_000 { 1 } else { 2 };
-    widths[idx]
-}
-
 /// Inputs for rendering a tile row's trailing elapsed time slot.
 #[derive(Clone, Copy, Debug)]
 pub struct TimeSpec<'a> {
@@ -171,9 +147,8 @@ pub struct TimeSpec<'a> {
     pub reduced_motion: bool,
 }
 
-/// Right-aligned tabular duration slot whose `min_w` holds steady across live `9s -> 10s -> 59s`
-/// ticks and knob switches so adjacent `Explore ·` and `Needs you` labels never jitter
-/// horizontally, while settled durations hug their natural width.
+/// Tabular duration slot that hugs its natural width so `Explore · 1s` keeps symmetric spacing
+/// around `·`, while the outer `right` container smoothly glides on `SLIDE` across digit jumps.
 pub fn time_slot(p: &Pal, spec: TimeSpec<'_>) -> El {
     let coarse = spec.running && spec.mode == SubagentTimer::Coarse;
     let label = if coarse {
@@ -192,18 +167,11 @@ pub fn time_slot(p: &Pal, spec: TimeSpec<'_>) -> El {
     } else {
         text(label).key("time").font(TIME_FONT).color(p.faint)
     };
-    let mut slot = row()
+    row()
         .key("time-slot")
         .justify_end()
         .center_y()
-        .child(body);
-    if animate {
-        slot = slot.animate_layout().animated_changes().motion(opencode_ui::roll::SLIDE);
-    }
-    if spec.running {
-        slot = slot.min_w(time_slot_min_w(spec.ms, coarse));
-    }
-    slot
+        .child(body)
 }
 
 /// Trailing metadata cluster: optional status word (`Needs you` / `Failed` / `Done` / `Updated` /
@@ -239,6 +207,9 @@ pub fn right_meta_with(
     if animate {
         r = r.animate_layout().animated_changes().motion(slide);
     }
+    // Right-aligned metadata widens leftward from a fixed trailing edge: riding `r`'s trailing
+    // edge keeps `time-tail` locked flush right while newly prepended `Failed` / `Needs you`
+    // labels mount at their exact standoff slot without ever sliding through the timer.
     let build_word = |w: &'static str, ink: Color, trail: f32| -> El {
         let el = match word_key.filter(|_| animate) {
             Some(k) => opencode_ui::inline::InlineSwap::new(k, w, UI, ink).trail(trail).build(),
@@ -247,7 +218,8 @@ pub fn right_meta_with(
                 if trail > 0.0 { t.mr(trail) } else { t }
             }
         };
-        if animate { el.transition(fade()) } else { el }
+        let el = if animate { el.transition(fade()) } else { el };
+        el.ride_trailing()
     };
     let mut need_dot_before_time = false;
     if let Some(word) = word {
@@ -259,7 +231,7 @@ pub fn right_meta_with(
             RightWord::Status(w, ink) => {
                 r = r.child(build_word(w, ink, 0.0));
                 if agent.is_some() {
-                    let sep = text("\u{00b7}").key("word-sep").font(UI).color(p.faint);
+                    let sep = text("\u{00b7}").key("word-sep").font(UI).color(p.faint).ride_trailing();
                     r = r.child(if animate { sep.transition(fade()) } else { sep });
                 } else if time.is_some() {
                     need_dot_before_time = true;
@@ -268,21 +240,18 @@ pub fn right_meta_with(
         }
     }
     if let Some(a) = agent {
-        r = r.child(text(a.to_owned()).key("subagent-agent").font(UI).color(p.faint));
+        r = r.child(text(a.to_owned()).key("subagent-agent").font(UI).color(p.faint).ride_trailing());
         if time.is_some() {
             need_dot_before_time = true;
         }
     }
     if let Some(spec) = time {
-        let mut tail = row().key("time-tail").gap(6.0).center_y();
-        if animate {
-            tail = tail.animate_layout().animated_changes().motion(slide);
-        }
+        let mut tail = row().key("time-tail").gap(6.0).center_y().ride_trailing();
         if need_dot_before_time {
             let sep = text("\u{00b7}").key("sep").font(UI).color(p.faint);
             tail = tail.child(if animate { sep.transition(fade()) } else { sep });
         }
-        tail = tail.child(time_slot(p, spec));
+        tail = tail.child(time_slot(p, spec).ride_trailing());
         if hide_time {
             tail = tail.group_opacity(0.0, 1.0);
         }

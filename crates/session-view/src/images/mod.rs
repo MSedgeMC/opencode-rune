@@ -722,41 +722,46 @@ pub fn gallery<S: TimelineHost>(s: &S, p: &Pal, key: &str, files: &[Attachment],
         .collect();
     let col_w = crate::genui::width(s) - inset;
     let bento_w = if sizes.len() > 1 { col_w } else { 0.0 };
-    let ((bw, bh), tiles) = bento::tiles(&sizes, bento_w);
-    let mut block = bento::bind_block(key, &ready_flags, col_w, bw, bh, animate, el().key(key));
+    let ((bw, bh), row_layouts) = bento::layout_rows(&sizes, bento_w);
+    let mut block = bento::bind_block(key, &ready_flags, col_w, bw, animate);
     // Mirror official's `&::after` hairline overlay (`message-part.css:801-815`).
     let ring_interactive = (p.border, Some(p.q.border_strong));
     let ring_static = (p.border, None);
-    for (tile_idx, ((i, k, f, st), rect)) in shown.into_iter().zip(tiles).enumerate() {
-        let [x, y, w, h] = rect;
-        let tile = el().key(k.clone()).label(f.name.clone()).radius(bento::RADIUS).fill(p.layer2);
-        block = block.child(match st {
-            TileState::Ready(img) => {
-                let held = el().key(format!("{k}-held")).size(w, h).absolute(x, y);
-                let thumb = bento::bind_tile(key, tile_idx, rect, Some(&img), ring_interactive, animate, tile);
-                opens(s, thumb, held, Strip::new(key, strip.clone(), i), img, message).cursor(rune::Cursor::ZoomIn)
-            }
-            TileState::Loading => bento::bind_tile(key, tile_idx, rect, None, ring_static, animate, tile),
-            TileState::Failed => {
-                let err_label = opencode_i18n::t!("ui.fileMedia.state.error", kind = opencode_i18n::t!("ui.fileMedia.kind.image"));
-                let rings = if f.media.is_some() { ring_interactive } else { ring_static };
-                let failed = bento::bind_tile(key, tile_idx, rect, None, rings, animate, tile.center())
-                    .child(rune::icon(&OUTLINE_PHOTO, 20.0).color(p.icon_faint));
-                if f.media.is_some() {
-                    let retry = f.clone();
-                    failed
-                        .role("button")
-                        .label(err_label)
-                        .cursor(rune::Cursor::Pointer)
-                        .on_press(move |s: &mut S, tx: &mut rune::Tx| {
-                            tx.instant();
-                            s.media_store().retry(&retry);
-                        })
-                } else {
-                    failed.role("img").label(err_label)
+    let mut shown_iter = shown.into_iter().enumerate();
+    for (row_idx, rl) in row_layouts.into_iter().enumerate() {
+        let mut row_el = bento::bind_row(key, row_idx, rl.start, rl.height, animate);
+        for (col_in_row, w) in rl.widths.into_iter().enumerate() {
+            let Some((tile_idx, (i, k, f, st))) = shown_iter.next() else { break };
+            let tile = el().key(k.clone()).label(f.name.clone()).radius(bento::RADIUS).fill(p.layer2);
+            row_el = row_el.child(match st {
+                TileState::Ready(img) => {
+                    let held = el().key(format!("{k}-held")).w(w).h_full();
+                    let thumb = bento::bind_tile(key, tile_idx, col_in_row, w, Some(&img), ring_interactive, animate, tile);
+                    opens(s, thumb, held, Strip::new(key, strip.clone(), i), img, message).cursor(rune::Cursor::ZoomIn)
                 }
-            }
-        });
+                TileState::Loading => bento::bind_tile(key, tile_idx, col_in_row, w, None, ring_static, animate, tile),
+                TileState::Failed => {
+                    let err_label = opencode_i18n::t!("ui.fileMedia.state.error", kind = opencode_i18n::t!("ui.fileMedia.kind.image"));
+                    let rings = if f.media.is_some() { ring_interactive } else { ring_static };
+                    let failed = bento::bind_tile(key, tile_idx, col_in_row, w, None, rings, animate, tile.center())
+                        .child(rune::icon(&OUTLINE_PHOTO, 20.0).color(p.icon_faint));
+                    if f.media.is_some() {
+                        let retry = f.clone();
+                        failed
+                            .role("button")
+                            .label(err_label)
+                            .cursor(rune::Cursor::Pointer)
+                            .on_press(move |s: &mut S, tx: &mut rune::Tx| {
+                                tx.instant();
+                                s.media_store().retry(&retry);
+                            })
+                    } else {
+                        failed.role("img").label(err_label)
+                    }
+                }
+            });
+        }
+        block = block.child(row_el);
     }
     let mut out = col().w_full().pb(8.0).gap(8.0);
     if bh > 0.0 {
