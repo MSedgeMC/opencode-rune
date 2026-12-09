@@ -144,11 +144,12 @@ impl RowSpec {
         self.wrap_row(s, None, el, None, None, crate::style::content_w(), 0.0)
     }
 
-    /// Wraps a `TurnText` row, opening its initial single line on the crisp fold spring + `10 pt`
-    /// compact feather so `30 pt` top rhythm padding never opens an empty void before Line 1 shows,
-    /// then handing off height and velocity seamlessly to `El::streaming(true)` once multi-line.
-    pub(super) fn wrap_text_at<S: TimelineHost>(&self, s: &S, max_w: f32, pl: f32, first_line: bool, el: El) -> El {
-        if self.streaming && first_line {
+    /// Wraps a `TurnText` row, opening its initial plain single line on the crisp fold spring +
+    /// `10 pt` compact feather (and holding it through post-turn drip/settling until
+    /// `on_growth_settled` fires) so `30 pt` top rhythm padding never opens an empty void and a
+    /// short 1-line reply finishing mid-open never switches spring/feather over revealed text.
+    pub(super) fn wrap_text_at<S: TimelineHost>(&self, s: &S, max_w: f32, pl: f32, streaming: bool, fold_line: bool, el: El) -> El {
+        if fold_line {
             let k = s.knobs();
             let feather = COMPACT_FEATHER.min(k.get(&crate::experiments::FEATHER));
             let row = col().w_full().max_w(max_w);
@@ -158,6 +159,11 @@ impl RowSpec {
                 .fold_glide(crate::disclosure::fold(k))
                 .fold_feather(feather)
                 .on_growth_settled_tx(crate::working::on_growth_settled::<S>);
+        }
+        if streaming && !self.streaming {
+            let row = col().w_full().max_w(max_w);
+            let row = if pl > 0.0 { row.pl(pl) } else { row };
+            return row.child(el).streaming(true).on_growth_settled_tx(crate::working::on_growth_settled::<S>);
         }
         self.wrap_row(s, None, el, None, None, max_w, pl)
     }
@@ -351,4 +357,56 @@ impl RowSpec {
             row.arrives_whole()
         }
     }
+}
+
+fn is_thematic_break(s: &str) -> bool {
+    let mut marker = None;
+    let mut count = 0usize;
+    for b in s.bytes() {
+        match b {
+            b' ' | b'\t' => {}
+            b'-' | b'*' | b'_' if marker.is_none_or(|m| m == b) => {
+                marker = Some(b);
+                count += 1;
+            }
+            _ => return false,
+        }
+    }
+    count >= 3
+}
+
+/// True when `body` is a single short line of plain non-block prose whose rendered height cannot
+/// jump before its measured text width exceeds `max_w - pl - 24.0`.
+pub(super) fn is_plain_first_line(body: &str, max_w: f32, pl: f32) -> bool {
+    if body.is_empty() || body.len() > 200 {
+        return false;
+    }
+    let line = body.trim_end();
+    if line.contains('\n') || line.starts_with('\t') || line.starts_with("    ") {
+        return false;
+    }
+    let trimmed = line.trim_start();
+    if trimmed.is_empty()
+        || trimmed.starts_with(['#', '>', '|'])
+        || trimmed.starts_with("```")
+        || trimmed.starts_with("~~~")
+        || matches!(trimmed, "`" | "``" | "~" | "~~" | "!" | "$")
+        || trimmed.contains("![")
+        || trimmed.contains("$$")
+        || matches!(trimmed.as_bytes(), [b'-' | b'*' | b'+'] | [b'-' | b'*' | b'+', b' ' | b'\t', ..])
+        || is_thematic_break(trimmed)
+    {
+        return false;
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if (1..=9).contains(&digits)
+        && matches!(
+            trimmed.as_bytes().get(digits..),
+            Some([b'.' | b')']) | Some([b'.' | b')', b' ' | b'\t', ..])
+        )
+    {
+        return false;
+    }
+    rune::text::measure(trimmed, &[], crate::style::md_font(true), None).0
+        <= (max_w - pl - 24.0).max(80.0)
 }

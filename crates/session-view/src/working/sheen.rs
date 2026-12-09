@@ -91,7 +91,7 @@ pub(super) fn relabel_band<S: TimelineHost>(
     clock: f64,
 ) -> Relabel {
     let (p, here) = match prev {
-        Relabel::Finishing { band: cur, phase_at, at, end } if clock < end => {
+        Relabel::Finishing { band: cur, phase_at, at, end } if clock + 1e-6 < end => {
             let p = (phase_at + ((clock - at) / cur.period.max(1e-3)) as f32).rem_euclid(1.0);
             (p, cur.x0 + p * (cur.x1 - cur.x0))
         }
@@ -107,14 +107,16 @@ pub(super) fn relabel_band<S: TimelineHost>(
     }
     let v_target = ((target.x1 - target.x0).abs() / target.period.max(1e-3) as f32).max(20.0);
     let ltr = target.x1 >= target.x0;
-    // Keep `x0` at or beyond `target.x0` (off-screen) so wide-to-narrow relabels never jump
-    // backwards onto `new` and a cycle wrap at `phase = 1.0 -> 0.0` never lands mid-word.
+    let (w_old, w_new) = (width(old), width(new));
+    // Keep `x0` at or beyond `target.x0` (off-screen) and ensure `end_x` clears both `target.x1`
+    // and outgoing `w_old` so wide-to-narrow relabels never snap the outgoing face's sweep off early.
     let x1_keep_x0 = target.x0 + (here - target.x0) / p;
     let (x1, rem_dist) = if ltr {
-        let end_x = target.x1.max(here + 2.0).max(x1_keep_x0);
+        let clear_old = w_old + (target.x1 - w_new).max(2.0);
+        let end_x = target.x1.max(clear_old).max(here + 2.0).max(x1_keep_x0);
         (end_x, end_x - here)
     } else {
-        let end_x = target.x1.min(here - 2.0).min(x1_keep_x0);
+        let end_x = target.x1.min(-target.width - 2.0).min(here - 2.0).min(x1_keep_x0);
         (end_x, here - end_x)
     };
     let left = 1.0 - p;
@@ -149,19 +151,20 @@ pub(super) fn label_str<S: TimelineHost>(
     if !on || words.is_empty() || s.reduced_motion() {
         return base;
     }
-    let clock = s.working_state().poll_clock();
-    let run = Run { since: s.working_state().since.get(session).copied().unwrap_or(clock), now: clock };
+    let w_state = s.working_state();
+    let clock = w_state.anim_clock();
+    let since = w_state.shimmer_since(session).unwrap_or(clock);
     let lit = weak.mix(strong, s.knobs().get(&WORKING_INTENSITY));
     let w = width(words);
-    let relabeled = if s.active_session_id() == Some(session) { s.working_state().relabeled } else { Relabel::Steady };
+    let relabeled = if s.active_session_id() == Some(session) { w_state.relabeled } else { Relabel::Steady };
     let (b, cur_phase) = match relabeled {
-        Relabel::Finishing { band, phase_at, at, end } if clock < end => {
+        Relabel::Finishing { band, phase_at, at, end } if clock + 1e-6 < end => {
             let ph = (phase_at + ((clock - at) / band.period.max(1e-3)) as f32).clamp(0.0, 1.0);
             (band, ph)
         }
         _ => {
             let steady_b = band_of(s, words);
-            (steady_b, pass_phase(clock, run.since, steady_b.period))
+            (steady_b, pass_phase(clock, since, steady_b.period))
         }
     };
     if !is_live {
@@ -170,6 +173,7 @@ pub(super) fn label_str<S: TimelineHost>(
         }
         return base;
     }
+    let run = Run { since: clock - f64::from(cur_phase) * b.period, now: clock };
     base.child(sheen(run, words, UI, lit, b))
 }
 

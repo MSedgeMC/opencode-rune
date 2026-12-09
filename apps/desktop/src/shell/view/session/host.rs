@@ -40,6 +40,9 @@ impl session_view::TimelineHost for App {
     fn reduced_motion(&self) -> bool {
         *self.appearance_state.reduced_motion
     }
+    fn time_scale(&self) -> f32 {
+        crate::knobs::time_scale(self)
+    }
     fn smooth_timeline(&self) -> bool {
         self.settings.smooth_timeline() && !*self.appearance_state.reduced_motion
     }

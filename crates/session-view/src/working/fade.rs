@@ -67,15 +67,21 @@ impl Fades {
             self.footer.is_visible_for(key),
         ]
     }
-    /// Whether a fade has finished leaving by `now` and waits for [`Self::settle`].
+    /// Whether a fade has finished leaving by `now` (on the scaled animation clock) and waits for [`Self::settle`].
     pub fn due(&self, now: f64) -> bool {
-        self.leaving_until().is_some_and(|u| now >= u)
+        self.leaving_until().is_some_and(|u| now + 1e-6 >= u)
     }
     /// True when no fade is currently leaving.
     pub fn resting(&self) -> bool {
         self.leaving_until().is_none()
     }
-    /// When the first fade still leaving finishes, on the app clock.
+    /// True when every leaving fade has finished by `now` (post-[`Self::settle`] resting state).
+    pub fn resting_at(&self, now: f64) -> bool {
+        [&self.working, &self.interrupted, &self.footer]
+            .into_iter()
+            .all(|f| f.leaving_until().is_none_or(|u| now + 1e-6 >= u))
+    }
+    /// When the first fade still leaving finishes, on the scaled animation clock.
     pub fn leaving_until(&self) -> Option<f64> {
         [&self.working, &self.interrupted, &self.footer]
             .into_iter()
@@ -188,7 +194,7 @@ fn step(state: &mut State, event: Event) -> Effects {
                 (_, true) => Phase::In,
                 _ if fresh || reduced => Phase::Out,
                 (Phase::In, false) => Phase::Leaving { until: now + f64::from(FADE_OUT) },
-                (Phase::Leaving { until }, false) if now < until => Phase::Leaving { until },
+                (Phase::Leaving { until }, false) if now + 1e-6 < until => Phase::Leaving { until },
                 _ => Phase::Out,
             };
             let publish = if smooth_fresh {
@@ -206,7 +212,7 @@ fn step(state: &mut State, event: Event) -> Effects {
             Effects { publish, changed }
         }
         Event::Tick { now } => match state.phase {
-            Phase::Leaving { until } if now >= until => {
+            Phase::Leaving { until } if now + 1e-6 >= until => {
                 state.phase = Phase::Out;
                 Effects { publish: None, changed: true }
             }

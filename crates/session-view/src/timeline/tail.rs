@@ -208,13 +208,20 @@ pub(super) fn tail_state<S: TimelineHost>(
     }
     match TurnTailState::of(run, raw_busy || settling, anchor_msg) {
         TurnTailState::Live(_) if !run.is_running() => {
-            let held = match s.working_state().settling_activity(session) {
-                Some(LiveActivity::WaitingUser(_)) | None => LiveActivity::Working,
-                Some(act) => act,
-            };
-            TurnTailState::Live(held)
+            TurnTailState::Live(s.working_state().settling_activity(session).unwrap_or(LiveActivity::Working))
         }
         state => state,
+    }
+}
+
+/// Status words for `tail_state`, preserving the sanitized settling activity across `Completed` and
+/// `Interrupted` exit fades so transient user-wait labels never flash during the 90 ms fade-out.
+pub(super) fn tail_words<S: TimelineHost>(s: &S, session: &str, tail_state: TurnTailState) -> &'static str {
+    match tail_state {
+        TurnTailState::Live(act) => crate::working::words_for(s, Some(act)),
+        TurnTailState::Completed | TurnTailState::Interrupted => {
+            crate::working::words_for(s, s.working_state().settling_activity(session))
+        }
     }
 }
 
@@ -244,13 +251,13 @@ pub(super) fn sync_fades<S: TimelineHost>(
         return None;
     }
     let f = &s.working_state().fades;
-    let poll_clock = s.working_state().poll_clock();
+    let anim_clock = s.working_state().anim_clock();
     let reduced = s.reduced_motion();
     let working = working_shown(tail_state, detail, compacting);
-    f.working.show_fresh_in(tk, working, poll_clock, reduced);
-    f.interrupted.show(tk, interrupted, poll_clock, reduced);
+    f.working.show_fresh_in(tk, working, anim_clock, reduced);
+    f.interrupted.show(tk, interrupted, anim_clock, reduced);
     if !interrupted || has_text {
-        f.footer.show(tk, shown, poll_clock, reduced);
+        f.footer.show(tk, shown, anim_clock, reduced);
     }
     Some(f.visible_mask(tk))
 }
@@ -333,12 +340,7 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
     let is_thinking = matches!(tail_state, TurnTailState::Live(LiveActivity::Thinking));
     let compacting = live_compaction(t, revert);
     let working = working_shown(tail_state, &detail, compacting);
-    let words = match tail_state {
-        TurnTailState::Live(act) => crate::working::words_for(s, Some(act)),
-        TurnTailState::Completed | TurnTailState::Interrupted => {
-            crate::working::words_for(s, s.working_state().settling_activity(session))
-        }
-    };
+    let words = tail_words(s, session, tail_state);
     let retry = match tail_state {
         TurnTailState::Live(LiveActivity::Retrying) => crate::run_state::open_retry(t, revert).map(|r| retry_note(s, p, r)),
         _ => None,
@@ -419,10 +421,10 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
         let soft = rune::Shadow { y: 10.0, blur: 20.0, color: p.bg_base, ..Default::default() };
         lane = lane.fill(p.bg_base).sticky_top(crate::style::sticky_top()).stuck_shadow(soft);
     }
-    let poll_clock = s.working_state().poll_clock();
+    let anim_clock = s.working_state().anim_clock();
     let faded_interrupted = |tail: El, on: bool| match fades {
         Some(f) => {
-            f.interrupted.show(&tk, on, poll_clock, s.reduced_motion());
+            f.interrupted.show(&tk, on, anim_clock, s.reduced_motion());
             tail.live_opacity(f.interrupted.binding_after_fade())
         }
         None => tail.opacity(if on { 1.0 } else { 0.0 }).opacity_motion(INSTANT),
@@ -435,7 +437,7 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
     let button = copy_button(s, p, session, copy_id, shown);
     let footer_row = |content: El| match fades {
         Some(f) => {
-            f.footer.show(&tk, shown, poll_clock, s.reduced_motion());
+            f.footer.show(&tk, shown, anim_clock, s.reduced_motion());
             content.live_opacity(f.footer.binding_after_fade())
         }
         None => content.opacity(if shown { 1.0 } else { 0.0 }).opacity_motion(INSTANT),
@@ -639,7 +641,7 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
     use crate::working::{H, LANE, ROW_TOP};
     let reduced = s.reduced_motion();
     let drawn = match fades {
-        Some(f) => f.working.show_fresh_in(turn_key, working, s.working_state().poll_clock(), reduced),
+        Some(f) => f.working.show_fresh_in(turn_key, working, s.working_state().anim_clock(), reduced),
         None => working,
     };
     let shown_words = if live && !drawn { "" } else { words };

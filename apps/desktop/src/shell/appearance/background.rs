@@ -68,13 +68,11 @@ enum Hint {
     /// after `permission.replied`) counts its 1000 ms delay from when it began blocking on screen,
     /// while switching from another session honors an already-running `started` timestamp.
     Idle { session: String },
-    /// Waiting until `until` (ms) before revealing the hint for `part`.
-    Waiting { session: String, part: String, until: i64 },
+    /// Waiting until `until` (ms) before revealing the hint for `part`. `fade_until > i64::MIN`
+    /// keeps the element mounted while a previously shown hint finishes fading out.
+    Waiting { session: String, part: String, until: i64, fade_until: i64 },
     /// Visibly shown beside the status word for `part`.
     Shown { session: String, part: String },
-    /// A previously shown hint is fading out until `fade_until` while a newer call `part` waits
-    /// until `show_at`, keeping the element mounted until `fade_until` even if `part` ends early.
-    Cooling { session: String, part: String, fade_until: i64, show_at: i64 },
     /// No call blocks any more: the hint fades and glides out until `until`, then unmounts.
     Fading { session: String, until: i64 },
 }
@@ -86,7 +84,6 @@ impl Hint {
             Hint::Idle { session }
             | Hint::Waiting { session, .. }
             | Hint::Shown { session, .. }
-            | Hint::Cooling { session, .. }
             | Hint::Fading { session, .. } => Some(session),
         }
     }
@@ -96,27 +93,43 @@ impl Hint {
     }
 
     fn mounted(&self) -> bool {
-        matches!(
-            self,
-            Hint::Waiting { .. } | Hint::Shown { .. } | Hint::Cooling { .. } | Hint::Fading { .. }
-        )
+        matches!(self, Hint::Waiting { .. } | Hint::Shown { .. } | Hint::Fading { .. })
     }
 }
 
 enum HintEvent<'a> {
-    Seen { active: Option<&'a str>, latest: Option<(&'a str, &'a str, Option<i64>)>, now: i64 },
+    Seen {
+        active: Option<&'a str>,
+        latest: Option<(&'a str, &'a str, Option<i64>)>,
+        now: i64,
+        scale: f32,
+    },
 }
 
 #[derive(Default)]
 struct HintEffects {
-    changed: bool,
     wake_ms: Option<i64>,
     /// Target visibility (`true` = shown, `false` = hidden) and whether to snap immediately.
     pose: Option<(bool, bool)>,
 }
 
-fn fade_out_ms() -> i64 {
-    (f64::from(FADE_OUT) * 1000.0).ceil() as i64
+fn fade_out_ms(scale: f32) -> Option<i64> {
+    (scale > 0.0).then(|| (f64::from(FADE_OUT) * 1000.0 / f64::from(scale)).ceil() as i64)
+}
+
+fn fade_deadline(now: i64, scale: f32) -> i64 {
+    fade_out_ms(scale).map_or(i64::MAX, |ms| now.saturating_add(ms))
+}
+
+fn active_fade(until: i64, now: i64, scale: f32) -> Option<(i64, Option<i64>)> {
+    if until == i64::MIN {
+        return None;
+    }
+    let Some(ms) = fade_out_ms(scale) else {
+        return Some((i64::MAX, None));
+    };
+    let deadline = if until == i64::MAX { now.saturating_add(ms) } else { until };
+    (now < deadline).then_some((deadline, Some(deadline - now)))
 }
 
 fn rest_for(active: Option<&str>) -> Hint {
@@ -127,7 +140,7 @@ fn rest_for(active: Option<&str>) -> Hint {
 }
 
 fn step(state: &Hint, event: HintEvent<'_>) -> (Option<Hint>, HintEffects) {
-    let HintEvent::Seen { active, latest, now } = event;
+    let HintEvent::Seen { active, latest, now, scale } = event;
     let same_open = state.session().is_some() && state.session() == active;
 
     let next = match (state, latest) {
@@ -136,76 +149,83 @@ fn step(state: &Hint, event: HintEvent<'_>) -> (Option<Hint>, HintEffects) {
             return (None, HintEffects::default());
         }
         (_, None) if !same_open => rest_for(active),
-        (Hint::Hidden | Hint::Idle { .. } | Hint::Waiting { .. }, None) => rest_for(active),
-        (Hint::Fading { until, .. }, None) if now < *until => {
-            return (None, HintEffects { wake_ms: Some(until - now), ..HintEffects::default() });
-        }
-        (Hint::Fading { .. }, None) => rest_for(active),
-        (Hint::Cooling { session, fade_until, .. }, None) => {
-            if now < *fade_until {
-                Hint::Fading { session: session.clone(), until: *fade_until }
-            } else {
-                rest_for(active)
+        (Hint::Hidden | Hint::Idle { .. }, None) => rest_for(active),
+        (Hint::Waiting { session, fade_until, .. }, None) => {
+            match active_fade(*fade_until, now, scale) {
+                Some((until, _)) => Hint::Fading { session: session.clone(), until },
+                None => rest_for(active),
             }
         }
+        (Hint::Fading { session, until }, None) => match active_fade(*until, now, scale) {
+            Some((new_until, wake_ms)) if new_until == *until => {
+                return (None, HintEffects { wake_ms, ..HintEffects::default() });
+            }
+            Some((new_until, _)) => Hint::Fading { session: session.clone(), until: new_until },
+            None => rest_for(active),
+        },
         (Hint::Shown { session, .. }, None) => {
-            Hint::Fading { session: session.clone(), until: now + fade_out_ms() }
+            Hint::Fading { session: session.clone(), until: fade_deadline(now, scale) }
         }
         (Hint::Shown { session, part }, Some((s, p, _))) if session == s && part == p => {
             return (None, HintEffects::default());
         }
-        (Hint::Waiting { session, part, until }, Some((s, p, _))) if session == s && part == p => {
-            if now < *until {
-                return (None, HintEffects { wake_ms: Some(until - now), ..HintEffects::default() });
-            }
-            Hint::Shown { session: s.to_owned(), part: p.to_owned() }
-        }
-        (Hint::Cooling { session, part, fade_until, show_at }, Some((s, p, _)))
+        (Hint::Waiting { session, part, until, fade_until }, Some((s, p, _)))
             if session == s && part == p =>
         {
-            if now >= *show_at {
+            if now >= *until {
                 Hint::Shown { session: s.to_owned(), part: p.to_owned() }
-            } else if now >= *fade_until {
-                Hint::Waiting { session: s.to_owned(), part: p.to_owned(), until: *show_at }
             } else {
-                let due = (*fade_until).min(*show_at) - now;
-                return (None, HintEffects { wake_ms: Some(due), ..HintEffects::default() });
+                let fade = active_fade(*fade_until, now, scale);
+                let next_fade = fade.map_or(i64::MIN, |(d, _)| d);
+                let show_wake = *until - now;
+                let wake_ms = Some(fade.and_then(|(_, w)| w).map_or(show_wake, |fw| fw.min(show_wake)));
+                if next_fade == *fade_until {
+                    return (None, HintEffects { wake_ms, ..HintEffects::default() });
+                }
+                Hint::Waiting { session: s.to_owned(), part: p.to_owned(), until: *until, fade_until: next_fade }
             }
         }
         (_, Some((session, part, started))) => {
-            // Switching tabs to an already-running session honors `started`; a call newly starting
-            // (or newly unblocking after approval) on the open session counts from `now`.
+            // Switching tabs to an already-running session honors `started` (clamped to `now`
+            // against fast remote server clocks); a call newly starting or unblocking on the open
+            // session counts from `now`.
             let from = if state.session() == Some(session) {
-                started.map_or(now, |t| t.max(now))
+                now
             } else {
-                started.unwrap_or(now)
+                started.map_or(now, |t| t.min(now))
             };
             let until = from + HINT_DELAY_MS;
             let (session, part) = (session.to_owned(), part.to_owned());
             if now >= until {
                 Hint::Shown { session, part }
-            } else if state.visible() && same_open {
-                Hint::Cooling { session, part, fade_until: now + fade_out_ms(), show_at: until }
-            } else if let Hint::Cooling { fade_until, .. } | Hint::Fading { until: fade_until, .. } = state
-                && same_open
-                && now < *fade_until
-            {
-                Hint::Cooling { session, part, fade_until: *fade_until, show_at: until }
             } else {
-                Hint::Waiting { session, part, until }
+                let fade_until = if state.visible() && same_open {
+                    fade_deadline(now, scale)
+                } else if same_open
+                    && let Hint::Waiting { fade_until: prev, .. } | Hint::Fading { until: prev, .. } = state
+                    && let Some((d, _)) = active_fade(*prev, now, scale)
+                {
+                    d
+                } else {
+                    i64::MIN
+                };
+                Hint::Waiting { session, part, until, fade_until }
             }
         }
     };
 
     let wake_ms = match &next {
-        Hint::Waiting { until, .. } | Hint::Fading { until, .. } => Some(until - now),
-        Hint::Cooling { fade_until, show_at, .. } => Some((*fade_until).min(*show_at) - now),
+        Hint::Waiting { until, fade_until, .. } => {
+            let show_wake = until - now;
+            let fade_wake = active_fade(*fade_until, now, scale).and_then(|(_, w)| w);
+            Some(fade_wake.map_or(show_wake, |fw| fw.min(show_wake)))
+        }
+        Hint::Fading { until, .. } => active_fade(*until, now, scale).and_then(|(_, w)| w),
         Hint::Hidden | Hint::Idle { .. } | Hint::Shown { .. } => None,
     };
     let snap = !same_open || (!state.mounted() && next.visible());
     let pose = (snap || next.visible() != state.visible()).then_some((next.visible(), snap));
-    let changed = next != *state;
-    (changed.then_some(next), HintEffects { changed, wake_ms, pose })
+    ((next != *state).then_some(next), HintEffects { wake_ms, pose })
 }
 
 fn hidden_offset() -> [f32; 2] {
@@ -223,7 +243,11 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     let latest = active.and_then(|id| last_blocking(s, id).map(|(part, started)| (id, part, started)));
     let prev_mounted = s.appearance_state.background.hint.mounted();
     let prev_visible = s.appearance_state.background.hint.visible();
-    let (next, fx) = step(&s.appearance_state.background.hint, HintEvent::Seen { active, latest, now: *s.now_ms });
+    let scale = s.timeline_fx.working.effective_time_scale(s);
+    let (next, fx) = step(
+        &s.appearance_state.background.hint,
+        HintEvent::Seen { active, latest, now: *s.now_ms, scale },
+    );
     if let Some(ms) = fx.wake_ms {
         tx.wake_after(std::time::Duration::from_millis(ms.max(0) as u64));
     }
@@ -257,49 +281,41 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     visual_changed
 }
 
+fn iter_blocking<'a>(s: &'a App, session: &str) -> impl DoubleEndedIterator<Item = (&'a str, Option<i64>)> {
+    let allowed = s.root_of(session) == session
+        && !s.stops.has(session)
+        && s.session_busy(session)
+        && session_view::TimelineHost::session_waiting(s, session).is_none();
+    allowed
+        .then(|| rune::Tracked::untracked(&s.transcripts).get(session)?.open_reply())
+        .flatten()
+        .into_iter()
+        .flat_map(|reply| &reply.parts)
+        .filter_map(|p| match p {
+            Part::Tool(t)
+                if t.status == ToolStatus::Running
+                    && (t.name == "shell"
+                        || (t.name == "execute"
+                            && t.payload.summary().meta_background == Some(true))) =>
+            {
+                Some((&*t.id, t.payload.summary().ran()))
+            }
+            _ => None,
+        })
+}
+
 /// The session's blocking work: the running shell calls and backgroundable Code Mode scripts
 /// (`metadata.background == true`) of its latest unfinished reply, by part id
 /// (`requests/background.ts`'s `blocking`, anomalyco/opencode#63391, #64790). Subagents always
 /// run in the background, a subagent's own session has no blocking moves, and a session paused
 /// on a user permission or question is waiting on the user rather than backgroundable work.
 pub fn blocking(s: &App, session: &str) -> Vec<String> {
-    if s.root_of(session) != session
-        || s.stops.has(session)
-        || !s.session_busy(session)
-        || session_view::TimelineHost::session_waiting(s, session).is_some()
-    {
-        return Vec::new();
-    }
-    let Some(reply) = s.transcripts.get(session).and_then(|t| t.open_reply()) else { return Vec::new() };
-    reply.parts.iter().filter_map(|p| match p {
-        Part::Tool(t)
-            if t.status == ToolStatus::Running
-                && (t.name == "shell" || (t.name == "execute" && t.payload.summary().meta_background == Some(true))) =>
-        {
-            Some(t.id.to_string())
-        }
-        _ => None,
-    }).collect()
+    iter_blocking(s, session).map(|(id, _)| id.to_owned()).collect()
 }
 
 /// The session's latest blocking call and when it started running, with no heap allocation.
 fn last_blocking<'a>(s: &'a App, session: &str) -> Option<(&'a str, Option<i64>)> {
-    if s.root_of(session) != session
-        || s.stops.has(session)
-        || !s.session_busy(session)
-        || session_view::TimelineHost::session_waiting(s, session).is_some()
-    {
-        return None;
-    }
-    rune::Tracked::untracked(&s.transcripts).get(session)?.open_reply()?.parts.iter().rev().find_map(|p| match p {
-        Part::Tool(t)
-            if t.status == ToolStatus::Running
-                && (t.name == "shell" || (t.name == "execute" && t.payload.summary().meta_background == Some(true))) =>
-        {
-            Some((&*t.id, t.payload.summary().ran()))
-        }
-        _ => None,
-    })
+    iter_blocking(s, session).next_back()
 }
 
 impl App {
@@ -373,37 +389,37 @@ pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
+fn hint_mounted(s: &App, session: &str) -> bool {
+    match &s.appearance_state.background.hint {
+        Hint::Waiting { session: at, part, fade_until, .. } => {
+            at == session
+                && (*fade_until > i64::MIN
+                    || last_blocking(s, session).is_some_and(|(id, _)| id == part))
+        }
+        Hint::Shown { session: at, part } => {
+            at == session && last_blocking(s, session).is_some_and(|(id, _)| id == part)
+        }
+        Hint::Fading { session: at, .. } => at == session,
+        Hint::Hidden | Hint::Idle { .. } => false,
+    }
+}
+
 /// Version stamp for `"Move to background ⌃B"` in `RowContent::TurnTail`.
 pub fn hint_version(s: &App, session: &str) -> u64 {
     use std::hash::{Hash, Hasher};
-    let bg = &s.appearance_state.background;
-    let mounted = match &bg.hint {
-        Hint::Waiting { session: at, part, .. } | Hint::Shown { session: at, part } => {
-            at == session && last_blocking(s, session).is_some_and(|(id, _)| id == part)
-        }
-        Hint::Cooling { session: at, .. } | Hint::Fading { session: at, .. } => at == session,
-        Hint::Hidden | Hint::Idle { .. } => return 0,
-    };
-    if !mounted {
+    if !hint_mounted(s, session) {
         return 0;
     }
     let mut h = std::hash::DefaultHasher::new();
-    (1u8, bg.hint.visible(), crate::keymap::overrides::version()).hash(&mut h);
+    (1u8, s.appearance_state.background.hint.visible(), crate::keymap::overrides::version()).hash(&mut h);
     h.finish().max(1)
 }
 
 pub fn hint(s: &App, p: &Pal, session: &str, lane: bool) -> Option<El> {
-    let bg = &s.appearance_state.background;
-    let mounted = match &bg.hint {
-        Hint::Waiting { session: at, part, .. } | Hint::Shown { session: at, part } => {
-            at == session && last_blocking(s, session).is_some_and(|(id, _)| id == part)
-        }
-        Hint::Cooling { session: at, .. } | Hint::Fading { session: at, .. } => at == session,
-        Hint::Hidden | Hint::Idle { .. } => false,
-    };
-    if !lane || !mounted {
+    if !lane || !hint_mounted(s, session) {
         return None;
     }
+    let bg = &s.appearance_state.background;
     let opacity = bg
         .opacity
         .smooth_with(Curve::tween(FADE_IN, Easing::EASE_OUT))

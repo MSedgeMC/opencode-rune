@@ -78,6 +78,15 @@ impl Shown {
         }
     }
 
+    fn without_next_heading(self) -> Self {
+        match self {
+            Shown::Thinking { heading, heading_since, .. } => {
+                Shown::Thinking { heading, heading_since, next_heading_at: None }
+            }
+            other => other,
+        }
+    }
+
     fn update_thinking(self, seen: Option<String>, now: f64, settle: f64) -> (Self, bool) {
         let Shown::Thinking { heading: old, heading_since, .. } = self else {
             return (self, false);
@@ -214,6 +223,33 @@ fn candidate_due(shown: LiveActivity, origin: Origin, cand: Candidate, timing: T
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn step_via_baseline(
+    session: String,
+    raw: LiveActivity,
+    seen_heading: Option<String>,
+    now: f64,
+    timing: Timing,
+    subagents_awaited: bool,
+    base_origin: Origin,
+    cand_first: f64,
+) -> Steady {
+    let spun = Origin::Spun { at: now };
+    if subagents_awaited {
+        return Steady::Showing { session, shown: Shown::new(raw, seen_heading, now), origin: spun };
+    }
+    let base = baseline_for(raw);
+    if same(base, raw) {
+        return Steady::Showing { session, shown: Shown::Other(base), origin: base_origin };
+    }
+    let next = Candidate { activity: raw, first: cand_first, kind: GateKind::Standard };
+    if now + 1e-6 >= candidate_due(base, base_origin, next, timing) {
+        Steady::Showing { session, shown: Shown::new(raw, seen_heading, now), origin: spun }
+    } else {
+        Steady::Settling { session, shown: Shown::Other(base), origin: base_origin, next }
+    }
+}
+
 pub(crate) fn step(state: &mut Steady, event: Event<'_>) -> Effects {
     let Event::Seen {
         active,
@@ -265,36 +301,9 @@ pub(crate) fn step(state: &mut Steady, event: Event<'_>) -> Effects {
     //    immediately (`0 ms`) to calm `Working` (or post-turn `WaitingSubagents`), gating any new
     //    non-urgent promotion behind `settle` + `dwell`.
     if urgent(old_activity, separate) {
-        if subagents_awaited {
-            *state = Steady::Showing {
-                session: session_owned,
-                shown: Shown::new(raw, seen_heading, now),
-                origin: Origin::Spun { at: now },
-            };
-            return Effects { changed: true };
-        }
         let was_hidden = separate && old_activity == LiveActivity::Thinking;
         let base_origin = if was_hidden { Origin::Initial } else { Origin::Spun { at: now } };
-        let base = baseline_for(raw);
-        if same(base, raw) {
-            *state = Steady::Showing { session: session_owned, shown: Shown::Other(base), origin: base_origin };
-        } else {
-            let cand = Candidate { activity: raw, first: now, kind: GateKind::Standard };
-            if now + 1e-6 >= candidate_due(base, base_origin, cand, timing) {
-                *state = Steady::Showing {
-                    session: session_owned,
-                    shown: Shown::new(raw, seen_heading, now),
-                    origin: Origin::Spun { at: now },
-                };
-            } else {
-                *state = Steady::Settling {
-                    session: session_owned,
-                    shown: Shown::Other(base),
-                    origin: base_origin,
-                    next: cand,
-                };
-            }
-        }
+        *state = step_via_baseline(session_owned, raw, seen_heading, now, timing, subagents_awaited, base_origin, now);
         return Effects { changed: true };
     }
 
@@ -314,50 +323,22 @@ pub(crate) fn step(state: &mut Steady, event: Event<'_>) -> Effects {
     //    - Active turn (`!subagents_awaited`): step down to calm `Working` after `RELEASE_SETTLE`
     //      (`80 ms`) so duplicate headings clear promptly without double-spinning across `permission.asked`.
     if old_activity == LiveActivity::Thinking && !separate && !thought_folded {
-        if subagents_awaited {
-            *state = Steady::Showing {
-                session: session_owned,
-                shown: Shown::new(raw, seen_heading, now),
-                origin: Origin::Spun { at: now },
-            };
-            return Effects { changed: true };
-        }
         let first = match pending {
             Some(c) if c.kind == GateKind::ReleaseThought => c.first,
             _ => now,
         };
-        let base = baseline_for(raw);
-        let rel = Candidate { activity: base, first, kind: GateKind::ReleaseThought };
-        if now + 1e-6 >= candidate_due(old_activity, origin, rel, timing) {
+        let rel = Candidate { activity: baseline_for(raw), first, kind: GateKind::ReleaseThought };
+        if subagents_awaited || now + 1e-6 >= candidate_due(old_activity, origin, rel, timing) {
             let spun = Origin::Spun { at: now };
-            if same(base, raw) {
-                *state = Steady::Showing { session: session_owned, shown: Shown::Other(base), origin: spun };
-            } else {
-                let next = Candidate { activity: raw, first, kind: GateKind::Standard };
-                if now + 1e-6 >= candidate_due(base, spun, next, timing) {
-                    *state = Steady::Showing {
-                        session: session_owned,
-                        shown: Shown::new(raw, seen_heading, now),
-                        origin: spun,
-                    };
-                } else {
-                    *state = Steady::Settling {
-                        session: session_owned,
-                        shown: Shown::Other(base),
-                        origin: spun,
-                        next,
-                    };
-                }
-            }
+            *state = step_via_baseline(session_owned, raw, seen_heading, now, timing, subagents_awaited, spun, first);
             return Effects { changed: true };
         }
-        let shown = match old_shown {
-            Shown::Thinking { heading, heading_since, .. } => {
-                Shown::Thinking { heading, heading_since, next_heading_at: None }
-            }
-            other => other,
+        *state = Steady::Settling {
+            session: session_owned,
+            shown: old_shown.without_next_heading(),
+            origin,
+            next: rel,
         };
-        *state = Steady::Settling { session: session_owned, shown, origin, next: rel };
         return Effects { changed: false };
     }
 
@@ -376,13 +357,12 @@ pub(crate) fn step(state: &mut Steady, event: Event<'_>) -> Effects {
         };
         Effects { changed: true }
     } else {
-        let shown = match old_shown {
-            Shown::Thinking { heading, heading_since, .. } => {
-                Shown::Thinking { heading, heading_since, next_heading_at: None }
-            }
-            other => other,
+        *state = Steady::Settling {
+            session: session_owned,
+            shown: old_shown.without_next_heading(),
+            origin,
+            next: cand,
         };
-        *state = Steady::Settling { session: session_owned, shown, origin, next: cand };
         Effects { changed: false }
     }
 }
