@@ -1,7 +1,6 @@
 #[cfg(bundle_assets)]
 pub mod bundle;
 pub mod crash_notice;
-pub mod debug_log;
 pub mod deep_links;
 pub mod dirs;
 pub mod errors;

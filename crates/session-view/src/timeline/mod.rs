@@ -227,13 +227,11 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
     marks.set_header(sticky);
     stack = marks.stack(stack);
     if t.is_some() {
-        let (marks, keys, session_id) = (marks.clone(), specs.clone(), id.to_owned());
-        stack = stack.on_visible_rows(move |s: &mut S, shown| {
-            let range = shown.start.min(keys.len())..shown.end.min(keys.len());
-            let retried = retry_scrolled_markdown_images(s, &session_id, &marks, &keys, range.clone());
+        let (marks, keys) = (marks.clone(), specs.clone());
+        stack = stack.on_visible_rows(move |_: &mut S, shown| {
             marks.set_at_top(shown.start == 0);
-            marks.shown(range.filter_map(|i| keys.get(i).map(|r| r.key.as_str())));
-            retried
+            marks.shown((shown.start.min(keys.len())..shown.end.min(keys.len())).filter_map(|i| keys.get(i).map(|r| r.key.as_str())));
+            false
         });
     }
     let latest_copy = t.and_then(|t| parts::latest_copy_message(s, t));
@@ -586,59 +584,4 @@ fn prompt_dir(t: &Transcript, mi: usize) -> Option<rune::Direction> {
         Message::User { text, .. } => Some(rune::Direction::of(text)),
         _ => None,
     })?
-}
-
-fn retry_scrolled_markdown_images<S: TimelineHost>(
-    s: &mut S,
-    session_id: &str,
-    marks: &crate::recall::Marks,
-    keys: &Projection,
-    range: std::ops::Range<usize>,
-) -> bool {
-    if !s.media_store().markdown.has_retryable_images() || range.is_empty() {
-        return false;
-    }
-    let prev = marks.visible();
-    let entered: Vec<usize> = range
-        .filter(|&i| keys.get(i).is_some_and(|r| !prev.iter().any(|k| k == &r.key)))
-        .collect();
-    if entered.is_empty() {
-        return false;
-    }
-    let mut srcs = Vec::new();
-    let script_diffs = s.full_codemode(session_id);
-    s.with_transcript(session_id, |t| {
-        for i in entered {
-            let Some(row) = keys.get(i) else { continue };
-            match &row.content {
-                RowContent::TurnText { message, part, .. } => {
-                    if let Some(opencode_kit::model::Message::Assistant(a)) = t.messages.get(*message)
-                        && let Some(opencode_kit::model::Part::Text { text: body }) = a.parts.get(*part)
-                    {
-                        crate::images::markdown::collect_image_srcs(body, &mut srcs);
-                    }
-                }
-                RowContent::Turn { start, end, group: Some(at), .. } => {
-                    let (end, _) = keys.turn_bounds(*start, *end, false);
-                    if let Some(slice) = t.messages.get(*start..end.min(t.messages.len())) {
-                        for loc in at.iter() {
-                            if let Some(crate::turns::Step::Text { body }) = loc.step(slice, script_diffs) {
-                                crate::images::markdown::collect_image_srcs(body, &mut srcs);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    });
-    if srcs.is_empty() {
-        return false;
-    }
-    let directory = s.session_directory(session_id).map(str::to_owned);
-    let retried = s.media_store().markdown.retry_on_scroll(directory.as_deref(), &srcs);
-    if retried {
-        let _ = s.media_store_mut();
-    }
-    retried
 }

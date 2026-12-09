@@ -232,7 +232,6 @@ impl MediaStore {
             self.slot.residency.set(r);
             self.markdown.set_residency(r);
             self.viewing = None;
-            self.markdown.clear_lightbox();
             self.trim_parked();
         }
     }
@@ -361,7 +360,6 @@ impl MediaStore {
     /// Closes any open lightbox on tab switch/close and enforces active budgets.
     pub fn on_tab_switch(&mut self) {
         self.viewing = None;
-        self.markdown.clear_lightbox();
         self.trim_active();
     }
 
@@ -604,21 +602,13 @@ pub fn md_media<S: TimelineHost>(s: &S) -> markdown::MdMedia {
         directory: s.active_session_id().and_then(|id| s.session_directory(id)).map(std::rc::Rc::from),
         viewing: store.viewing.as_ref().map(|v| v.id.clone()),
         flight: viewer::flight(s),
+        column_w: crate::genui::width(s),
         message: None,
         scope: None,
     }
 }
 
 pub use markdown::markdown_pictures;
-
-/// Retries failed or backing-off Markdown images in `s`'s active store when the window refocuses.
-pub fn on_window_focus<S: TimelineHost>(s: &mut S) -> bool {
-    let retried = s.media_store().markdown.on_window_focus();
-    if retried {
-        let _ = s.media_store_mut();
-    }
-    retried
-}
 
 /// Whether `gallery` shows anything for `files`, without loading them.
 pub fn shows(files: &[Attachment]) -> bool {

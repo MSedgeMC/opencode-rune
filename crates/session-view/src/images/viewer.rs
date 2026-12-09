@@ -226,6 +226,53 @@ pub fn view_image<S: TimelineHost>(s: &mut S, key: &str, files: &[Attachment], i
     true
 }
 
+fn markdown_viewing<S: TimelineHost>(
+    s: &S,
+    id: &str,
+    name: &str,
+    directory: Option<&str>,
+    src: &str,
+    fallback: Option<Image>,
+    strip: Option<GalleryStrip>,
+) -> Option<Viewing> {
+    let md = &s.media_store().markdown;
+    if !md.is_loadable(directory, src) {
+        return None;
+    }
+    let fallback = fallback.or_else(|| md.image(directory, src));
+    let load = md.open_full_load(directory, src);
+    let natural = md.natural_size(directory, src);
+    Some(Viewing {
+        id: id.to_owned(),
+        name: if name.is_empty() {
+            opencode_i18n::t!("ui.imagePreview.alt").to_owned()
+        } else {
+            name.to_owned()
+        },
+        resolution: Resolution::from_load(load, fallback),
+        natural,
+        dragged: Dragged::Markdown { directory: directory.map(str::to_owned), src: src.to_owned() },
+        strip,
+    })
+}
+
+pub(super) fn open_markdown_image<S: TimelineHost>(
+    s: &mut S,
+    id: &str,
+    name: &str,
+    directory: Option<&str>,
+    src: &str,
+    fallback: Option<Image>,
+    tx: &mut Tx,
+) -> bool {
+    let strip = reply_strip(s, id);
+    let Some(v) = markdown_viewing(s, id, name, directory, src, fallback, strip) else {
+        return false;
+    };
+    open(s, v, tx);
+    true
+}
+
 /// Opens the viewer on a reply's Markdown image independently of whether its inline thumbnail
 /// loaded or failed.
 pub fn view_markdown_image<S: TimelineHost>(
@@ -236,31 +283,7 @@ pub fn view_markdown_image<S: TimelineHost>(
     src: &str,
     tx: &mut Tx,
 ) -> bool {
-    if !s.media_store().markdown.is_loadable(directory, src) {
-        return false;
-    }
-    let strip = reply_strip(s, id);
-    let md = &s.media_store().markdown;
-    let fallback = md.image(directory, src);
-    let load = md.open_full_load(directory, src);
-    let natural = md.natural_size(directory, src);
-    open(
-        s,
-        Viewing {
-            id: id.to_owned(),
-            name: if name.is_empty() {
-                opencode_i18n::t!("ui.imagePreview.alt").to_owned()
-            } else {
-                name.to_owned()
-            },
-            resolution: Resolution::from_load(load, fallback),
-            natural,
-            dragged: Dragged::Markdown { directory: directory.map(str::to_owned), src: src.to_owned() },
-            strip,
-        },
-        tx,
-    );
-    true
+    open_markdown_image(s, id, name, directory, src, None, tx)
 }
 
 /// Collects all previewable images (markdown images and tool-result galleries) in the agent reply
@@ -437,21 +460,7 @@ fn viewing<S: TimelineHost>(s: &S, strip: GalleryStrip) -> Option<Viewing> {
             })
         }
         GalleryItem::Markdown { id, name, directory, src } => {
-            let md = &s.media_store().markdown;
-            if !md.is_loadable(directory.as_deref(), &src) {
-                return None;
-            }
-            let fallback = md.image(directory.as_deref(), &src);
-            let load = md.open_full_load(directory.as_deref(), &src);
-            let natural = md.natural_size(directory.as_deref(), &src);
-            Some(Viewing {
-                id,
-                name,
-                resolution: Resolution::from_load(load, fallback),
-                natural,
-                dragged: Dragged::Markdown { directory, src },
-                strip: Some(strip),
-            })
+            markdown_viewing(s, &id, &name, directory.as_deref(), &src, None, Some(strip))
         }
     }
 }
@@ -555,9 +564,7 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn close<S: TimelineHost>(s: &mut S, tx: &mut Tx) {
-    let store = s.media_store_mut();
-    store.viewing = None;
-    store.markdown.clear_lightbox();
+    s.media_store_mut().viewing = None;
     if !s.reduced_motion() {
         tx.animated();
     }

@@ -191,12 +191,6 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
             if focused {
                 crate::launch::network_available(s, tx);
                 if was_blurred {
-                    let _ = session_view::images::on_window_focus(s);
-                    for key in s.checkout.keys() {
-                        let _ = crate::servers::runtime::with_server(s, &key, |s| {
-                            session_view::images::on_window_focus(s);
-                        });
-                    }
                     crate::type_to_compose::restore_focus_on_window_return(s, tx);
                 }
             }

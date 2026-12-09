@@ -1,7 +1,7 @@
 //! Storybook's `Timeline/Markdown image retry` story and `--scene markdown-image-retry`:
 //! an inline Markdown image (`https://images.example.test/prism-comparison.png`) whose first read
-//! fails (`503`), renders the quiet broken click-to-retry card inside the fixed 240 pt stage, and
-//! auto-recovers on the 1 s backoff retry with zero layout shift on surrounding prose.
+//! fails (`503`), holds a quiet broken click-to-retry card on the 240 pt fallback stage until
+//! headers are known, and auto-recovers at its natural 5:3 aspect ratio on the 1 s backoff retry.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -54,50 +54,12 @@ fn comparison_png() -> &'static [u8] {
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn fetch_from_test_server(base: &str) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-    use std::time::Duration;
-
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    let agent = AGENT.get_or_init(|| {
-        net_trust::agent_config()
-            .timeout_global(Some(Duration::from_secs(5)))
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .proxy(None)
-            .build()
-            .into()
-    });
-    let target = format!("{}/prism-comparison.png", base.trim_end_matches('/'));
-    let mut resp = agent.get(&target).call().map_err(|e| format!("GET {IMAGE_URL}: {e}"))?;
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(format!("GET {IMAGE_URL}: http status: {status}"));
-    }
-    let mut bytes = Vec::new();
-    resp.body_mut()
-        .as_reader()
-        .take(8 << 20)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("GET {IMAGE_URL}: {e}"))?;
-    Ok(bytes)
-}
-
 fn install_flaky_fetch(s: &App, calls: Arc<AtomicUsize>) {
-    #[cfg(not(target_arch = "wasm32"))]
-    let live_origin = std::env::var("OPENCODE_MD_IMAGE_TEST_SERVER")
-        .ok()
-        .filter(|v| v.starts_with("http://127.0.0.1:") || v.starts_with("http://[::1]:"));
     s.composer_ext.attach.store.markdown.set_fetch(
         Arc::new(|_: &str, _: &str| Err("not in the storybook".into())),
         Arc::new(move |url: &str| {
             if url != IMAGE_URL {
                 return Err(format!("GET {url}: offline in storybook"));
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(origin) = &live_origin {
-                return fetch_from_test_server(origin);
             }
             let n = calls.fetch_add(1, Ordering::AcqRel);
             if n == 0 {
@@ -114,7 +76,7 @@ fn setup(s: &mut App) {
     s.finish_stream();
     install_flaky_fetch(s, Arc::new(AtomicUsize::new(0)));
     let body = format!(
-        "Captured the inner hairline before and after snapping the inset radius:\n\n![{IMAGE_ALT}]({IMAGE_URL})\n\nThe paragraph below the stage stays anchored at the exact same vertical offset before and after the image arrives."
+        "Captured the inner hairline before and after snapping the inset radius:\n\n![{IMAGE_ALT}]({IMAGE_URL})\n\nUntil dimensions are known, loading and broken states share the 240 pt fallback stage; once decoded, the picture renders at its natural aspect ratio and caches its size across retries."
     );
     let reply = Assistant {
         id: MESSAGE_ID.into(),
