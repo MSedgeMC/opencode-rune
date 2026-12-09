@@ -406,10 +406,13 @@ fn read_turn_info<S: TimelineHost, R>(s: &S, session: &str, f: impl FnOnce(Optio
 }
 
 enum HandoffNext<'a> { Keep, Idle, Active(&'a str, &'a str, bool), Settling(&'a str, &'a str, f64), Settled(&'a str, &'a str) }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkingExit { None, Leave, Snap { snap_footer: bool } }
 
 struct SyncUpdate {
     active_sid: Option<String>,
     active_has_prose: bool,
+    working_exit: WorkingExit,
     handoff: Option<Handoff>,
     shown: Option<Option<(String, &'static str)>>,
     relabel: Option<Relabel>,
@@ -464,7 +467,13 @@ fn eval_sync<S: TimelineHost>(
         HandoffNext::Idle | HandoffNext::Settled(..) => true,
         HandoffNext::Active(..) | HandoffNext::Settling(..) => false,
     };
-    let fades_resting = w.fades.resting_at(anim_t);
+    let working_exit = active_sid
+        .filter(|sid| !active_live && !active_draining && next_idle_or_settled && w.fades.working.is_in_for(sid))
+        .map_or(WorkingExit::None, |sid| {
+            let at_end = s.ends().at_end(sid);
+            if !s.is_timeline_visible() || !at_end || s.reduced_motion() { WorkingExit::Snap { snap_footer: !at_end } } else { WorkingExit::Leave }
+        });
+    let fades_resting = w.fades.resting_at(anim_t) && !matches!(working_exit, WorkingExit::Leave);
     let next_activity = match (active_sid, live_activity) {
         (Some(sid), Some(act)) => Some((sid, act)),
         _ if next_idle_or_settled && fades_resting => None,
@@ -479,8 +488,15 @@ fn eval_sync<S: TimelineHost>(
     let same_since = w.last_since.as_ref().map(|(sid, t)| (sid.as_str(), *t)) == next_since;
     let words = raw;
     let same_words = w.shown.as_ref().map(|(a, x)| (a.as_str(), *x)) == words;
+    let reset_relabel = w.relabeled != Relabel::Steady
+        && match (&w.shown, words) {
+            (Some((a, _)), Some((b, _))) => a != b,
+            (None, Some(_)) => true,
+            (_, None) => fades_resting || !w.last_since.as_ref().is_some_and(|(id, _)| Some(id.as_str()) == active_sid),
+        };
     let is_live = |id: &str| if active_sid == Some(id) { active_live } else { s.is_session_live(id) };
-    let mut quiet = !steady_changed && same_words && same_activity && same_since && matches!(handoff_next, HandoffNext::Keep)
+    let mut quiet = !steady_changed && same_words && same_activity && same_since && !reset_relabel
+        && matches!(working_exit, WorkingExit::None) && matches!(handoff_next, HandoffNext::Keep)
         && !w.fades.due(anim_t) && pass_end(w).is_none_or(|end| anim_t + 1e-6 < end);
     if quiet && check_tracked {
         quiet = w.since.keys().all(|id| is_live(id));
@@ -488,10 +504,15 @@ fn eval_sync<S: TimelineHost>(
     }
     if quiet { return None; }
     // New words on the same run: the pass under way carries on from where it was rather than
-    // the sweep starting afresh (`Relabel::Finishing`), so its light never jumps.
-    let relabel = match (&w.shown, words) {
-        (Some((a, old)), Some((b, new))) if a == b && old != &new => Some(relabeled(s, w, b, old, new, anim_t)),
-        _ => None,
+    // the sweep starting afresh (`Relabel::Finishing`), so its light never jumps; reset stale
+    // finishing passes across tab switches, fresh runs from rest, and finished exit fades.
+    let relabel = if reset_relabel {
+        Some(Relabel::Steady)
+    } else {
+        match (&w.shown, words) {
+            (Some((a, old)), Some((b, new))) if a == b && old != &new => Some(relabeled(s, w, b, old, new, anim_t)),
+            _ => None,
+        }
     };
     let handoff = match handoff_next {
         HandoffNext::Keep => None,
@@ -503,6 +524,7 @@ fn eval_sync<S: TimelineHost>(
     Some(SyncUpdate {
         active_sid: active_sid.map(str::to_owned),
         active_has_prose,
+        working_exit,
         handoff,
         shown: (!same_words).then(|| words.map(|(id, words)| (id.to_owned(), words))),
         relabel,
@@ -516,17 +538,17 @@ fn eval_sync<S: TimelineHost>(
 pub fn idle_tick<S: TimelineHost>(s: &S, tx: &mut rune::Tx) -> bool {
     let (clock, anim_t) = sample_clocks(s, tx);
     let w = s.working_state();
-    let active_live = s.active_session_id().is_some_and(|id| w.since.contains_key(id));
+    let active_sid = s.active_session_id();
+    let active_live = active_sid.is_some_and(|id| w.since.contains_key(id));
     let post_turn = !active_live
         && (!s.line_hold().is_empty()
             || matches!(w.handoff, Handoff::Active { .. } | Handoff::Settling { .. })
+            || active_sid.is_some_and(|id| w.fades.working.is_in_for(id))
+            || w.relabeled != Relabel::Steady
             || w.last_activity.is_some()
             || w.last_since.is_some());
     let steady_due = w.steady.borrow().due(Timing::of(s.knobs())).is_some_and(|until| clock + 1e-6 >= until);
-    let due = post_turn
-        || !w.fades.resting()
-        || steady_due
-        || pass_end(w).is_some_and(|end| anim_t + 1e-6 >= end);
+    let due = post_turn || !w.fades.resting() || steady_due || pass_end(w).is_some_and(|end| anim_t + 1e-6 >= end);
     if due { return false; }
     arm(s, clock, anim_t, tx);
     true
@@ -550,8 +572,9 @@ fn sync_with<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, check_tracked: bool)
     let sr: &S = s;
     let active_sid = sr.active_session_id();
     let active_live = active_sid.is_some_and(|id| sr.is_session_live(id));
-    let need_turn_info = active_sid.is_some()
-        && (active_live || !sr.line_hold().is_empty() || !matches!(sr.working_state().handoff, Handoff::Idle));
+    let need_turn_info = active_sid.is_some_and(|id| {
+        active_live || !sr.line_hold().is_empty() || !matches!(sr.working_state().handoff, Handoff::Idle) || sr.working_state().fades.working.is_in_for(id)
+    });
     let update = match active_sid.filter(|_| need_turn_info) {
         Some(sid) => read_turn_info(sr, sid, |info| eval_sync(sr, anim_t, active_sid, active_live, info, steady_changed, check_tracked)),
         None => eval_sync(sr, anim_t, active_sid, active_live, None, steady_changed, check_tracked),
@@ -573,16 +596,23 @@ fn sync_with<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, check_tracked: bool)
     let mut changed = active_changed;
     working.last_activity = update.next_activity;
     working.last_since = update.next_since;
+    let exited_tk = match (active_sid.as_deref(), update.working_exit) {
+        (Some(sid), WorkingExit::Leave) => working.fades.working.exit_in_for(sid, anim_t, false),
+        (Some(sid), WorkingExit::Snap { .. }) => working.fades.working.exit_in_for(sid, anim_t, true),
+        _ => None,
+    };
     // Advance fades in background when a turn settles while scrolled offscreen so scrolling back
     // never replays a stale Working -> Copy transition.
-    if handoff_changed
-        && let Handoff::Settled { ref session, ref run_key } = working.handoff
-        && !s.ends().at_end(session)
-    {
-        let tk = format!("{session}\u{0}{run_key}");
-        working.fades.working.show(&tk, false, anim_t, true);
-        working.fades.footer.show(&tk, update.active_has_prose, anim_t, true);
+    let snap_offscreen_footer = matches!(update.working_exit, WorkingExit::Snap { snap_footer: true })
+        || (handoff_changed && matches!(&working.handoff, Handoff::Settled { session, .. } if !s.ends().at_end(session)));
+    if snap_offscreen_footer {
+        let settled_tk = match &working.handoff { Handoff::Settled { session, run_key } => Some(format!("{session}\u{0}{run_key}")), _ => None };
+        if let Some(tk) = exited_tk.as_deref().map(str::to_owned).or(settled_tk) {
+            if exited_tk.is_none() { working.fades.working.show(&tk, false, anim_t, true); }
+            working.fades.footer.show(&tk, update.active_has_prose, anim_t, true);
+        }
     }
+    if exited_tk.is_some() || snap_offscreen_footer { active_changed = true; changed = true; }
     if let Some(next) = update.relabel {
         active_changed |= working.relabeled != next;
         working.relabeled = next;
@@ -603,14 +633,8 @@ fn sync_with<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, check_tracked: bool)
         // The new words' passes run from the end of the one they interrupted, where the
         // band is out of sight: a row that mounts again picks up the same rhythm.
         if let Some(id) = active_sid.as_deref().filter(|_| end.is_finite()) {
-            if let Some(slot) = working.since.get_mut(id) {
-                *slot = end;
-            }
-            if let Some((ls_id, ls_t)) = &mut working.last_since
-                && ls_id == id
-            {
-                *ls_t = end;
-            }
+            if let Some(slot) = working.since.get_mut(id) { *slot = end; }
+            if let Some((ls_id, ls_t)) = &mut working.last_since && ls_id == id { *ls_t = end; }
         }
         working.relabeled = Relabel::Steady;
         active_changed = true;

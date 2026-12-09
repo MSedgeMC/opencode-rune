@@ -178,10 +178,13 @@ struct Effects {
     changed: bool,
 }
 
+fn key_session(key: &str) -> &str {
+    key.split('\u{0}').next().unwrap_or("")
+}
+
 fn same_session(a: &str, b: &str) -> bool {
-    let sa = a.split('\u{0}').next().unwrap_or("");
-    let sb = b.split('\u{0}').next().unwrap_or("");
-    !sa.is_empty() && sa == sb
+    let sa = key_session(a);
+    !sa.is_empty() && sa == key_session(b)
 }
 
 fn step(state: &mut State, event: Event) -> Effects {
@@ -247,7 +250,24 @@ impl Fade {
         s.key == key && s.phase != Phase::Out
     }
 
+    pub(super) fn is_in_for(&self, session: &str) -> bool {
+        let s = self.state.borrow();
+        s.phase == Phase::In && !session.is_empty() && key_session(&s.key) == session
+    }
 
+    /// Drives an active `Phase::In` fade for `session` into `Phase::Leaving` (or snaps to
+    /// `Phase::Out` when `snap` is true), returning the lane key that exited.
+    pub(super) fn exit_in_for(&self, session: &str, now: f64, snap: bool) -> Option<String> {
+        let key = {
+            let s = self.state.borrow();
+            if s.phase != Phase::In || session.is_empty() || key_session(&s.key) != session {
+                return None;
+            }
+            s.key.clone()
+        };
+        self.show(&key, false, now, snap);
+        Some(key)
+    }
 
     pub fn binding(&self) -> rune::live::Binding<f32> {
         self.opacity.smooth_with(Curve::tween(FADE_IN, Easing::EASE_OUT)).rest_with(Curve::tween(FADE_OUT, Easing::EXIT))
