@@ -19,20 +19,19 @@ use std::collections::HashMap;
 
 mod fade;
 mod heading;
+mod sheen;
 mod steady;
 pub use fade::{Fade, Fades};
-pub(crate) use steady::{Steady, Timing};
 pub use heading::{STAGGER as HEADING_STAGGER, heading_row, heading_row_edge, heading_row_with, reasoning_heading};
+pub use sheen::{Band, Run, band, colors, shimmer, width};
+use sheen::{label_str, relabel_band};
+pub(crate) use steady::{Steady, Timing};
 
-use rune::{Color, Easing, El, LoopSpec, TextStyle, el, text};
+use rune::El;
 
 use crate::TimelineHost;
-use crate::run_state::{LiveActivity, SessionRunState};
-use crate::knobs::{
-    WORKING_BAND, WORKING_DIRECTION, WORKING_INTENSITY, WORKING_PACE, WORKING_PAUSE, WORKING_PERIOD, WORKING_SOFTNESS, WORKING_SPEED, WORKING_UNIT,
-    secs,
-};
 use crate::palette::Pal;
+use crate::run_state::{LiveActivity, SessionRunState};
 use crate::style::{UI, UI_MED};
 
 /// Explicit turn-end handoff state machine synchronizing `Working -> Copy` with the streaming
@@ -103,14 +102,11 @@ struct TurnInfoCache {
 /// The sweep across a change of the label's words (Kit's design: Desktop's `TextShimmer` starts
 /// a new text's sweep afresh, `text-shimmer/machine.ts` has no such phase).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum Relabel {
+pub(super) enum Relabel {
     #[default]
     Steady,
-    /// The words changed from `old` at `at` on the app clock: the sweep's pass then under way
-    /// carries on from where it was ([`finish_pass`]) until it ends. `band` is the rest of that
-    /// pass once the words changed again within it, set from where the band was then; `None`
-    /// finishes the pass `old` was in over whatever words show.
-    Finishing { old: &'static str, at: f64, band: Option<Band> },
+    /// Velocity-preserving pass finishing from `phase_at` (`at`) until `end` on the app clock.
+    Finishing { band: Band, phase_at: f32, at: f64, end: f64 },
 }
 
 /// What a working session waits on the user for.
@@ -126,11 +122,15 @@ pub enum Waiting {
 /// official's status line goes with its session's own run, and here a session whose subagents
 /// still run stays live under it (`TimelineHost::is_session_live`), where Working read as the
 /// model thinking while nothing in the session itself ran.
-pub fn status<S: TimelineHost>(s: &S, run: SessionRunState) -> &'static str {
-    match run.activity() {
+pub fn words_for<S: TimelineHost>(s: &S, activity: Option<LiveActivity>) -> &'static str {
+    match activity {
         Some(LiveActivity::Preparing(words)) => words,
-        activity => s.working_state().label.unwrap_or_else(|| activity.map_or(opencode_i18n::t!("session.timeline.status.working"), LiveActivity::words)),
+        other => s.working_state().label.unwrap_or_else(|| other.map_or(opencode_i18n::t!("session.timeline.status.working"), LiveActivity::words)),
     }
+}
+
+pub fn status<S: TimelineHost>(s: &S, run: SessionRunState) -> &'static str {
+    words_for(s, run.activity())
 }
 
 /// Whether the running turn ends in thoughts (`message-timeline.tsx:495-500` `liveThought`): the
@@ -250,9 +250,6 @@ impl Working {
     }
     /// Shows `label` from `now` on (app clock).
     pub fn relabel(&mut self, label: &'static str, now: f64) {
-        if self.relabeled == Relabel::Steady {
-            self.relabeled = Relabel::Finishing { old: self.label(), at: now, band: None };
-        }
         self.label = Some(label);
         self.poll_clock.set(now);
         self.transitions = self.transitions.wrapping_add(1);
@@ -347,12 +344,21 @@ fn eval_sync<S: TimelineHost>(
     let w = s.working_state();
     let active_draining = active_sid.zip(turn_info.and_then(|(_, r)| r)).is_some_and(|(id, mid)| s.line_hold().is_draining(id, mid));
     let active_has_prose = turn_info.is_some_and(|(_, r)| r.is_some());
+    let separate = s.timeline_detail().placement(crate::detail::Category::Thinking) == crate::detail::Placement::Separate;
     let active_run = active_sid.filter(|_| active_live).map(|id| (id, s.run_state(id)));
-    let raw = active_run.and_then(|(id, run)| {
-        let separate = s.timeline_detail().placement(crate::detail::Category::Thinking) == crate::detail::Placement::Separate;
-        // Where Thinking stands apart, `Block::Thought { live: true }` stands in for the status lane.
-        (!(separate && run.activity() == Some(LiveActivity::Thinking))).then(|| (id, status(s, run)))
-    });
+    let held_for_drain = active_sid
+        .filter(|_| !active_live && active_draining)
+        .and_then(|id| {
+            let act = w.last_activity.as_ref().and_then(|(s, a)| (s == id).then_some(*a))?;
+            let calm = if matches!(act, LiveActivity::WaitingUser(_)) { LiveActivity::Working } else { act };
+            (!(separate && calm == LiveActivity::Thinking)).then(|| (id, words_for(s, Some(calm))))
+        });
+    let raw = active_run
+        .and_then(|(id, run)| {
+            // Where Thinking stands apart, `Block::Thought { live: true }` stands in for the status lane.
+            (!(separate && run.activity() == Some(LiveActivity::Thinking))).then(|| (id, status(s, run)))
+        })
+        .or(held_for_drain);
     let handoff_next = match (&w.handoff, active_sid, turn_info) {
         (cur, Some(sid), Some((rk, r))) if active_live || active_draining => {
             if matches!(cur, Handoff::Active { session, run_key, saw_reply } if session == sid && run_key == rk && *saw_reply == r.is_some()) {
@@ -381,18 +387,24 @@ fn eval_sync<S: TimelineHost>(
     };
     let next_activity = match (active_sid, live_activity) {
         (Some(sid), Some(act)) => Some((sid, act)),
-        _ if next_idle_or_settled => None,
+        _ if next_idle_or_settled && w.fades.resting() => None,
         _ => w.last_activity.as_ref().map(|(sid, act)| (sid.as_str(), *act)),
     };
     let same_activity = w.last_activity.as_ref().map(|(sid, act)| (sid.as_str(), *act)) == next_activity;
     let words = raw;
     let same_words = w.shown.as_ref().map(|(a, x)| (a.as_str(), *x)) == words;
-    let is_live = |id: &str| if active_sid == Some(id) { active_live } else { s.is_session_live(id) };
+    let keep_since = |id: &str| {
+        if active_sid == Some(id) {
+            active_live || active_draining || !w.fades.resting() || matches!(w.handoff, Handoff::Settling { .. })
+        } else {
+            s.is_session_live(id)
+        }
+    };
     let mut quiet = !steady_changed && same_words && same_activity && matches!(handoff_next, HandoffNext::Keep)
-        && !w.fades.due(clock) && pass_end(s, w).is_none_or(|end| clock < end);
+        && !w.fades.due(clock) && pass_end(w).is_none_or(|end| clock < end);
     if quiet && check_tracked {
-        quiet = w.since.keys().all(|id| is_live(id));
-        if quiet { s.for_each_tracked_session(|id| if quiet { quiet = w.since.contains_key(id) || !is_live(id); }); }
+        quiet = w.since.keys().all(|id| keep_since(id));
+        if quiet { s.for_each_tracked_session(|id| if quiet { quiet = w.since.contains_key(id) || !keep_since(id); }); }
     }
     if quiet { return None; }
     // New words on the same run: the pass under way carries on from where it was rather than
@@ -428,7 +440,7 @@ pub fn idle_tick<S: TimelineHost>(s: &S, tx: &mut rune::Tx) -> bool {
     let due = steady_due
         || matches!(w.handoff, Handoff::Settling { deadline, .. } if clock >= deadline)
         || (!active_live && (!s.line_hold().is_empty() || matches!(w.handoff, Handoff::Active { .. })))
-        || w.fades.due(clock) || pass_end(s, w).is_some_and(|end| clock >= end);
+        || w.fades.due(clock) || pass_end(w).is_some_and(|end| clock >= end);
     if due { return false; }
     arm(s, clock, tx);
     true
@@ -472,7 +484,7 @@ fn sync_with<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, check_tracked: bool)
     if let Some(shown) = update.shown { working.shown = shown; }
     let next_activity = match (active_sid.as_deref(), update.live_activity) {
         (Some(sid), Some(act)) => Some((sid.to_owned(), act)),
-        _ if matches!(working.handoff, Handoff::Idle | Handoff::Settled { .. }) => None,
+        _ if matches!(working.handoff, Handoff::Idle | Handoff::Settled { .. }) && working.fades.resting() => None,
         _ => working.last_activity.clone(),
     };
     let activity_changed = working.last_activity != next_activity;
@@ -495,18 +507,25 @@ fn sync_with<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, check_tracked: bool)
     }
     let prev_active_since = active_sid.as_deref().and_then(|id| working.since.get(id).copied());
     if check_tracked {
+        let active_fading = !working.fades.resting() || !s.line_hold().is_empty() || matches!(working.handoff, Handoff::Settling { .. });
         let runs = working.since.len();
-        working.since.retain(|id, _| if active_sid.as_deref() == Some(id.as_str()) { active_live } else { s.is_session_live(id) });
+        working.since.retain(|id, _| {
+            if active_sid.as_deref() == Some(id.as_str()) {
+                active_live || active_fading
+            } else {
+                s.is_session_live(id)
+            }
+        });
         changed |= working.since.len() != runs;
         s.for_each_tracked_session(|id| {
             let live = if active_sid.as_deref() == Some(id) { active_live } else { s.is_session_live(id) };
             if !working.since.contains_key(id) && live { working.since.insert(id.to_owned(), clock); changed = true; }
         });
     }
-    if pass_end(s, &working).is_some_and(|end| clock >= end) {
+    if let Some(end) = pass_end(&working).filter(|&end| clock >= end) {
         // The new words' passes run from the end of the one they interrupted, where the
         // band is out of sight: a row that mounts again picks up the same rhythm.
-        if let (Some(id), Some(end)) = (s.active_session_id(), pass_end(s, &working).filter(|end| end.is_finite())) {
+        if let Some(id) = s.active_session_id().filter(|_| end.is_finite()) {
             working.since.insert(id.to_owned(), end);
         }
         working.relabeled = Relabel::Steady;
@@ -537,47 +556,36 @@ fn step_steady<S: TimelineHost>(s: &S, clock: f64) -> bool {
     let separate = detail.placement(crate::detail::Category::Thinking) == crate::detail::Placement::Separate;
     let holds = seen.is_some_and(|(id, a)| s.working_state().steady.borrow().holds_thinking(id, a, separate));
     let thought_folded = holds && seen.is_some_and(|(id, _)| crate::run_state::thought_folded_in_group(s, id, &detail));
+    let subagents_awaited = seen.is_some_and(|(id, _)| s.subagents_awaited(id) > 0);
     // The heading only shows where thoughts group into the status line (`tail::turn_tail`).
     let heading = seen.filter(|(_, a)| *a == LiveActivity::Thinking).and_then(|(id, _)| {
         s.with_transcript(id, |t| crate::timeline::tail::grouped_live_thoughts(s, t, true, true, &detail).and_then(|lt| lt.heading)).flatten()
     });
     steady::step(
         &mut s.working_state().steady.borrow_mut(),
-        steady::Event::Seen { active: seen, heading, now: clock, timing: Timing::of(s.knobs()), separate, thought_folded },
+        steady::Event::Seen {
+            active: seen,
+            heading,
+            now: clock,
+            timing: Timing::of(s.knobs()),
+            separate,
+            thought_folded,
+            subagents_awaited,
+        },
     )
     .changed
 }
 
-/// When the pass a new label interrupted ends, on the app clock, while one is finishing:
-/// at once (`NEG_INFINITY`) when the active session has no run to count it from.
-fn pass_end<S: TimelineHost>(s: &S, w: &Working) -> Option<f64> {
-    let Relabel::Finishing { old, at, .. } = w.relabeled else { return None };
-    let Some(since) = s.active_session_id().and_then(|id| w.since.get(id).copied()) else { return Some(f64::NEG_INFINITY) };
-    let period = band_of(s, old).period;
-    Some(since + (((at - since) / period).floor() + 1.0) * period)
+fn pass_end(w: &Working) -> Option<f64> {
+    match w.relabeled {
+        Relabel::Finishing { end, .. } => Some(end),
+        Relabel::Steady => None,
+    }
 }
 
-/// The sweep after the active `session`'s words change from `old` to `new` at `clock`. A
-/// steady sweep starts finishing its pass over the new words. One already finishing (the words
-/// changed twice in a pass, as Working between two shell calls does) carries on from where its
-/// band is now, so a wider label never throws it sideways.
 fn relabeled<S: TimelineHost>(s: &S, w: &Working, session: &str, old: &'static str, new: &str, clock: f64) -> Relabel {
-    let Relabel::Finishing { old: first, at, band } = w.relabeled else { return Relabel::Finishing { old, at: clock, band: None } };
-    let Some(since) = w.since.get(session).copied() else { return w.relabeled };
-    let was = band_of(s, first);
-    let now = finishing(was, band, width(old), since, at);
-    Relabel::Finishing { old: first, at, band: Some(finish_pass(now, width(new), pass_phase(clock, since, was.period))) }
-}
-
-/// The rest of the pass `was` was on when its words changed `at`, over words `w` wide (or the
-/// `band` a later change set it to).
-fn finishing(was: Band, band: Option<Band>, w: f32, since: f64, at: f64) -> Band {
-    band.unwrap_or_else(|| finish_pass(was, w, pass_phase(at, since, was.period)))
-}
-
-/// How far through its pass a sweep counted from `since` is at `t`, from 0 to 1.
-fn pass_phase(t: f64, since: f64, period: f64) -> f32 {
-    ((t - since) / period).rem_euclid(1.0) as f32
+    let Some(since) = w.since.get(session).copied() else { return Relabel::Steady };
+    relabel_band(s, w.relabeled, since, old, new, clock)
 }
 
 /// Asks `tx` to wake when the next fade finishes leaving, the finishing pass ends, or the status
@@ -589,7 +597,7 @@ fn arm<S: TimelineHost>(s: &S, clock: f64, tx: &mut rune::Tx) {
         Handoff::Settling { deadline, .. } => Some(deadline),
         _ => None,
     };
-    let due = [w.fades.leaving_until(), pass_end(s, w), steady, settle].into_iter().flatten().fold(f64::INFINITY, f64::min);
+    let due = [w.fades.leaving_until(), pass_end(w), steady, settle].into_iter().flatten().fold(f64::INFINITY, f64::min);
     if due.is_finite() {
         let wait = (due - clock).max(0.0);
         if let Some(armed) = w.wake_due.get()
@@ -619,6 +627,7 @@ pub fn row<S: TimelineHost>(s: &S, p: &Pal, session: &str, live: bool, words: &'
     // Only the live face sweeps: it keeps one node across new words, so the light carries on
     // over them. A face rolling out is a fresh node whose loops would only wait unseen.
     opencode_ui::drum::Drum::new(format!("status/{key}"), words, font, p.muted)
+        .pad_y((H - LINE) / 2.0)
         .reduced(s.reduced_motion())
         .face(&|w, is_live| label_str(s, p, session, live, is_live, w))
         .build()
@@ -646,145 +655,4 @@ pub const COPY: f32 = 20.0;
 pub const COPY_GLYPH: f32 = 14.0;
 pub const COPY_AT: (f32, f32) = (-2.0, 8.0);
 
-/// A label's width at the row's 13 px Inter.
-pub fn width(label: &str) -> f32 {
-    rune::text::measure(label, &[], UI, None).0
-}
 
-/// The label in its ink (Working's weak ink while `on`), with the sweep over it when `sweep`
-/// too, unless motion is reduced.
-fn label_str<S: TimelineHost>(s: &S, p: &Pal, session: &str, on: bool, sweep: bool, words: &str) -> El {
-    let (weak, strong) = colors(p);
-    let reduced_active = on && sweep && s.reduced_motion();
-    let (font, ink) = if reduced_active { (UI_MED, strong) } else if on { (UI, weak) } else { (UI, p.muted) };
-    let base = rune::row().key("label").w_full().h(LINE).child(text(words.to_owned()).key("a").font(font).color(ink));
-    if !on || !sweep || words.is_empty() || s.reduced_motion() {
-        return base;
-    }
-    let clock = s.working_state().poll_clock();
-    let run = Run { since: s.working_state().since.get(session).copied().unwrap_or(clock), now: clock };
-    let lit = weak.mix(strong, s.knobs().get(&WORKING_INTENSITY));
-    let w = width(words);
-    let mut b = band_of(s, words);
-    // The sweep's finishing pass is the active session's (`sync`): another session drawn
-    // beside it keeps its own rhythm. The pass carries on over the words the slot shows now,
-    // never the words it showed before.
-    let relabeled = if s.active_session_id() == Some(session) { s.working_state().relabeled } else { Relabel::Steady };
-    if let Relabel::Finishing { old, at, band } = relabeled {
-        let was = band_of(s, old);
-        if ((clock - run.since) / was.period).floor() == ((at - run.since) / was.period).floor() {
-            b = finishing(was, band, w, run.since, at);
-        }
-    }
-    base.child(sheen(run, words, UI, lit, b))
-}
-
-/// Another running label in the Working label's light (Desktop's `TextShimmer`, as a running
-/// tool's title has it). Its sweep starts as it mounts, as a CSS animation does: the first pass
-/// comes in from the left at once rather than waiting out of sight for a shared rhythm. Still
-/// in its weak ink when motion is reduced (Rune holds an endless slide at its midpoint, which
-/// would park the light mid-word).
-pub fn shimmer<S: TimelineHost>(s: &S, p: &Pal, words: &str, font: TextStyle) -> El {
-    let (weak, strong) = colors(p);
-    if s.reduced_motion() {
-        let active_font = if font == UI { UI_MED } else { font };
-        return rune::row().child(text(words.to_owned()).key("label").font(active_font).color(strong));
-    }
-    let base = text(words.to_owned()).key("label").font(font).color(weak);
-    let lit = weak.mix(strong, s.knobs().get(&WORKING_INTENSITY));
-    let w = rune::text::measure(words, &[], font, None).0;
-    sweep(Run { since: 0.0, now: 0.0 }, words, font, base, lit, band(s, w))
-}
-
-/// Where a run is: when it started and the app clock now.
-#[derive(Clone, Copy)]
-pub struct Run {
-    pub since: f64,
-    pub now: f64,
-}
-
-impl Run {
-    /// The delay that starts a loop mounting now in step with the run. A loop that mounts
-    /// mid-pass waits for the next.
-    pub fn delay(self, period: f64) -> f64 {
-        let d = (-(self.now - self.since) / period).rem_euclid(1.0) * period;
-        if d > period - 1e-6 { 0.0 } else { d }
-    }
-}
-
-/// A sweep: a band `width` wide whose left edge goes from `x0` to `x1` once a `period`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Band {
-    pub width: f32,
-    /// The soft part of each edge.
-    pub soft: f32,
-    pub x0: f32,
-    pub x1: f32,
-    pub period: f64,
-}
-
-/// The sweep over a label `w` wide. The band leaves the label entirely before it comes round;
-/// a pause is more travel past the end, out of sight.
-pub fn band<S: TimelineHost>(s: &S, w: f32) -> Band {
-    band_for(s, w, s.knobs().get(&WORKING_SPEED))
-}
-
-/// The status line's sweep over `words`: "Waiting for shell" runs faster than the knob's speed.
-/// Every reading of a label's rhythm (the sweep drawn, the pass a new label finishes, when that
-/// pass ends) goes through here, so they agree.
-fn band_of<S: TimelineHost>(s: &S, words: &str) -> Band {
-    let waiting = words == opencode_i18n::t!("session.timeline.status.waitingShell");
-    band_for(s, width(words), if waiting { WAITING_SPEED } else { s.knobs().get(&WORKING_SPEED) })
-}
-
-/// "Waiting for shell"'s sweep speed, in points a second.
-const WAITING_SPEED: f32 = 190.0;
-/// Nominal sample rate for the text shimmer sweep (matches Soft Radar and `AnimRate::DEFAULT_ICON_FPS`).
-const SHEEN_FPS: f32 = rune::AnimRate::DEFAULT_ICON_FPS;
-
-fn band_for<S: TimelineHost>(s: &S, w: f32, speed: f32) -> Band {
-    let k = s.knobs();
-    let width = (if k.get(&WORKING_UNIT) > 0.5 { w * k.get(&WORKING_BAND) / 100.0 } else { k.get(&WORKING_BAND) }).max(4.0);
-    let span = w + width;
-    let pass = if k.get(&WORKING_PACE) > 0.5 { f64::from(span / speed.max(20.0)) } else { secs(k, &WORKING_PERIOD) };
-    let period = pass + secs(k, &WORKING_PAUSE);
-    let soft = k.get(&WORKING_SOFTNESS) * width / 2.0;
-    let x0 = -width;
-    let x1 = x0 + span * (period / pass) as f32;
-    let (x0, x1) = if k.get(&WORKING_DIRECTION) > 0.5 { (w - x0 - width, w - x1 - width) } else { (x0, x1) };
-    Band { width, soft, x0, x1, period }
-}
-
-/// The rest of a pass a new label `w` wide interrupted `at` of the way through: the band
-/// carries on from where it was, at its old size, speed and period. Only if that wouldn't
-/// clear the new words before the pass ends does it speed up, just enough to: it never jumps,
-/// and the next pass is the new label's, in the run's rhythm.
-fn finish_pass(was: Band, w: f32, at: f32) -> Band {
-    let here = was.x0 + at * (was.x1 - was.x0);
-    let speed = was.x1 - was.x0;
-    let left = (1.0 - at).max(1e-3);
-    let slope = if speed >= 0.0 { speed.max((w - here) / left) } else { speed.min((-was.width - here) / left) };
-    Band { x0: here - at * slope, x1: here + (1.0 - at) * slope, ..was }
-}
-
-/// A soft-edged window of the lit `words` sliding over the weak label: the window travels, and
-/// the lit copy inside it slides back so it stays on the label.
-fn sweep(run: Run, words: &str, font: TextStyle, base: El, lit: Color, b: Band) -> El {
-    rune::row().child(base).child(sheen(run, words, font, lit, b))
-}
-
-/// The sweep's window over a label laid out at its parent's start.
-fn sheen(run: Run, words: &str, font: TextStyle, lit: Color, b: Band) -> El {
-    let w = b.width;
-    let delay = run.delay(b.period);
-    let spec = |a: f32, c: f32| LoopSpec { delay, ..LoopSpec::slide(b.period, [a, 0.0], [c, 0.0]).easing(Easing::LINEAR).fps(SHEEN_FPS) };
-    let copy = el().key("lit").absolute(0.0, 0.0).w(w).h_full().looping(spec(-b.x0 / w, -b.x1 / w))
-        .child(text(words.to_owned()).font(font).color(lit).absolute(0.0, 0.0));
-    el().key("sheen").absolute(0.0, 0.0).w(w).h_full().clip_fade_x(b.soft).looping(spec(b.x0 / w, b.x1 / w)).child(copy)
-}
-
-/// Semantic resting and peak shimmer inks (`p.muted` sweeping to `p.text`), passing WCAG AA in
-/// both light and dark mode across every theme.
-pub fn colors(p: &Pal) -> (Color, Color) {
-    (p.muted, p.text)
-}

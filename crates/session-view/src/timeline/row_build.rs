@@ -95,7 +95,12 @@ impl RowSpec {
             .unwrap_or_default();
         let (md_el, max_w, pl) = super::markdown_view_top(s, p, &self.key, body, reveal, streaming, Some(message), prompt, body_scan, &media_skip);
         let md_el = if trim_bottom > 0.0 { md_el.mb(-trim_bottom) } else { md_el };
-        let row = self.wrap_at(s, max_w, pl, col().w_full().pt(pt).child(md_el));
+        let first_line = self.streaming
+            && body.len() <= 200
+            && !body.trim_end().contains('\n')
+            && rune::text::measure(body.trim(), &[], crate::style::md_font(true), None).0
+                <= (max_w - pl - 24.0).max(80.0);
+        let row = self.wrap_text_at(s, max_w, pl, first_line, col().w_full().pt(pt).child(md_el));
         match reply_hover(t, mi, part, live, footer) {
             Some(group) => row.hover_group_shared(group).hover_motion(crate::style::INSTANT, crate::style::INSTANT),
             None => row,
@@ -523,7 +528,12 @@ impl RowSpec {
                     let compacting = super::tail::live_compaction(t, s.session_revert(session));
                     let fades_mask = super::tail::sync_fades(s, session, tk, tail_state, &detail, compacting, shown, interrupted, has_text);
                     let footer_vis = fades_mask.is_some_and(|m| m[2]);
-                    let words = crate::working::status(s, run_st);
+                    let words = match tail_state {
+                        TurnTailState::Live(act) => crate::working::words_for(s, Some(act)),
+                        TurnTailState::Completed | TurnTailState::Interrupted => {
+                            crate::working::words_for(s, s.working_state().settling_activity(session))
+                        }
+                    };
                     let is_thinking = matches!(tail_state, TurnTailState::Live(LiveActivity::Thinking));
                     let live_thought_ver = (is_thinking
                         && detail.placement(Category::Thinking) == crate::detail::Placement::Grouped)

@@ -193,7 +193,8 @@ pub(super) fn live_compaction(t: &Transcript, revert: Option<&str>) -> bool {
 }
 
 /// Resolves `TurnTailState` across server state, Adaptive Drip drain, and `Handoff::Settling`
-/// without letting `settling && !raw_busy` pull an already-aborted or stopped turn back into `Live`.
+/// without spinning the status drum to fallback `Working` mid-drip once `run` goes `Idle` or
+/// letting `settling && !raw_busy` pull an already-aborted or stopped turn back into `Live`.
 pub(super) fn tail_state<S: TimelineHost>(
     s: &S,
     session: &str,
@@ -202,9 +203,16 @@ pub(super) fn tail_state<S: TimelineHost>(
     settling: bool,
     anchor_msg: &Message,
 ) -> TurnTailState {
+    if !raw_busy && settling && (crate::run_state::aborted(anchor_msg) || run.stopped()) {
+        return TurnTailState::Interrupted;
+    }
     match TurnTailState::of(run, raw_busy || settling, anchor_msg) {
-        TurnTailState::Live(_) if settling && !raw_busy => {
-            TurnTailState::Live(s.working_state().settling_activity(session).unwrap_or(LiveActivity::Working))
+        TurnTailState::Live(_) if !run.is_running() => {
+            let held = match s.working_state().settling_activity(session) {
+                Some(LiveActivity::WaitingUser(_)) | None => LiveActivity::Working,
+                Some(act) => act,
+            };
+            TurnTailState::Live(held)
         }
         state => state,
     }
@@ -282,10 +290,12 @@ pub(super) fn thought_heading<S: TimelineHost>(
     if thought_open {
         return None;
     }
-    if let Some(h) = live_thought.and_then(|lt| lt.heading.as_deref()) {
-        return Some(h.to_owned());
+    if s.active_session_id() == Some(session)
+        && let Some(held) = s.working_state().steady.borrow().thinking_heading(session)
+    {
+        return held.map(str::to_owned);
     }
-    s.working_state().steady.borrow().heading(session).map(str::to_owned)
+    live_thought.and_then(|lt| lt.heading.clone())
 }
 
 /// The run's turn's tail (`StatusLane`): the status line while it runs (`busy`; Working, or what
@@ -323,7 +333,12 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
     let is_thinking = matches!(tail_state, TurnTailState::Live(LiveActivity::Thinking));
     let compacting = live_compaction(t, revert);
     let working = working_shown(tail_state, &detail, compacting);
-    let words = crate::working::status(s, run);
+    let words = match tail_state {
+        TurnTailState::Live(act) => crate::working::words_for(s, Some(act)),
+        TurnTailState::Completed | TurnTailState::Interrupted => {
+            crate::working::words_for(s, s.working_state().settling_activity(session))
+        }
+    };
     let retry = match tail_state {
         TurnTailState::Live(LiveActivity::Retrying) => crate::run_state::open_retry(t, revert).map(|r| retry_note(s, p, r)),
         _ => None,
@@ -376,7 +391,7 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
     // The turn the prompt in flight opens (`tail-{turn}` names its prompt): its lane waits for
     // the bubble to land. A steer flying to `Pending` under a running turn leaves that turn be.
     let landing = fades.is_some_and(|f| row_key.strip_prefix("tail-").is_some_and(|turn| f.launched(turn)));
-    let (status_el, working_drawn) = status_row(s, p, session, &tk, words, thought_heading, thought_toggle, tail_fold, working, delay_working_in, hint_lane, landing, fades, retry);
+    let (status_el, working_drawn) = status_row(s, p, session, &tk, words, thought_heading, thought_toggle, tail_fold, live, working, delay_working_in, hint_lane, landing, fades, retry);
     // Once the reply has words the turn seals into its settled lane, which lays out taller (the
     // gap under Copy) than this one; riding that row's growing bottom would lift the retiring
     // line 9 pt onto Copy's slot. It keeps its own place instead: never above its layout, still
@@ -620,14 +635,15 @@ fn retry_note<S: TimelineHost>(s: &S, p: &Pal, r: &Retry) -> El {
 /// once the run ends. A retry's countdown (`retry`) stands where the hint would. The lane of
 /// the turn a launched prompt opens (`landing`) waits, unseen, until that prompt's bubble lands.
 #[allow(clippy::too_many_arguments)]
-fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, words: &'static str, thought_heading: Option<(String, String)>, thought_toggle: Option<ThoughtToggle>, tail_fold: TailFold, working: bool, delay_in: bool, hint_lane: bool, landing: bool, fades: Option<&crate::working::Fades>, retry: Option<El>) -> (El, bool) {
+fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, words: &'static str, thought_heading: Option<(String, String)>, thought_toggle: Option<ThoughtToggle>, tail_fold: TailFold, live: bool, working: bool, delay_in: bool, hint_lane: bool, landing: bool, fades: Option<&crate::working::Fades>, retry: Option<El>) -> (El, bool) {
     use crate::working::{H, LANE, ROW_TOP};
     let reduced = s.reduced_motion();
     let drawn = match fades {
         Some(f) => f.working.show_fresh_in(turn_key, working, s.working_state().poll_clock(), reduced),
         None => working,
     };
-    let word_el = crate::working::row(s, p, session, drawn, words, fades.map(|_| turn_key)).key("working");
+    let shown_words = if live && !drawn { "" } else { words };
+    let word_el = crate::working::row(s, p, session, drawn, shown_words, fades.map(|_| turn_key)).key("working");
     let (heading_key, heading_text) = match thought_heading {
         Some((k, h)) if drawn => (k, h),
         _ => (format!("status-thought-{session}"), String::new()),
@@ -653,6 +669,7 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
         .animate_layout()
         .animated_changes()
         .motion(opencode_ui::roll::SLIDE)
+        .width_leads()
         .child(word_el)
         .child(heading_el);
     if let Some(toggle) = &interactive_toggle {
@@ -681,8 +698,9 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
         Some(f) => status_pair.live_opacity(f.working.binding_working(delay_in)),
         None => status_pair.opacity(if working { 1.0 } else { 0.0 }).opacity_motion(INSTANT),
     };
-    let hint = retry.or_else(|| s.turn_tail_extra(p, session, hint_lane));
-    let gap = if drawn && hint.is_some() { 8.0 } else { 0.0 };
+    let hint = retry.or_else(|| s.turn_tail_extra(p, session, hint_lane)).map(|h| h.width_leads());
+    let has_hint = hint.is_some();
+    let gap = if (drawn || !live) && has_hint { 8.0 } else { 0.0 };
     let mut status = row()
         .key("status")
         .w_full()
@@ -692,6 +710,7 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
         .animate_layout()
         .animated_changes()
         .motion(opencode_ui::roll::SLIDE)
+        .width_leads()
         .transition(
             rune::Transition::asymmetric(rune::Transition::identity(), rune::Transition::opacity())
                 .springs(rune::SpringPair::new(rune::Spring::NONE, rune::Spring::new(0.09, 0.0))),
@@ -722,5 +741,5 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
     if let Some(f) = fades.filter(|_| landing && !reduced) {
         status = status.live_opacity(f.binding_pending());
     }
-    (status, drawn)
+    (status, drawn || has_hint)
 }

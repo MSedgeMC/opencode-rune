@@ -144,7 +144,21 @@ impl RowSpec {
         self.wrap_row(s, None, el, None, None, crate::style::content_w(), 0.0)
     }
 
-    pub(super) fn wrap_at<S: TimelineHost>(&self, s: &S, max_w: f32, pl: f32, el: El) -> El {
+    /// Wraps a `TurnText` row, opening its initial single line on the crisp fold spring + `10 pt`
+    /// compact feather so `30 pt` top rhythm padding never opens an empty void before Line 1 shows,
+    /// then handing off height and velocity seamlessly to `El::streaming(true)` once multi-line.
+    pub(super) fn wrap_text_at<S: TimelineHost>(&self, s: &S, max_w: f32, pl: f32, first_line: bool, el: El) -> El {
+        if self.streaming && first_line {
+            let k = s.knobs();
+            let feather = COMPACT_FEATHER.min(k.get(&crate::experiments::FEATHER));
+            let row = col().w_full().max_w(max_w);
+            let row = if pl > 0.0 { row.pl(pl) } else { row };
+            return row
+                .child(el)
+                .fold_glide(crate::disclosure::fold(k))
+                .fold_feather(feather)
+                .on_growth_settled_tx(crate::working::on_growth_settled::<S>);
+        }
         self.wrap_row(s, None, el, None, None, max_w, pl)
     }
 
@@ -328,6 +342,10 @@ impl RowSpec {
         } else if matches!(self.content, RowContent::TurnDivider(_)) {
             let feather = DIVIDER_FEATHER.min(k.get(&crate::disclosure::FOLD_FEATHER));
             row.fold_glide(crate::disclosure::fold(k)).fold_feather(feather)
+        } else if matches!(self.content, RowContent::TurnText { .. }) {
+            // Keep `on_growth_settled_tx` attached after `live` ends so `Handoff::Settling`
+            // releases on the exact frame `GrowTrack` finishes landing rather than at `SETTLE_CAP`.
+            row.arrives_whole().on_growth_settled_tx(crate::working::on_growth_settled::<S>)
         } else {
             // Finished content opens in one quick glide, which a pinned timeline follows.
             row.arrives_whole()
