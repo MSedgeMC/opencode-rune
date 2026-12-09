@@ -1,8 +1,9 @@
-commit c5a8528321ce15a0178399798cab3757faaddcdc
+commit 725db84ed25239b6d8c5765afd02fb862d87c848
 rune ec8729ef2605a4ad771a85b986cc357e63b79d62
 rustc rustc 1.99.1 (58cf8f9c3 2026-10-13)
-processes 53
-launches 26 (weight 1)
-built by PR CI: #1350 at 0e347b89d1f38fb5f98b5ea0eeb63ffa7737c142
-Total functions: 11315
-re-keyed: 11315 of 12711 functions kept, 778 dropped (their code changed), 618 gone
+target x86_64-pc-windows-msvc
+layout dll
+processes 29
+Total functions: 22527
+Maximum function count: 578348462
+matched_functions 22527 / 153628 (14.66%, app_functions=6155, renamed=0, code_changed=0, missing=0)
