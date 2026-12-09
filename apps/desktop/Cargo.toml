@@ -41,6 +41,7 @@ net-trust = { path = "../../crates/net-trust" }
 url.workspace = true
 browser-policy = { path = "../../crates/browser-policy" }
 harness-log = { path = "../../crates/harness-log" }
+log = "0.4"
 opencode-code-view = { path = "../../crates/opencode-code-view" }
 opencode-feature-annotations = { path = "../../features/annotations" }
 opencode-feature-composer-input = { path = "../../features/composer-input" }

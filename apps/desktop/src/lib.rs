@@ -206,6 +206,15 @@ const FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/CommitMono-400-Italic.otf"),
     include_bytes!("../assets/fonts/CommitMono-700-Italic.otf"),
 ];
+/// In a browser, only the fonts the default appearance draws in: the page fetches OpenMono's italic
+/// and Commit Mono once its first frame is up (`LATE_FONTS`), and OpenMono's Nerd Fonts icons
+/// (`OpenMono-Icons.ttf`) when a terminal first attaches (`TERMINAL_FONTS`).
+#[cfg(target_arch = "wasm32")]
+const FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/InterVariable.ttf"),
+    include_bytes!("../assets/fonts/OpenMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/OpenMono-Bold.ttf"),
+];
 /// A packaged macOS app's fonts are files in its bundle (`bundle`), mapped so the system does not
 /// read them before the exe's first run. A font whose file is missing is left out.
 #[cfg(bundle_assets)]
@@ -229,15 +238,6 @@ pub(crate) fn fonts() -> &'static [&'static [u8]] {
 pub(crate) fn fonts() -> &'static [&'static [u8]] {
     FONTS
 }
-/// In a browser, only the fonts the default appearance draws in: the page fetches OpenMono's italic
-/// and Commit Mono once its first frame is up (`LATE_FONTS`), and OpenMono's Nerd Fonts icons
-/// (`OpenMono-Icons.ttf`) when a terminal first attaches (`TERMINAL_FONTS`).
-#[cfg(target_arch = "wasm32")]
-const FONTS: &[&[u8]] = &[
-    include_bytes!("../assets/fonts/InterVariable.ttf"),
-    include_bytes!("../assets/fonts/OpenMono-Regular.ttf"),
-    include_bytes!("../assets/fonts/OpenMono-Bold.ttf"),
-];
 /// The fonts a browser fetches after its first frame, which the web build serves from `fonts/`
 /// beside the page (`scripts/web.ps1`).
 #[cfg(target_arch = "wasm32")]
@@ -443,6 +443,7 @@ pub fn run_native() {
         servers::sidecar::start();
         launch::head_start();
     }
+    workspace::system::debug_log::init();
     launch::last_exit::init_hooks();
     notifications::take_activation(rune::extra_args());
     glyph_masks::start();

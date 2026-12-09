@@ -602,21 +602,23 @@ impl App {
             std::sync::Arc::new(move |directory: &str, path: &str| {
                 // A machine's file is on no disk here, local server or not.
                 if opencode_kit::machine_path::is_machine_path(path) {
-                    return files.machine_file(path).map_err(|e| e.kind.to_string());
+                    return files.machine_file(path).map_err(|e| e.to_string());
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if files.is_local() {
                     let root = opencode_feature_open_in::pinned_local_root(directory, home.as_deref())
                         .unwrap_or_else(|| directory.to_owned());
                     let abs = opencode_kit::path::absolute(&root, path);
-                    if !browser_policy::verify_local_path(&abs).is_ok_and(|v| v.is_file) {
-                        return Err("refused non-local or unsafe image path".to_owned());
+                    match browser_policy::verify_local_path(&abs) {
+                        Ok(v) if v.is_file => {}
+                        Ok(_) => return Err("not a regular file".to_owned()),
+                        Err(e) => return Err(e.to_string()),
                     }
                 }
                 let encoded = crate::review::data::encode_fs_path(path);
                 files
                     .get_bytes(&format!("/api/fs/read/{encoded}?location%5Bdirectory%5D={}", crate::switcher::encode(directory)))
-                    .map_err(|e| e.kind.to_string())
+                    .map_err(|e| e.to_string())
             }),
             std::sync::Arc::new(crate::web_fetch::get),
         );
