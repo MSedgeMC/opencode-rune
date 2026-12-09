@@ -182,8 +182,9 @@ pub(super) fn prompt_body<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &s
 /// Its actions open from a chevron in its top trailing corner, shown while the bubble is
 /// hovered (or its menu is open) over a 16 pt fade of the bubble's colour.
 ///
-/// `pending` draws an undelivered steer: on `layer-01`, with Pending in view at all times under it
-/// (`parts::pending_footer_row`).
+/// `pending` (`RowContent::Pending`) draws an undelivered steer on `layer-01`, while the shared
+/// `RowContent::PendingFooter` renders "Pending" below the run so it never rides the bubble's
+/// flight in from the composer.
 ///
 /// A prompt that came from elsewhere (`origin`) never draws as the user's own: a `Voice` prompt
 /// keeps its bubble and gains a quiet Voice footer, and every other origin arrives as a

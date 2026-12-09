@@ -45,13 +45,16 @@ pub use parked::{
     land_upload, park_draft, park_shown_draft,
 };
 pub use persist::{draft_document_of, draft_documents, draft_tab_key, poll_restore, poll_restore_debounced, poll_restore_now};
-pub use places::{Kept as KeptPlaces, land_place, poll_places, restore_places};
-pub use preview::{Previews, encode as encode_preview, poll_preview, preview_place, stamp as preview_stamp};
+pub use places::{Kept as KeptPlaces, flush_places, land_place, poll_places, restore_places};
+pub use preview::{
+    Previews, clear_boot_preview, encode as encode_preview, hydrate_boot_preview, poll_preview, preview_place,
+    stamp as preview_stamp,
+};
 pub use state::{
     Hydration, InboxUi, OrganizeState, Restore, RestoreRoute, RestoreTab, RestoreVersions, StorageNotice, WorkingPlacement, draft_key,
     organize_json, parse_organize,
 };
-pub use undo::{Kept as KeptUndo, poll_undo, undo_document};
+pub use undo::{Kept as KeptUndo, flush_undo, poll_undo, undo_document};
 
 use persist::{closed_json, hot_side_hash, note_written, restore_stamp};
 use state::Written;
@@ -133,11 +136,13 @@ pub fn restore_ui(host: &mut dyn RestoreHost, doc: &WindowDoc, server: &str) {
         None => None,
     };
 
+    // The window starts on the app's own server (`App::load_live`).
+    let own = ServerKey::sidecar();
+    let waiting = host.sidecar_launch_waiting();
+    host.restore_mut().boot_previews.clear();
+
     let mut skipped_session = false;
     if let Some(route) = saved {
-        // The window starts on the app's own server (`App::load_live`).
-        let own = ServerKey::sidecar();
-        let waiting = host.sidecar_launch_waiting();
         let lost = match &route {
             // A session of another server keeps its page while its tab does: that server
             // answers after the window opens.
@@ -163,18 +168,21 @@ pub fn restore_ui(host: &mut dyn RestoreHost, doc: &WindowDoc, server: &str) {
                 }
             }
             if !skipped_session {
-                if waiting
-                    && let RestoreRoute::Session { server: on, id } = &route
-                    && *on == own
+                if let RestoreRoute::Session { server: on, id } = &route
+                    && (waiting || *on != own)
                     && !host.has_transcript(id)
                     && preview::take_boot_preview(host, on, id)
                 {
                     let older = preview::older(host, id);
-                    host.set_cold_transcript(Some(ColdTranscript { id: id.clone(), older }));
+                    host.set_cold_transcript(ColdTranscript { id: id.clone(), older });
                 }
                 host.set_route(route);
             }
         }
+    }
+
+    for tab in tabs.iter().filter(|t| !t.is_draft && (waiting || t.server != own)) {
+        preview::stash_boot_preview(host, &tab.server, &tab.id);
     }
 
     let sidebar = &layout_v["sidebar"];
@@ -372,6 +380,8 @@ pub fn save_on_close(host: &mut dyn RestoreHost) {
         let _ = show_draft(host);
         hydrate_restore(host);
         poll_restore_now(host);
+        places::flush_places(host);
+        undo::flush_undo(host);
         preview::poll_preview(host, true);
         host.flush_persisted_terminals();
     }
@@ -390,6 +400,8 @@ pub fn save_on_quit(host: &mut dyn RestoreHost) {
         let _ = show_draft(host);
         hydrate_restore(host);
         poll_restore_now(host);
+        places::flush_places(host);
+        undo::flush_undo(host);
         preview::poll_preview(host, true);
         host.flush_persisted_terminals();
     }

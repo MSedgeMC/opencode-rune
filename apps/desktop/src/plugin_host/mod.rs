@@ -149,7 +149,7 @@ fn surfaces_version_for(app: &App, scope: SurfaceScope, include_titlebar_hover: 
         crate::files::view::tree_width_generation().hash(&mut h);
     }
     if include_titlebar_hover {
-        (&plugins.titlebar_hover, &plugins.titlebar_focus, &plugins.titlebar_popovers, ui::titlebar_pill::overlay_owner(plugins)).hash(&mut h);
+        (&plugins.titlebar_hover, &plugins.titlebar_focus, &plugins.titlebar_popovers, ui::titlebar_pill::overlay_owner(plugins), ui::titlebar_pill::attention_version(app)).hash(&mut h);
     }
     let active_sid = app.active_session_id();
     let shown_sid = active_sid.and_then(|id| app.displayed_session(id));
@@ -192,7 +192,7 @@ fn surfaces_version_for(app: &App, scope: SurfaceScope, include_titlebar_hover: 
     }
     if scope == SurfaceScope::Composer {
         let open_pill = match &plugins.overlay {
-            Overlay::PillMenu { plugin, id, .. } => Some((plugin.as_ref(), id.as_str())),
+            Overlay::PillMenu { plugin, id, anchor, .. } => Some((plugin.as_ref(), id.as_str(), anchor.as_str())),
             _ => None,
         };
         open_pill.hash(&mut h);

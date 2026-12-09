@@ -14,6 +14,7 @@ pub(crate) const ORDER: &[&str] = &[
     "Composer/Mentions",
     "Composer/Subagents capsule, 30 running",
     "Composer/Todo pill",
+    "Composer/Location unavailable",
     "Composer/New session",
     "Question dock/Question",
     "Question dock/Custom answer",
@@ -138,4 +139,5 @@ pub(crate) const ORDER: &[&str] = &[
     "Tabs/Snooze",
     "Prototypes/Readability",
     "Prototypes/Tables",
+    "Timeline/Status traces",
 ];

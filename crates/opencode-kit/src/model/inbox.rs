@@ -62,7 +62,16 @@ pub fn parse_inbox_item(v: &Value) -> Option<InboxItem> {
     let delivery = Delivery::parse(&item["delivery"])?;
     let id = s(id);
     set_inbox_payload(&id, payload.clone());
-    Some(InboxItem { id, text, delivery, files: parse_attachments(&payload["files"]) })
+    let files = parse_user_attachments(&payload["files"]);
+    let item = InboxItem { id, text, delivery, files };
+    sync_steer_files(&item);
+    Some(item)
+}
+
+fn sync_steer_files(item: &InboxItem) {
+    if item.delivery == Delivery::Steer && !item.files.is_empty() && user_files(&item.id).is_empty() {
+        set_user_files(&item.id, item.files.clone());
+    }
 }
 
 static INBOX_PAYLOAD_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -217,6 +226,15 @@ impl Inbox {
         std::mem::take(&mut self.notice_effects)
     }
 
+    /// True when the entry holds no items, compaction, notices, pending effects, or sync mark.
+    pub fn is_prunable(&self) -> bool {
+        !self.synced
+            && self.items.is_empty()
+            && self.compaction.is_none()
+            && self.notices.is_empty()
+            && self.notice_effects.is_empty()
+    }
+
     /// Steps the waiting notice `id` (or a new one, when admitted), dropping it once it's done.
     fn step_notice(&mut self, id: &str, event: NoticeEvent) {
         let at = self.notices.iter().position(|n| matches!(n, NoticeState::Waiting(w) if w.id == id));
@@ -244,6 +262,7 @@ impl Inbox {
 
     /// Adds `item`, or replaces the one with its id in place.
     pub fn upsert(&mut self, item: InboxItem) {
+        sync_steer_files(&item);
         match self.items.iter_mut().find(|i| i.id == item.id) {
             Some(slot) => *slot = item,
             None => self.items.push(item),
@@ -256,7 +275,11 @@ impl Inbox {
     }
 
     pub fn set_delivery(&mut self, id: &str, delivery: Delivery) -> bool {
-        self.items.iter_mut().find(|i| i.id == id).is_some_and(|i| std::mem::replace(&mut i.delivery, delivery) != delivery)
+        self.items.iter_mut().find(|i| i.id == id).is_some_and(|i| {
+            let changed = std::mem::replace(&mut i.delivery, delivery) != delivery;
+            sync_steer_files(i);
+            changed
+        })
     }
 
     /// Reconcile the complete inbox returned by the server.

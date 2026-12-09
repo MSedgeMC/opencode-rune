@@ -17,11 +17,30 @@ impl App {
             // messages render or any tool runs (zero boot syscalls for inactive listed projects).
             let _ = self.pinned_local_root(&dir);
         }
-        if self.opening.as_ref().is_some_and(|o| o.id == id) { return; }
+        if !self.transcripts.contains_key(id) {
+            if self.pages.has_loaded(id) {
+                let active_srv = crate::servers::runtime::active(self).clone();
+                crate::restore::clear_boot_preview(self, &active_srv, id);
+            } else {
+                let _ = crate::restore::hydrate_boot_preview(self, id);
+            }
+        }
+        if self.opening.as_ref().is_some_and(|o| o.id == id) {
+            if self.opening.as_ref().is_some_and(|o| !o.received() && o.error().is_none())
+                && self.pages.has_pool()
+                && !self.pages.has_pending_or_ready(id)
+            {
+                self.open_now(id, tx);
+                self.open_page(id, tx);
+                self.poll_open(tx);
+            }
+            return;
+        }
         // A warm transcript is already readable. An evicted thumbnail must not hold the
         // previous tab on screen while its pixels decode again. Like Desktop's
         // `session/timeline/sync-machine.ts`, only the initial sync needs a loading state.
-        let held = self.pages.has_pool() && !self.transcripts.contains_key(id)
+        let waiting_live = self.pages.has_pool() || (self.live() && crate::launch::waiting(self));
+        let held = waiting_live && !self.transcripts.contains_key(id)
             && self.route != Route::here(id.to_owned()) && !self.queue.starts.has(id);
         if self.route != Route::here(id.to_owned()) { crate::telemetry::open_begin(id, held); }
         if held {
@@ -94,6 +113,7 @@ impl App {
             crate::shell::memory_reclaim::on_tab_switched(self);
         }
         *self.route = Route::here(id.to_owned());
+        self.pages.set_active(Some(id));
         crate::narrow::follow_route(self, tx);
         crate::session_state::opened(self, id, tx);
         // Its own draft is in the composer on the first frame.
@@ -164,57 +184,39 @@ impl App {
     pub(crate) fn resync_shared(&mut self) {
         self.refresh_recent();
         crate::inbox_model::reset_archived(self);
-        self.forget_refreshed_worktrees();
         crate::reconnect::request_active(self, true);
-        let Source::Live { requests: Some(r), .. } = &*self.source else { return };
-        r.send(Request::Sessions).ok();
-        r.send(Request::Projects).ok();
-        r.send(Request::DefaultDirectory).ok();
-        // Requests asked while the stream was down never arrive as events: read again what shows
-        // them, as Desktop's store invalidates its syncs on a disconnect.
-        self.forget_request_reads();
-        let mut asked: Vec<(String, Option<String>)> = self
-            .pending
-            .iter()
-            .map(|p| {
-                let dir = (p.session() == "global").then(|| p.directory().map(str::to_owned)).flatten();
-                (p.session().to_owned(), dir)
-            })
-            .chain(self.requests.iter().filter(|(s, _)| s != "global").map(|(s, _)| (s.clone(), None)))
-            .collect();
-        asked.sort();
-        asked.dedup();
-        for (id, dir) in asked {
-            if id == "global" {
-                self.read_global_forms(dir.as_deref());
-            } else {
-                self.read_requests(&id);
-            }
+        crate::reconnect::request_shared(self);
+        let need_default_dir = crate::start_location::server_directory(self).is_none()
+            || !matches!(*self.route, Route::Session { .. });
+        if need_default_dir && let Source::Live { requests: Some(r), .. } = &*self.source {
+            r.send(Request::DefaultDirectory).ok();
         }
     }
 
-    /// The event stream came back, in each window: the open session's inbox, requests, shells
-    /// and latest page, and its subagents' pages.
+    /// The event stream came back, in each window: reset per-window request and worktree marks,
+    /// then re-read the open session's inbox, requests, shells, worktrees, latest page, and subagents' pages.
     pub(crate) fn resync_view(&mut self) {
+        self.forget_request_reads();
+        self.forget_refreshed_worktrees();
         crate::subagents::shells::forget_lists(self);
         crate::subagents::jobs::reset(self);
-        let dir = match &*self.route { Route::Session { id, .. } => self.session(id).map(|i| i.directory.clone()), _ => None };
-        if let Some(dir) = dir {
+        let active_srv = crate::servers::runtime::active(self).clone();
+        let open_id = match &*self.route {
+            Route::Session { id, server } if *server == active_srv && !self.queue.starts.has(id) => Some(id.clone()),
+            _ => None,
+        };
+        if let Some(dir) = open_id.as_deref().and_then(|id| self.session(id)).map(|i| i.directory.clone()) {
             crate::subagents::shells::list(self, &dir);
         }
-        if let Route::Session { id, .. } = (*self.route).clone()
-            && !self.queue.starts.has(&id)
-        {
-            crate::subagents::jobs::list(self, &id);
-        }
-        let Source::Live { requests: Some(r), .. } = &*self.source else { return };
-        if let Route::Session { id, .. } = (*self.route).clone()
-            && !self.queue.starts.has(&id)
-        {
-            r.send(Request::Inbox(id.clone())).ok();
-            self.list_children(&id);
-            self.read_open_requests(&id);
-            self.reload_session(&id);
+        if let Some(id) = &open_id {
+            crate::subagents::jobs::list(self, id);
+            if let Source::Live { requests: Some(r), .. } = &*self.source {
+                r.send(Request::Inbox(id.clone())).ok();
+            }
+            self.list_children(id);
+            self.read_open_requests(id);
+            self.ensure_session_worktrees(id, false);
+            self.reload_session(id);
         }
         crate::reconnect::catch_up(self);
     }

@@ -668,3 +668,45 @@ fn read_notice(r: &mut R<'_>) -> Option<Notice> {
     };
     Some(Notice { id, kind })
 }
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+    use crate::origin::Origin;
+
+    #[test]
+    fn cold_chunks_and_preview_v8_preserve_all_origin_variants() {
+        let origins = [
+            None,
+            Some(Origin::Session { session_id: "ses_abc123".into() }),
+            Some(Origin::Automation { automation_id: "auto_1".into(), name: Some("Triage".into()), run: Some(u64::MAX) }),
+            Some(Origin::Voice { label: Some("Hex".into()), transcript: Some("hello world".into()) }),
+            Some(Origin::External { label: "GitHub".into(), url: Some("https://example.com".into()) }),
+        ];
+        let msgs: Vec<Message> = origins
+            .iter()
+            .enumerate()
+            .map(|(i, origin)| Message::User { id: format!("msg_{i:02}"), text: format!("body {i}"), origin: origin.clone() })
+            .collect();
+
+        fn snapshot(list: &[Message]) -> Vec<(&str, &str, Option<&Origin>)> {
+            list.iter()
+                .map(|m| match m {
+                    Message::User { id, text, origin } => (id.as_str(), text.as_str(), origin.as_ref()),
+                    _ => panic!("expected user message"),
+                })
+                .collect()
+        }
+
+        let encoded = super::super::preview::encode(&msgs);
+        assert_eq!(encoded[0], super::super::preview::VERSION);
+        let decoded = super::super::preview::decode(&encoded).expect("v8 preview decode");
+        assert_eq!(snapshot(&decoded), snapshot(&msgs));
+
+        let mut t = Transcript::new("ses_test".into(), msgs.clone());
+        assert!(t.pack_older_one_chunk(1));
+        assert!(t.cold.is_tiered());
+        assert!(t.unpack_all() > 0);
+        assert_eq!(snapshot(&t.messages), snapshot(&msgs));
+    }
+}

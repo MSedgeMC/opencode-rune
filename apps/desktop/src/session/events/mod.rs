@@ -312,9 +312,14 @@ impl App {
             let delivered = |of: fn(&opencode_kit::model::Inbox, &str) -> bool| ty == "session.inbox.delivered" && in_inbox(&self.inboxes, of);
             done.queued_delivery = delivered(|i, id| i.queued().any(|item| item.id == id));
             done.steer_delivery = delivered(|i, id| i.steering().any(|item| item.id == id));
+            let compaction_delivery = delivered(|i, id| i.compaction.as_deref() == Some(id));
             let had_waiting = in_inbox(&self.inboxes, waiting);
             done.inbox = self.apply_inbox(ty, data, &sid);
             done.inbox_notice = done.inbox && (had_waiting || in_inbox(&self.inboxes, waiting));
+            self.prune_empty_inbox(&sid);
+            if (done.steer_delivery || compaction_delivery) && rune::Tracked::untracked(&self.stops).confirmed(&sid) {
+                done.status |= self.stops.resumed(&sid);
+            }
         }
         if ty.starts_with("session.revert.") && !sid.is_empty() {
             done.revert = self.apply_revert(ty, data, &sid);
@@ -359,7 +364,22 @@ impl App {
             && let Some(item) = self.inboxes.get_mut(&sid).and_then(|i| i.remove(id))
         {
             if !item.files.is_empty() { opencode_kit::model::set_user_files(id, item.files); }
+            self.prune_empty_inbox(&sid);
             done.inbox = true;
+        }
+        if !sid.is_empty()
+            && (done.transcript || !self.transcripts.contains_key(&sid))
+            && matches!(
+                ty,
+                "session.user.message"
+                    | "session.prompted"
+                    | "session.step.started"
+                    | "session.compaction.started"
+                    | "session.shell.started"
+            )
+            && rune::Tracked::untracked(&self.stops).confirmed(&sid)
+        {
+            done.status |= self.stops.resumed(&sid);
         }
         if ty == "session.renamed" && let Some(title) = data["title"].as_str()
             && let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) {
@@ -416,7 +436,8 @@ impl App {
                 if let Some(missing) = self.missing_ancestor(sid) {
                     self.fetch_info(&missing);
                 }
-                self.stops.forget(sid);
+                let waiting = self.inbox_for(sid).is_some_and(crate::stop::resuming);
+                self.stops.started(sid, waiting);
                 crate::rewind::take_back::forget(self, sid);
                 // The run's start, as the server stamps `time.busy`: the inbox's Working age.
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
@@ -498,7 +519,17 @@ impl App {
             inbox.items.retain(|i| i.id.as_str() < to);
             changed |= inbox.items.len() != before;
         }
+        if ty == "session.revert.committed" {
+            self.prune_empty_inbox(sid);
+        }
         changed
+    }
+
+    /// Drops an empty, unsynced inbox map entry once drained so `self.inboxes` does not grow monotonically.
+    fn prune_empty_inbox(&mut self, sid: &str) {
+        if self.inboxes.get(sid).is_some_and(opencode_kit::model::Inbox::is_prunable) {
+            self.inboxes.remove(sid);
+        }
     }
 
     /// Whether `sid`'s transcript is on screen: the open session's family (its page, agent
@@ -632,7 +663,6 @@ impl App {
         }
         changed |= self.invalidate_catalogs_on_event(ty, data, tx);
         changed |= crate::session::meta::flags::on_sse_event(self, ty, data);
-        if done.project { self.list_unlisted_worktrees(); }
         if done.project || done.renamed {
             self.session_search.invalidate();
             changed = true;
@@ -720,7 +750,7 @@ impl App {
             model: opencode_kit::model::ModelRef::parse(&data["model"]),
             agent: data["agent"].as_str().unwrap_or("").to_owned(),
             created,
-            metadata: data["metadata"].clone(),
+            metadata: opencode_kit::model::SessionMetadata::from_ref(&data["metadata"]),
             browser: opencode_kit::model::BrowserGrant::of(&data["permissions"]),
             ..Default::default()
         });
@@ -738,14 +768,19 @@ impl App {
             if self.session(sid).is_none() { self.fetch_info(sid); return false; }
             return true;
         }
-        let Some(i) = self.sessions.iter_mut().find(|i| i.id == sid) else { return false };
+        let Some(i) = self.sessions.iter_mut().find(|i| i.id == sid) else {
+            if ty == "session.archived" && !data["parentID"].as_str().is_some_and(|p| !p.is_empty()) {
+                crate::inbox_model::reset_archived(self);
+            }
+            return false;
+        };
         match ty {
             "session.archived" => {
                 i.archived = Some(data["eventCreated"].as_i64().unwrap_or(*self.now_ms));
                 let info = i.clone();
                 self.inbox_file(info);
             }
-            "session.metadata.updated" => i.metadata = data["metadata"].clone(),
+            "session.metadata.updated" => i.metadata = opencode_kit::model::SessionMetadata::from_ref(&data["metadata"]),
             _ => return false,
         }
         true

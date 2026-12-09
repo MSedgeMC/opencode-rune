@@ -29,7 +29,7 @@ use crate::App;
 
 /// Collects disjoint, non-zero `("app.*", bytes)` rows for `CaptureExport::with_memory_breakdown`.
 pub(super) fn collect(app: &App) -> Vec<(&'static str, u64)> {
-    let mut out = Vec::with_capacity(21);
+    let mut out = Vec::with_capacity(23);
     let mut push = |key: &'static str, bytes: usize| {
         if bytes > 0 {
             out.push((key, bytes as u64));
@@ -76,6 +76,13 @@ pub(super) fn collect(app: &App) -> Vec<(&'static str, u64)> {
         {
             push("app.browser.history", store.index_bytes());
         }
+    }
+
+    #[cfg(feature = "office")]
+    {
+        let (docs, bitmaps) = crate::office::memory_bytes();
+        push("app.office.docs", docs);
+        push("app.office.bitmaps", bitmaps);
     }
 
     push("app.storage.cache", crate::storage::cache_bytes());
@@ -322,6 +329,7 @@ fn session_heap_bytes(s: &SessionInfo) -> usize {
         .saturating_add(s.agent.capacity())
         .saturating_add(s.outcome.as_ref().map_or(0, String::capacity))
         .saturating_add(s.revert.as_ref().map_or(0, String::capacity))
+        .saturating_add(if s.metadata.is_empty() { 0 } else { size_of::<Value>() })
         .saturating_add(json_value_bytes(&s.metadata))
 }
 

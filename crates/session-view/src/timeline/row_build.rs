@@ -5,6 +5,8 @@
 //! span, eliminating whole-turn `turns::fold_with_flags` on row build, and keys its `rune::memo` on
 //! its own slice rather than the growing turn's `*end`.
 
+mod pending;
+
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
@@ -20,12 +22,10 @@ use super::row_height::{
     FLAG_VIDEO, text_scan,
 };
 use super::{
-    EAGER_ROWS, Place, Projection, ROW_BUILDS, RowContent, RowSpec, TurnRowKind, attachments,
-    entries, footer_text, origin, parts, prompt_dir, reply_hover, rhythm, settled_tail,
-    turn_of, turn_tail, user_bubble,
+    EAGER_ROWS, Projection, ROW_BUILDS, RowContent, RowSpec, TurnRowKind, attachments,
+    entries, footer_text, origin, parts, prompt_dir, reply_hover, rhythm, settled_tail, turn_tail,
 };
 use crate::TimelineHost;
-use crate::activity::label::step_event;
 use crate::detail::Category;
 use crate::palette::Pal;
 use crate::run_state::{LiveActivity, TurnTailState};
@@ -74,9 +74,10 @@ impl RowSpec {
         let prompt = prompt_dir(t, mi);
         let paced = s.line_hold().paced(&t.session, message, part);
         let body = paced.filter(|&n| body.is_char_boundary(n)).map_or(body, |n| &body[..n]);
-        let reveal = if live || paced.is_some() { fade } else { 0.0 };
+        let streaming = live || paced.is_some();
+        let reveal = if streaming { fade } else { 0.0 };
         let trim_bottom = rhythm::prose_bottom_trim(body);
-        let (md_el, max_w, pl) = super::markdown_view_top(s, p, &self.key, body, reveal, live, Some(message), prompt);
+        let (md_el, max_w, pl) = super::markdown_view_top(s, p, &self.key, body, reveal, streaming, Some(message), prompt);
         let md_el = if trim_bottom > 0.0 { md_el.mb(-trim_bottom) } else { md_el };
         let row = self.wrap_at(s, max_w, pl, col().w_full().pt(pt).child(md_el));
         match reply_hover(t, mi, part, live, footer) {
@@ -121,13 +122,10 @@ impl RowSpec {
                         }
                         let math_gen = has_math.then(|| rune_kit::math::version(&self.key));
                         let footer = footer_text(t, *message, *part);
-                        let favicons = footer
-                            && k.get(&crate::knobs::SOURCES_ENABLED) > 0.5
-                            && k.get(&crate::knobs::SOURCES_ICONS) > 0.5;
-                        let pictures = (scan.has(FLAG_IMG) || scan.has(FLAG_LINK) || favicons).then(|| {
+                        let pictures = (scan.has(FLAG_IMG) || scan.has(FLAG_LINK)).then(|| {
                             let m = s.media_store();
                             let directory = s.active_session_id().and_then(|id| s.session_directory(id));
-                            (m.markdown.version(), m.viewing.as_ref().map(|v| v.id.as_str()), directory, favicons)
+                            (m.markdown.version(), m.viewing.as_ref().map(|v| v.id.as_str()), directory)
                         });
                         let own = parts::has_reply_hover(t, *message, *part, *live, footer).then(|| t.messages[*message].id());
                         let chips = scan.has(FLAG_SES).then(|| crate::session_chips::version(s, body));
@@ -147,7 +145,7 @@ impl RowSpec {
                             dw,
                             s.diagrams().hidden_in(body),
                             line,
-                            (copied, wrap, math_gen, pictures, footer, chips, own, (code, videos)),
+                            (copied, wrap, math_gen, pictures, chips, own, (code, videos)),
                         );
                         return self.memo_row(p, shell, ver, || {
                             if has_math {
@@ -214,6 +212,10 @@ impl RowSpec {
                                 } else {
                                     group_hash::of(s, t, range.clone(), group.is_some(), &detail, script_diffs, flatten_cm)
                                 };
+                                let tile_ver = group
+                                    .as_ref()
+                                    .filter(|_| disclosure.contains(":events:"))
+                                    .and_then(|at| group_hash::events_tile_stamp(s, at, &t.messages[*start..range.end], script_diffs));
                                 let ver = (
                                     turn_cx,
                                     slice_hash,
@@ -221,7 +223,7 @@ impl RowSpec {
                                     (group.is_none().then_some(*block), group),
                                     ([live, open, shutting, after], s.expanded().opening_tail_skip(&disclosure)),
                                     [pt.to_bits(), fade.to_bits()],
-                                    open_aux,
+                                    (open_aux, tile_ver),
                                 );
                                 return self.memo_row(p, shell, ver, || {
                                     if let Some(at) = group
@@ -230,7 +232,7 @@ impl RowSpec {
                                         let extra_after = extra_after_for(&steps, after);
                                         return self.wrap(s, turns::group(s, p, &t.session, &self.key, &steps, at, *start..range.end, live, fade, &extra_after).pt(*pt));
                                     }
-                                    let blocks = turns::fold_with_flags(&entries(&t.messages[*start..end], &detail), live, &detail, script_diffs, flatten_cm);
+                                    let blocks = turns::fold_with_flags((&t.session, *start), &entries(&t.messages[*start..end], &detail), live, &detail, script_diffs, flatten_cm);
                                     self.wrap_block(s, &t.session, &blocks, *block, live, flat_exec, turns::block_row(s, p, &t.session, &blocks, *block, *start..end, live, fade, *pt, flat_exec))
                                 });
                             }
@@ -242,12 +244,13 @@ impl RowSpec {
                                 let range = *start + first.entry as usize..*start + last.entry as usize + 1;
                                 let open = s.expanded().contains(&self.key);
                                 let shutting = !open && crate::disclosure::is_shutting(s, &self.key);
+                                let tile_ver = group_hash::events_tile_stamp(s, at, &t.messages[*start..range.end], script_diffs);
                                 let ver = (
                                     turn_cx,
                                     group_hash::of(s, t, range.clone(), true, &detail, script_diffs, flatten_cm),
                                     group,
                                     pt.to_bits(),
-                                    [open, shutting],
+                                    ([open, shutting], tile_ver),
                                 );
                                 return self.memo_row(p, shell, ver, || {
                                     let Some(steps) = steps_from_locs(at, &t.messages[*start..range.end], script_diffs) else { return self.wrap(s, col()) };
@@ -259,17 +262,12 @@ impl RowSpec {
                             if let Some(at) = loc {
                                 let mi = *start + at.entry as usize;
                                 if let Some(step) = at.step(&t.messages[*start..(mi + 1).min(t.messages.len())], script_diffs) {
-                                    let can_open = s.can_open_subagent();
-                                    let resolved = can_open
-                                        .then(|| step_event(&step))
-                                        .flatten()
-                                        .and_then(|e| s.resolve_subagent(&t.session, e.session.as_deref(), e.title.as_deref().unwrap_or("")).map(str::to_owned));
+                                    let sub_ver = group_hash::subagent_row_stamp(s, &t.session, &step);
                                     let ver = (
                                         turn_cx,
                                         group_hash::detail_of(s, t, mi..mi + 1, &detail, script_diffs, flatten_cm),
                                         *at,
-                                        resolved.as_deref(),
-                                        can_open,
+                                        sub_ver,
                                         pt.to_bits(),
                                     );
                                     return self.memo_row(p, shell, ver, || {
@@ -385,48 +383,19 @@ impl RowSpec {
                     }
                 }
                 RowContent::User { message, above, below, top } => {
-                    if let Message::User { id, text, origin } = &t.messages[*message]
-                        && s.user_glow_at(id).is_none()
-                        && !s.user_menu_open_on(id)
-                        && model::user_comments(id).is_empty()
-                        && opencode_kit::mention::user_mentions(id).is_empty()
-                        && !text.contains("ses_")
-                    {
-                        let expanded = s.expanded();
-                        let prompt_state = expanded.get_prefixed(crate::fold::KEY_PREFIX, id);
-                        let open = prompt_state == Some(crate::disclosure::Disclosure::Open);
-                        let fold_user = s.fold_user_messages();
-                        let past = fold_user && open && crate::fold::is_past(&t.session, id);
-                        let viewport = if fold_user && crate::fold::needs_viewport(text) {
-                            crate::fold::viewport_for(s, &t.session, text)
-                        } else {
-                            crate::fold::default_viewport()
-                        };
-                        let resolved_fold = crate::fold::Fold { viewport, past };
-                        let shutting = matches!(prompt_state, Some(crate::disclosure::Disclosure::Shutting { .. }));
-                        let quotes = expanded.stamp_parts("quote-open:", id, ":");
-                        let tr_open = matches!(origin, Some(model::Origin::Voice { transcript: Some(_), .. })) && expanded.contains(&origin::transcript_key(id)); // an open transcript redraws
-                        let (turn, more) = if s.assistive() {
-                            (turn_of(t, *message), s.more_above(&t.session))
-                        } else {
-                            ((0, 0), false)
-                        };
-                        let ver = (
-                            cx.base,
-                            id.as_str(),
-                            text.as_str(),
-                            (origin, origin.as_ref().and_then(|o| origin::resolved_label(s, o))),
-                            [*above, *below, past, fold_user, open, shutting, tr_open, s.smooth_timeline(), s.assistive(), s.can_open_session(), s.can_open_automation()],
-                            quotes,
-                            [viewport.to_bits(), top.to_bits()],
-                            s.user_status_version(id),
-                            (turn, more),
-                        );
-                        return self.memo_row(p, shell, ver, || {
-                            let run = Place { above: *above, below: *below, top: *top, fold: resolved_fold };
-                            self.wrap_turn(s, turn, more, text, user_bubble(s, p, &t.session, id, text, origin.as_ref(), run, 0.0, false, None))
-                        });
+                    let layout = pending::PromptLayout { above: *above, below: *below, top: *top };
+                    if let Some(el) = self.memo_user_row(s, p, t, &cx, shell, (*message, layout)) {
+                        return el;
                     }
+                }
+                RowContent::Pending { id, above, below, top } => {
+                    let layout = pending::PromptLayout { above: *above, below: *below, top: *top };
+                    if let Some(el) = self.memo_pending_row(s, p, t, &cx, shell, (id, layout)) {
+                        return el;
+                    }
+                }
+                RowContent::PendingFooter { incoming } => {
+                    return self.memo_pending_footer_row(s, p, &cx, shell, *incoming);
                 }
                 RowContent::TurnFooter { reply, anchor, interrupted, sources } => {
                     let keep_copy = reply.is_some() && latest_copy == *reply;
@@ -461,46 +430,41 @@ impl RowSpec {
                     let draining = reply.is_some_and(|i| s.line_hold().is_draining(session, t.messages[i].id()));
                     let settling = s.working_state().is_settling(session, run);
                     let raw_busy = *busy || draining;
-                    let eff_busy = raw_busy || settling;
                     let run_st = s.run_state(session);
-                    let tail_state = if settling && !raw_busy {
-                        TurnTailState::Live(s.working_state().settling_activity(session).unwrap_or(LiveActivity::Working))
-                    } else {
-                        TurnTailState::of(run_st, eff_busy, anchor_msg)
-                    };
-                    let shown = !eff_busy && has_text;
+                    let tail_state = super::tail::tail_state(s, session, run_st, raw_busy, settling, anchor_msg);
+                    let shown = tail_state.status().is_none() && has_text;
                     let interrupted = matches!(tail_state, TurnTailState::Interrupted);
                     let detail = s.timeline_detail();
                     let compacting = super::tail::live_compaction(t, s.session_revert(session));
                     let fades_mask = super::tail::sync_fades(s, session, &tk, tail_state, &detail, compacting, shown, interrupted, has_text);
                     let footer_vis = fades_mask.is_some_and(|m| m[2]);
-                    let words = crate::working::status(s, session, run_st);
+                    let words = crate::working::status(s, run_st);
                     let is_thinking = matches!(tail_state, TurnTailState::Live(LiveActivity::Thinking));
                     let live_thought_ver = (is_thinking
                         && detail.placement(Category::Thinking) == crate::detail::Placement::Grouped)
                         .then(|| {
                             let revert = s.session_revert(session);
-                            let lt = crate::working::live_thoughts(&t.messages[..t.visible_len(revert)], &detail)?;
+                            let lt = crate::working::live_thoughts(&t.messages[..t.visible_len(revert)], &detail);
                             let default_open = detail.expanded(Category::Thinking);
-                            let open = lt.has_details && crate::disclosure::is_open(s, &lt.key, default_open);
-                            let closing = lt.has_details && !open && crate::disclosure::is_shutting(s, &lt.key);
-                            let async_ver = (open || closing).then(|| {
-                                let has_math = lt.parts.iter().any(|pt| rune_kit::math::may_have_math(pt.body));
-                                if has_math && let Some(m) = s.math_client() { m.hold(); }
-                                (
-                                    has_math.then(super::row_height::math_version_tracked),
-                                    lt.parts.iter().any(|pt| has_mermaid_fence(pt.body)).then(|| s.diagrams().open_id()),
-                                )
+                            let open = lt.as_ref().is_some_and(|lt| lt.has_details && crate::disclosure::is_open(s, &lt.key, default_open));
+                            let heading = super::tail::thought_heading(s, session, lt.as_ref(), open);
+                            let details = lt.map(|lt| {
+                                let closing = lt.has_details && !open && crate::disclosure::is_shutting(s, &lt.key);
+                                let async_ver = (open || closing).then(|| {
+                                    let has_math = lt.parts.iter().any(|pt| rune_kit::math::may_have_math(pt.body));
+                                    if has_math && let Some(m) = s.math_client() { m.hold(); }
+                                    (has_math.then(super::row_height::math_version_tracked), lt.parts.iter().any(|pt| has_mermaid_fence(pt.body)).then(|| s.diagrams().open_id()))
+                                });
+                                let body_hash = (open || closing).then(|| {
+                                    let mut h = std::hash::DefaultHasher::new();
+                                    fade.to_bits().hash(&mut h);
+                                    for part in &lt.parts { (part.body, part.streaming).hash(&mut h); }
+                                    h.finish()
+                                });
+                                (lt.key, lt.has_details, open, closing, body_hash, async_ver)
                             });
-                            let body_hash = (open || closing).then(|| {
-                                let mut h = std::hash::DefaultHasher::new();
-                                fade.to_bits().hash(&mut h);
-                                for part in &lt.parts { (part.body, part.streaming).hash(&mut h); }
-                                h.finish()
-                            });
-                            Some((lt.key, lt.heading, lt.has_details, open, closing, body_hash, async_ver))
-                        })
-                        .flatten();
+                            (heading, details)
+                        });
                     {
                         let launch_ver = is_active.then(|| {
                             let f = &s.working_state().fades;
@@ -525,7 +489,7 @@ impl RowSpec {
                         let copied = crate::copied::is_copied_prefixed(s, "copy-", copy_id);
                         let footer_ver = s.message_footer_version();
                         let footer_info = (footer_ver != 0)
-                            .then(|| super::tail::turn_footer_info(t, reply.unwrap_or(*anchor), !*busy))
+                            .then(|| super::tail::turn_footer_info(t, reply.unwrap_or(*anchor), tail_state.status().is_none()))
                             .flatten();
                         let tail_geom = (
                             [
@@ -549,7 +513,7 @@ impl RowSpec {
                             (run_st, tail_state, words, fades_mask, working_ver),
                             tail_geom,
                             (live_thought_ver, launch_ver, retry_stamp, sources, favicons, meta),
-                            (s.turn_tail_extra_version(session), footer_ver, footer_info, (footer_ver != 0).then_some(eff_busy)),
+                            (s.turn_tail_extra_version(session), footer_ver, footer_info),
                         );
                         return self.memo_row(p, shell, ver, || {
                             let (el, fold) = turn_tail(s, p, t, &self.key, run, *reply, *anchor, *busy, *tail, fade);
@@ -598,66 +562,13 @@ impl RowSpec {
 
     #[allow(clippy::too_many_lines)]
     fn build_unmemoized<S: TimelineHost>(&self, s: &S, p: &Pal, t: &Transcript, proj: &Projection, fade: f32, latest_copy: Option<usize>) -> El {
-        let k = s.knobs();
         ROW_BUILDS.set(ROW_BUILDS.get() + 1);
         let el = match &self.content {
-            RowContent::User { message, above, below, top } => match &t.messages[*message] {
-                Message::User { id, text, origin } => {
-                    let glow = s.user_glow_at(id).map_or(0.0, |at| crate::knobs::glow(k, s.clock() - at));
-                    let fold_user = s.fold_user_messages();
-                    let past = fold_user
-                        && s.expanded().contains(&crate::fold::key(id))
-                        && crate::fold::is_past(&t.session, id);
-                    let viewport = if fold_user && (!opencode_kit::mention::user_mentions(id).is_empty() || text.contains("ses_")) {
-                        0.0 // deferred to `user_bubble` against badge-expanded `shown`
-                    } else if fold_user && crate::fold::needs_viewport(text) {
-                        crate::fold::viewport_for(s, &t.session, text)
-                    } else {
-                        crate::fold::default_viewport()
-                    };
-                    let run = Place { above: *above, below: *below, top: *top, fold: crate::fold::Fold { viewport, past } };
-                    let bubble = user_bubble(
-                        s,
-                        p,
-                        &t.session,
-                        id,
-                        text,
-                        origin.as_ref(),
-                        run,
-                        glow,
-                        false,
-                        crate::user_parts::quotes_on_message(s, p, &t.session, id, text, false),
-                    );
-                    if !s.assistive() {
-                        return self.wrap(s, bubble);
-                    }
-                    return self.wrap_turn(s, turn_of(t, *message), s.more_above(&t.session), text, bubble);
-                }
-                _ => unreachable!(),
-            },
+            RowContent::User { message, above, below, top } => {
+                return self.build_user_unmemoized(s, p, t, *message, pending::PromptLayout { above: *above, below: *below, top: *top });
+            }
             RowContent::Pending { id, above, below, top } => {
-                let item = s.inbox_for(&t.session).and_then(|i| i.items.iter().find(|i| &i.id == id));
-                match item {
-                    Some(item) => {
-                        let cards = crate::user_parts::quotes_on_message(s, p, &t.session, id, &item.text, true);
-                        let label = if cards.is_some() { item.text.clone() } else { s.pending_steer_label(item) };
-                        let fold_user = s.fold_user_messages();
-                        let past = fold_user
-                            && s.expanded().contains(&crate::fold::key(id))
-                            && crate::fold::is_past(&t.session, id);
-                        let viewport = if fold_user && (!opencode_kit::mention::user_mentions(id).is_empty() || label.contains("ses_")) {
-                            0.0 // deferred to `user_bubble` against badge-expanded `shown`
-                        } else if fold_user && crate::fold::needs_viewport(&label) {
-                            crate::fold::viewport_for(s, &t.session, &label)
-                        } else {
-                            crate::fold::default_viewport()
-                        };
-                        let origin = model::inbox_origin(id);
-                        let run = Place { above: *above, below: *below, top: *top, fold: crate::fold::Fold { viewport, past } };
-                        user_bubble(s, p, &t.session, id, &label, origin.as_ref(), run, 0.0, true, cards)
-                    }
-                    None => col(),
-                }
+                return self.build_pending_unmemoized(s, p, t, id, pending::PromptLayout { above: *above, below: *below, top: *top });
             }
             RowContent::Notice { message, alongside, from, run, pt } => match &t.messages[*message] {
                 Message::Notice(n) => {
@@ -784,7 +695,7 @@ impl RowSpec {
                     }
                     TurnRowKind::Fallback => {}
                 }
-                let blocks = turns::fold_with_flags(&entries(&t.messages[*start..end], &detail), live, &detail, script_diffs, flatten_cm);
+                let blocks = turns::fold_with_flags((&t.session, *start), &entries(&t.messages[*start..end], &detail), live, &detail, script_diffs, flatten_cm);
                 return match blocks.get(*block) {
                     Some(Block::Text { body, live, msg, part, .. }) => {
                         let mi = start + msg;
