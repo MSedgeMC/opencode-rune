@@ -179,7 +179,9 @@ impl MdStore {
     pub fn set_fetch(&self, files: FileFetch, web: WebFetch) {
         self.send(FetcherEvent::Fetch(Fetches { files, web }));
         let mut slots = self.slots.borrow_mut();
-        slots.retain(|_, slot| !matches!(slot, Slot::Failed { .. } | Slot::Waiting { .. }));
+        // Drop failed, waiting, and in-flight slots from retired workers so the next render
+        // issues a fresh `attempt` against the new fetches (`Media::set_fetch`, `cache.rs`).
+        slots.retain(|_, slot| matches!(slot, Slot::Decoding { .. } | Slot::Held { .. }));
         shrink_map(&mut slots, 0);
         drop(slots);
         self.waiting.set(0);

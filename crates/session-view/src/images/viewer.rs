@@ -61,6 +61,12 @@ impl Resolution {
                 *slot = next;
                 changed
             }
+            (slot @ Self::Failed, ResolutionEvent::Refetched(load @ super::FullLoad::Image(_))) => {
+                let next = Self::from_load(load, None);
+                let changed = !matches!(next, Self::Failed);
+                *slot = next;
+                changed
+            }
             (slot @ Self::Decoding { .. }, ResolutionEvent::DecodeSettled) => {
                 let Self::Decoding { full, fallback } = slot else { return false };
                 if !full.is_ready() {
@@ -537,6 +543,15 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
                 match load {
                     super::FullLoad::Fetching => None,
                     settled => Some((ResolutionEvent::Refetched(settled), nat)),
+                }
+            }
+            Some((Resolution::Failed, Dragged::Markdown { directory, src })) => {
+                match store.markdown.poll_full_load(directory.as_deref(), src) {
+                    load @ super::FullLoad::Image(_) => Some((
+                        ResolutionEvent::Refetched(load),
+                        store.markdown.natural_size(directory.as_deref(), src),
+                    )),
+                    super::FullLoad::Fetching | super::FullLoad::Unavailable => None,
                 }
             }
             Some((Resolution::Decoding { full, .. }, _)) if full.is_ready() => Some((ResolutionEvent::DecodeSettled, None)),
