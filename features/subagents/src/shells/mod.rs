@@ -430,9 +430,8 @@ pub fn apply_reply(host: &mut dyn SubagentsHost, reply: SubagentReply) {
     let now = host.now_ms();
     match reply {
         SubagentReply::Listed { directory, shells } => {
-            let first = !host.shells().listed.contains(&directory);
             replace(host.shells_mut(), &directory, shells);
-            if first { snap_capsule_baseline(host); }
+            snap_capsule_baseline(host);
         }
         SubagentReply::PanelOutput { id, attempt, page } => {
             if host.shells().activity.shown().is_some_and(|(sh, ..)| sh.id == id) {
@@ -470,8 +469,8 @@ pub(crate) fn snap_capsule_baseline(host: &mut dyn SubagentsHost) {
         let now = host.now_ms();
         dispatch_with_work(host, Event::WorkSynced { now }, current_work);
     }
-    let active = host.active_session_id().map(str::to_owned);
-    let _ = sync_capsule(host, active.as_deref());
+    let shown = host.shown_session_id().map(str::to_owned);
+    let _ = sync_capsule(host, shown.as_deref());
 }
 
 /// Returns `true` iff the active session's visible capsule counts changed on a live tick.

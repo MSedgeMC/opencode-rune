@@ -229,15 +229,9 @@ impl App {
                                     | "session.shell.ended"
                                     | "session.step.failed"
                             ))));
-            if animate {
-                tx.animated();
-            }
-            if smooth && (queue_open || e.done.queued_delivery) {
-                tx.follow_edge();
-            }
-            if smooth && e.done.inbox {
-                tx.unclipped_flights();
-            }
+            if animate { tx.animated(); }
+            if smooth && (queue_open || e.done.queued_delivery) { tx.follow_edge(); }
+            if smooth && e.done.inbox { tx.unclipped_flights(); }
             // A queued delivery launches out of the tray into its new bubble while the tray
             // collapses smoothly in lockstep with the timeline (only when pinned at the tail so a
             // scrolled-up timeline never flies a bubble downward over the composer).
@@ -738,10 +732,8 @@ impl App {
     /// Records newly created child sessions synchronously on SSE (`data.ts:901-905`).
     fn apply_created(&mut self, ty: &str, data: &Value, sid: &str, now: i64) -> bool {
         if ty != "session.created" || sid.is_empty() { return false; }
-        self.pages.sync.note_born_live(sid);
-        let Some(parent) = data["parentID"].as_str().filter(|p| !p.is_empty()) else {
-            return false;
-        };
+        if rune::Tracked::untracked(&self.transcripts).contains_key(sid) { self.pages.sync.note_born_live(sid); }
+        let Some(parent) = data["parentID"].as_str().filter(|p| !p.is_empty()) else { return false };
         if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == sid) {
             if existing.parent.is_none() {
                 existing.parent = Some(Box::from(parent));

@@ -66,6 +66,11 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     fn shells(&self) -> &Shells;
     /// Background shells state (tracked write — callers only invoke when mutating).
     fn shells_mut(&mut self) -> &mut Shells;
+    /// Routed session currently displayed on screen (defaults to [`opencode_kernel::AppEnv::active_session_id`];
+    /// returns the held previous session while a cold open is still loading).
+    fn shown_session_id(&self) -> Option<&str> {
+        self.active_session_id()
+    }
 
     /// Metadata for session `id`, if loaded.
     fn session_info(&self, id: &str) -> Option<&SessionInfo>;

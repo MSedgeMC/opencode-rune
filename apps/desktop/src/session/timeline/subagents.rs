@@ -67,6 +67,10 @@ impl SubagentsHost for App {
         self.kernel.slots.get_mut(&SHELLS)
     }
 
+    fn shown_session_id(&self) -> Option<&str> {
+        self.shown_route_session()
+    }
+
     fn host_cache_id(&self) -> (u64, u64, u64) {
         (
             self.kernel.slots.cell_id(&SHELLS),

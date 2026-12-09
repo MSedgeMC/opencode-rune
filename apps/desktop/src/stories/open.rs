@@ -97,8 +97,8 @@ pub fn setup(s: &mut App, at: usize) {
             }));
         }
         if variant == 2 {
-            s.apply_event("session.created", &json!({ "info": { "id": TARGET, "parentID": "ses_open_previous", "title": "Subsystem Scout 3" } }));
             s.transcripts.insert(TARGET.into(), Transcript::new(TARGET.into(), all.clone()));
+            s.apply_event("session.created", &json!({ "sessionID": TARGET, "parentID": "ses_open_previous", "title": "Subsystem Scout 3" }));
         } else {
             s.transcripts.remove(TARGET);
         }
