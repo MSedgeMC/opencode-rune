@@ -512,7 +512,7 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
     let rows = session_view::scroller::scroller(format!("activity-scroll-{id}"))
         .bar(session_view::scroller::Bar::MenuScroll)
         .build::<H>(p, vp, list);
-    Some(build_panel_frame(host.knobs(), p, id, layout.width, layout.label, "panel-list-face", rows, reduced).on_press(|_: &mut H| {}))
+    Some(build_panel_frame(host, p, id, layout.width, layout.label, "panel-list-face", rows).on_press(|_: &mut H| {}))
 }
 
 struct PanelLayout {
@@ -604,15 +604,15 @@ fn build_subagent_row_shell(p: &Pal, it: &Running, name: String, model: Option<&
 }
 
 pub(crate) fn build_panel_frame(
-    knobs: &Knobs,
+    host: &dyn SubagentsHost,
     p: &Pal,
     id: &str,
     width: f32,
     label: impl Into<String>,
     face_key: &str,
     face: El,
-    reduced: bool,
 ) -> El {
+    let (knobs, reduced) = (host.knobs(), host.reduced_motion());
     let mut face = face.key(face_key);
     if !reduced {
         face = face.transition(

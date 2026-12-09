@@ -74,10 +74,7 @@ pub(super) fn composer_dock_with(s: &App, p: &Pal, inputs: impl std::hash::Hash)
         // Child/subagent sessions hide the prompt composer, queue, and free-limit panel, showing
         // only any active question/permission dock (mb-2) above the quiet `SubagentBar`
         // (`packages/app/src/session/composer/session-composer-region.tsx:41,68-111`).
-        let shown_route_id = match &*s.route {
-            Route::Session { id, .. } => Some(s.displayed_session(id).unwrap_or(id.as_str())),
-            _ => None,
-        };
+        let shown_route_id = s.shown_route_session();
         if let Some(shown_id) = shown_route_id
             && s.session(shown_id).is_some_and(|i| i.parent.is_some())
         {
@@ -141,6 +138,9 @@ fn composer_attachment_pairs(app: &App) -> Vec<(String, String)> {
 }
 
 impl session_view::dock::DockHost for App {
+    fn dock_session_id(&self) -> Option<&str> {
+        self.shown_route_session()
+    }
     fn dock(&self) -> &session_view::dock::Dock {
         self.kernel.slots.get(&crate::question::QUESTION)
     }
@@ -194,7 +194,7 @@ impl session_view::dock::DockHost for App {
         self.kernel.slots.get(&crate::permission::PERMISSION_SENT).busy(id)
     }
     fn dock_refocus(&self) -> bool {
-        self.subagent_page().is_none()
+        self.shown_route_session().is_none_or(|id| self.session(id).is_none_or(|i| i.parent.is_none()))
     }
     fn dock_shortcut(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         self.shortcut(ev, tx)
@@ -221,7 +221,7 @@ impl ComposerHost for App {
         &mut self.composer
     }
     fn composer_busy(&self) -> bool {
-        matches!(&*self.route, Route::Session { id, .. } if self.busy(id))
+        self.shown_route_session().is_some_and(|id| self.busy(id))
     }
     fn composer_send(&mut self, tx: &mut Tx) {
         self.send(tx);
@@ -405,7 +405,7 @@ impl ComposerHost for App {
     /// Desktop's (`composer/model.ts:113-120`): a shell example, a follow-up while the session
     /// works or has prompts queued, else the question.
     fn composer_placeholder(&self) -> String {
-        let queued = matches!(&*self.route, Route::Session { id, .. } if self.inbox_for(id).is_some_and(|i| i.queued().next().is_some()));
+        let queued = self.shown_route_session().is_some_and(|id| self.inbox_for(id).is_some_and(|i| i.queued().next().is_some()));
         if self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() {
             t!("prompt.placeholder.shell", example = "git status")
         } else if self.composer_busy() || queued {

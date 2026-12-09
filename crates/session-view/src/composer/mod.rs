@@ -647,6 +647,7 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
     {
         return box_el.children(face);
     }
+    let face_tr = if s.reduced_motion() { Transition::none() } else { s.composer_face_transition() };
     let card_base = col().key("composer-card").w_full().min_h(min_h).corners([RADIUS; 4]);
     let card_base = if held.is_some() { card_base.grow(1.0) } else { card_base };
     let underlay = if s.composer_border_underlay() { card_base.box_shadow(Pal::ring_out(p.bg_base)) } else { card_base };
@@ -654,7 +655,7 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
         .fill(composer_fill(p))
         .elevate(p.raised)
         .clip_soft(0.0)
-        .transition(s.composer_face_transition());
+        .transition(face_tr);
     let card = match face {
         Some(face) => card.children(face),
         None => card
@@ -678,7 +679,7 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
             .child(
                 col()
                     .key("editor")
-                    .transition(s.composer_face_transition())
+                    .transition(face_tr)
                     .w_full()
                     .shrink()
                     .grow(if held.is_some() { 1.0 } else { 0.0 })
@@ -778,7 +779,7 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
             .children((!docked || !s.composer_shell_mode()).then(||
                 row()
                     .key("toolbar")
-                    .transition(s.composer_face_transition())
+                    .transition(face_tr)
                     // `editor.tsx:424-462`: 44 tall, 8 in, the pickers 2 apart.
                     .h(44.0)
                     .px(8.0)

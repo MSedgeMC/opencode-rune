@@ -32,6 +32,10 @@ impl Transcripts {
         }
     }
     pub(crate) fn is_born_live(&self, id: &str) -> bool { self.born_live.contains(id) }
+    pub(crate) fn clear_born_live(&mut self) { self.born_live.clear(); self.born_order.clear(); }
+    pub(crate) fn forget_born_live(&mut self, id: &str) {
+        if self.born_live.remove(id) { self.born_order.retain(|k| k != id); }
+    }
     pub(crate) fn estimated_bytes(&self) -> usize {
         let orig = self.origins.capacity().saturating_mul(size_of::<(String, Origin)>() + 1)
             .saturating_add(self.origins.keys().fold(0usize, |a, k| a.saturating_add(k.capacity())));
@@ -59,8 +63,6 @@ impl Transcripts {
     }
     pub(super) fn forget(&mut self, id: &str) {
         self.origins.remove(id);
-        if self.born_live.remove(id) {
-            self.born_order.retain(|k| k != id);
-        }
+        self.forget_born_live(id);
     }
 }

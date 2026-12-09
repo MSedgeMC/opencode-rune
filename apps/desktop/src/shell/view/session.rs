@@ -98,7 +98,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
     let speech_listening = crate::speech::listening(s);
     let shells = s.kernel.slots.untracked(&crate::subagents::SHELLS);
     let shells_follow_ver = shells.follow.version();
-    let capsule_seen = shells.capsule_seen(id);
+    let capsule_seen = shells.capsule_seen(displayed.unwrap_or(id));
     let session_ver_id = crate::plugin_host::services::session_version(s, id);
     let shown_stamp = displayed.map(|shown| s.shown_transcript_stamp(shown));
     let shown_extras = displayed.map(|shown| {
@@ -288,7 +288,7 @@ fn pills(s: &App, p: &Pal, id: &str) -> Vec<El> {
     let capsule = (s.settings.background_activity != crate::settings::BackgroundActivity::Off).then(|| crate::subagents::capsule(s, p, id)).flatten();
     let gap = if capsule.is_some() { crate::jump::GAP } else { 0.0 };
     let pill_tr = if *s.appearance_state.reduced_motion {
-        rune::Transition::opacity()
+        rune::Transition::none()
     } else {
         rune::Transition::offset(0.0, 4.0)
             .combined(rune::Transition::opacity())

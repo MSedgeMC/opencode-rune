@@ -114,7 +114,7 @@ pub const PERMISSION_FOCUS: &str = "permission-card";
 /// Pending permissions eligible for the active page, in FIFO arrival order. A subagent's page
 /// shows its own and its descendants'.
 fn queue<S: DockHost>(s: &S) -> Vec<Pending> {
-    let Some(id) = s.active_session_id() else {
+    let Some(id) = s.dock_session_id() else {
         return Vec::new();
     };
     let pending = s.dock_pending(id);
@@ -136,7 +136,7 @@ fn queue<S: DockHost>(s: &S) -> Vec<Pending> {
 /// Reconciles the pinned permission request with the active session's FIFO queue. Only writes to
 /// `Dock` when the state actually changes so idle frames never dirty the tracked dock slot.
 pub fn sync<S: DockHost>(s: &mut S) -> bool {
-    let Some(session) = s.active_session_id() else {
+    let Some(session) = s.dock_session_id() else {
         if matches!(s.dock().permission, QueueState::Empty) {
             return false;
         }
@@ -189,7 +189,7 @@ pub fn sync<S: DockHost>(s: &mut S) -> bool {
 /// question stands in the composer's place or no permission waits. Keeps the pinned request until
 /// it leaves the queue, then advances to the oldest remaining request in FIFO order.
 fn active<S: DockHost>(s: &S) -> Option<(Pending, usize)> {
-    let id = s.active_session_id()?;
+    let id = s.dock_session_id()?;
     if super::question::id(s).is_some() {
         return None;
     }
@@ -217,7 +217,7 @@ pub fn asked<S: DockHost>(s: &S) -> Option<Pending> {
 /// Display label identifying the subagent session that raised a permission request when it
 /// differs from the currently viewed session.
 pub fn origin<S: DockHost>(s: &S, request_session: &str) -> Option<String> {
-    let active = s.active_session_id()?;
+    let active = s.dock_session_id()?;
     if request_session.is_empty() || request_session == active {
         return None;
     }
@@ -270,7 +270,8 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         .filter(|w| !w.trim().is_empty())
         .collect::<Vec<_>>()
         .join(". ");
-    let fade = || face_transition(s.knobs());
+    let reduced = s.reduced_motion();
+    let fade = || if reduced { rune::Transition::none() } else { face_transition(s.knobs()) };
     let mut header = row()
         .key("permission-header")
         .w_full()

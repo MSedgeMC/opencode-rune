@@ -653,9 +653,7 @@ impl crate::App {
         if self.route == crate::Route::here(id.clone()) && !page.history && let Some(cursor) = &page.cursor {
             let no_gaps = !self.pages.gaps.contains_key(id.as_str())
                 && !self.kernel.slots.untracked(&crate::events::STREAM_GAPS).0.contains_key(id.as_str());
-            let sse_complete = no_gaps && (self.pages.sync.is_born_live(id)
-                || self.transcripts.get(id).is_some_and(|t| t.messages.len() > page.messages.len() && matches!(t.messages.first(), Some(Message::User { .. }))));
-            if sse_complete { return; }
+            if no_gaps && self.pages.sync.is_born_live(id) { return; }
             let id = id.clone();
             let oldest = crate::context_window::oldest_position(&page.stubs);
             self.step_history(&id, HistoryEvent::Latest { key: page.key.clone(), cursor, oldest, now: Instant::now() }, tx);
@@ -784,11 +782,13 @@ impl crate::App {
 
     /// The event stream is back: the silence is over, whatever the open session's read says.
     pub(crate) fn stream_back(&mut self) {
+        self.pages.sync.clear_born_live();
         if let Some(pool) = &self.pages.pool { pool.forgive(); }
         self.tell_stall();
     }
 
-    pub(crate) fn stream_lost(&self) {
+    pub(crate) fn stream_lost(&mut self) {
+        self.pages.sync.clear_born_live();
         if let Some(pool) = &self.pages.pool { pool.clear_ready(); }
     }
 

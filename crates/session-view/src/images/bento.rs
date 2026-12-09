@@ -35,7 +35,10 @@ struct TileSlot {
 struct BlockSlot {
     w: Live<f32>,
     h: Live<f32>,
-    seen_many: bool,
+    count: usize,
+    prev_count: Option<usize>,
+    col_w: f32,
+    resized_only: bool,
     used: u64,
 }
 
@@ -46,50 +49,29 @@ struct BentoCache {
     tick: u64,
 }
 
+fn evict_lru<V>(map: &mut HashMap<String, V>, max: usize, keep: &str, used: impl Fn(&V) -> u64) {
+    if map.len() <= max {
+        return;
+    }
+    let mut order: Vec<(u64, String)> = map
+        .iter()
+        .filter(|(k, _)| k.as_str() != keep)
+        .map(|(k, v)| (used(v), k.clone()))
+        .collect();
+    order.sort_unstable();
+    let target = max * 3 / 4;
+    for (_, k) in order {
+        if map.len() <= target {
+            break;
+        }
+        map.remove(&k);
+    }
+}
+
 impl BentoCache {
     fn next_tick(&mut self) -> u64 {
         self.tick = self.tick.wrapping_add(1);
         self.tick
-    }
-
-    fn evict_tiles(&mut self, keep: &str) {
-        if self.tiles.len() <= MAX_TILE_SLOTS {
-            return;
-        }
-        let mut order: Vec<(u64, String)> = self
-            .tiles
-            .iter()
-            .filter(|(k, _)| k.as_str() != keep)
-            .map(|(k, v)| (v.used, k.clone()))
-            .collect();
-        order.sort_unstable();
-        let target = MAX_TILE_SLOTS * 3 / 4;
-        for (_, k) in order {
-            if self.tiles.len() <= target {
-                break;
-            }
-            self.tiles.remove(&k);
-        }
-    }
-
-    fn evict_blocks(&mut self, keep: &str) {
-        if self.blocks.len() <= MAX_BLOCK_SLOTS {
-            return;
-        }
-        let mut order: Vec<(u64, String)> = self
-            .blocks
-            .iter()
-            .filter(|(k, _)| k.as_str() != keep)
-            .map(|(k, v)| (v.used, k.clone()))
-            .collect();
-        order.sort_unstable();
-        let target = MAX_BLOCK_SLOTS * 3 / 4;
-        for (_, k) in order {
-            if self.blocks.len() <= target {
-                break;
-            }
-            self.blocks.remove(&k);
-        }
     }
 }
 
@@ -124,36 +106,73 @@ pub(crate) fn rest_trim(full_rest: bool) {
 }
 
 /// Binds a gallery block's outer `(bw, bh)` dimensions so live growth and placeholder->decoded
-/// aspect changes glide smoothly on `SLIDE` rather than snapping surrounding content.
-pub(crate) fn bind_block(gallery_key: &str, count: usize, bw: f32, bh: f32, animate: bool, block: El) -> El {
+/// aspect changes glide smoothly on `SLIDE`, while pure column-width resizes snap immediately.
+pub(crate) fn bind_block(
+    gallery_key: &str,
+    ready: &[bool],
+    col_w: f32,
+    bw: f32,
+    bh: f32,
+    animate: bool,
+    block: El,
+) -> El {
+    let count = ready.len();
+    let col_w = col_w.max(BASE);
     if !animate {
         CACHE.with_borrow_mut(|c| {
             if let Some(slot) = c.blocks.get_mut(gallery_key) {
+                let prev = slot.count;
+                for stale in count..prev {
+                    c.tiles.remove(&format!("{gallery_key}:{stale}"));
+                }
+                slot.prev_count = Some(prev);
+                slot.count = count;
+                slot.col_w = col_w;
+                slot.resized_only = false;
                 slot.w.snap(bw);
                 slot.h.snap(bh);
-                slot.seen_many |= count > 1;
             }
         });
         return block.size(bw, bh);
     }
     let (w, h) = CACHE.with_borrow_mut(|c| {
         let tick = c.next_tick();
+        let ready_changed = ready.iter().enumerate().any(|(idx, &r)| {
+            c.tiles.get(&format!("{gallery_key}:{idx}")).is_some_and(|t| t.was_ready != r)
+        });
         if let Some(slot) = c.blocks.get_mut(gallery_key) {
+            let prev = slot.count;
+            let resized_only = (slot.col_w - col_w).abs() > 1e-3 && count == prev && !ready_changed;
             slot.used = tick;
-            slot.seen_many |= count > 1;
-            slot.w.set(bw);
-            slot.h.set(bh);
-            return (slot.w.clone(), slot.h.clone());
+            slot.prev_count = Some(prev);
+            slot.count = count;
+            slot.col_w = col_w;
+            slot.resized_only = resized_only;
+            if resized_only {
+                slot.w.snap(bw);
+                slot.h.snap(bh);
+            } else {
+                slot.w.set(bw);
+                slot.h.set(bh);
+            }
+            let pair = (slot.w.clone(), slot.h.clone());
+            for stale in count..prev {
+                c.tiles.remove(&format!("{gallery_key}:{stale}"));
+            }
+            return pair;
         }
         let slot = BlockSlot {
             w: Live::new(bw),
             h: Live::new(bh),
-            seen_many: count > 1,
+            count,
+            prev_count: None,
+            col_w,
+            resized_only: false,
             used: tick,
         };
         let pair = (slot.w.clone(), slot.h.clone());
         c.blocks.insert(gallery_key.to_owned(), slot);
-        c.evict_blocks(gallery_key);
+        evict_lru(&mut c.blocks, MAX_BLOCK_SLOTS, gallery_key, |v| v.used);
         pair
     });
     block.size(bw, bh).live_width(w.smooth_with(SLIDE)).live_height(h.smooth_with(SLIDE))
@@ -212,12 +231,21 @@ pub(crate) fn bind_tile(
     }
     let (rect_live, w_live, h_live, pix_live, appended) = CACHE.with_borrow_mut(|c| {
         let tick = c.next_tick();
-        let gallery_seen = c.blocks.get(gallery_key).is_some_and(|b| b.used + 1 >= tick && (b.seen_many || idx > 0));
+        let (prev_count, resized_only) = c
+            .blocks
+            .get(gallery_key)
+            .map_or((None, false), |b| (b.prev_count, b.resized_only));
         if let Some(s) = c.tiles.get_mut(&slot_key) {
             s.used = tick;
-            s.rect.set(target);
-            s.w.set(w);
-            s.h.set(h);
+            if resized_only {
+                s.rect.snap(target);
+                s.w.snap(w);
+                s.h.snap(h);
+            } else {
+                s.rect.set(target);
+                s.w.set(w);
+                s.h.set(h);
+            }
             if ready && !s.was_ready {
                 s.pix_op.set(1.0);
                 s.was_ready = true;
@@ -227,6 +255,7 @@ pub(crate) fn bind_tile(
             }
             return (s.rect.clone(), s.w.clone(), s.h.clone(), s.pix_op.clone(), false);
         }
+        let appended = prev_count.is_some_and(|prev| idx >= prev);
         let s = TileSlot {
             rect: Live::new(target),
             w: Live::new(w),
@@ -235,9 +264,9 @@ pub(crate) fn bind_tile(
             was_ready: ready,
             used: tick,
         };
-        let out = (s.rect.clone(), s.w.clone(), s.h.clone(), s.pix_op.clone(), gallery_seen && idx > 0);
+        let out = (s.rect.clone(), s.w.clone(), s.h.clone(), s.pix_op.clone(), appended);
         c.tiles.insert(slot_key.clone(), s);
-        c.evict_tiles(&slot_key);
+        evict_lru(&mut c.tiles, MAX_TILE_SLOTS, &slot_key, |v| v.used);
         out
     });
     if let Some(img) = img {

@@ -31,6 +31,7 @@ impl State {
     /// subsequent reads start from a clean cursor-less page.
     pub(crate) fn invalidate_cursors(&mut self, id: &str) {
         let server = self.server().to_owned();
+        self.sync.forget_born_live(id);
         self.histories.forget(&server, id);
         self.gaps.remove(id);
         self.remove_bridge(id);
@@ -239,6 +240,14 @@ impl crate::App {
         match self.opening.as_ref().filter(|o| o.id == id && !o.loading()) {
             Some(o) => match &o.from { crate::Route::Session { id: from, .. } => Some(from), _ => None },
             None => Some(id),
+        }
+    }
+
+    /// Routed session currently shown on screen (holding the previous session during a cold open).
+    pub(crate) fn shown_route_session(&self) -> Option<&str> {
+        match &*self.route {
+            crate::Route::Session { id, .. } => Some(self.displayed_session(id).unwrap_or(id.as_str())),
+            _ => None,
         }
     }
 

@@ -737,7 +737,7 @@ pub fn toggle_group_with<S: TimelineHost>(key: String, hint: f32) -> impl Fn(&mu
 pub fn toggle_group_rows<S: TimelineHost>(key: String, hint: f32, rows: usize) -> impl Fn(&mut S, &mut Tx) + 'static {
     move |s: &mut S, tx: &mut Tx| {
         let open = s.expanded().contains(&key);
-        if springing(s) && !open && let Some(skip) = pinned_tail_skip(s, rows) {
+        if springing(s) && !open && let Some(skip) = pinned_tail_skip(s, rows).or_else(|| s.expanded().opening_tail_skip(&key)) {
             let until = s.clock() + open_tail_secs(s.knobs());
             let _ = s.expanded_mut().step(&key, Event::OpenTail { until, skip });
             // Land the sticky header's opaque `bg_base` fill immediately so steps rising under it

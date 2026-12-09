@@ -370,10 +370,7 @@ impl Feature<App> for SubagentsFeature {
                 return false;
             }
             let changed = shells::poll(s, tx);
-            let active = match &*s.route {
-                crate::Route::Session { id, .. } => Some(id.as_str()),
-                _ => None,
-            };
+            let active = s.shown_route_session();
             if shells::sync_capsule(s, active)
                 && !matches!(s.kernel.slots.untracked(&crate::events::TAIL_CHANGE), crate::events::TailChange::Page)
                 && session_view::TimelineHost::smooth_timeline(s)

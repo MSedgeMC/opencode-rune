@@ -156,7 +156,6 @@ pub fn end<H: SubagentsHost + 'static>(host: &H, p: &Pal, key: &str, kind: Kind,
 /// first line, run time and Stop (or how it ended) over its live output or script code, on the
 /// code face over the page's fill.
 pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<El> {
-    let reduced = host.reduced_motion();
     if let Some((sc, phase, code, back_lit)) = host.shells().activity.shown_script() {
         let back = build_back_button_shell(p, back_lit)
             .on_hover_change(|s: &mut H, inside, _: &mut Tx| back_hover_changed(s, inside))
@@ -188,11 +187,11 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
             empty_label: opencode_i18n::t!("ui.tool.execute.running"),
         };
         let scroller_key = format!("script-output-{id}-{}", sc.id);
-        let (header, output_box, output_inner) = build_detail_sections(host, p, content, back, status, reduced);
+        let (header, output_box, output_inner) = build_detail_sections(host, p, content, back, status);
         let output = session_view::scroller::scroller(scroller_key).build::<H>(p, output_box, output_inner);
         let face = col().w_full().padding(PANEL_PAD).child(header).child(output);
         let label = opencode_i18n::t!("ui.timeline.script.title");
-        return Some(crate::build_panel_frame(host.knobs(), p, id, WIDE, label, "panel-detail-face", face, reduced).on_press(|_: &mut H| {}));
+        return Some(crate::build_panel_frame(host, p, id, WIDE, label, "panel-detail-face", face).on_press(|_: &mut H| {}));
     }
     let (sh, phase, read, back_lit) = host.shells().activity.shown()?;
     let back = build_back_button_shell(p, back_lit)
@@ -212,12 +211,12 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
             }
         }
     };
-    let (header, output_box, output_inner) = build_panel_sections(host, p, sh, phase, read, back, status, reduced);
+    let (header, output_box, output_inner) = build_panel_sections(host, p, sh, phase, read, back, status);
     // `session-activity-shell-output`: a plain `overflow-y: auto` box's bar (`activity-chips.css:207-212`).
     let output = session_view::scroller::scroller(format!("shell-output-{id}")).stick_bottom().build::<H>(p, output_box, output_inner);
     let face = col().w_full().padding(PANEL_PAD).child(header).child(output);
     let label = opencode_i18n::t!("session.activity.section.shells");
-    Some(crate::build_panel_frame(host.knobs(), p, id, WIDE, label, "panel-detail-face", face, reduced).on_press(|_: &mut H| {}))
+    Some(crate::build_panel_frame(host, p, id, WIDE, label, "panel-detail-face", face).on_press(|_: &mut H| {}))
 }
 
 fn slide_or_cut(host: &dyn SubagentsHost, tx: &mut Tx) {
@@ -412,7 +411,7 @@ struct DetailContent<'a> {
     empty_label: &'static str,
 }
 
-fn build_panel_sections(host: &dyn SubagentsHost, p: &Pal, sh: &Shell, phase: Phase, read: &tail::Text, back: El, status: El, reduced: bool) -> (El, El, El) {
+fn build_panel_sections(host: &dyn SubagentsHost, p: &Pal, sh: &Shell, phase: Phase, read: &tail::Text, back: El, status: El) -> (El, El, El) {
     let completed = match phase {
         Phase::Ended(e) => Some(e.completed),
         _ => None,
@@ -429,11 +428,11 @@ fn build_panel_sections(host: &dyn SubagentsHost, p: &Pal, sh: &Shell, phase: Ph
         body: (!tail.trim().is_empty()).then_some(tail),
         empty_label: opencode_i18n::t!("session.activity.shell.empty"),
     };
-    build_detail_sections(host, p, content, back, status, reduced)
+    build_detail_sections(host, p, content, back, status)
 }
 
-fn build_detail_sections(host: &dyn SubagentsHost, p: &Pal, content: DetailContent<'_>, back: El, status: El, reduced: bool) -> (El, El, El) {
-    let slide = session_view::roll::SLIDE;
+fn build_detail_sections(host: &dyn SubagentsHost, p: &Pal, content: DetailContent<'_>, back: El, status: El) -> (El, El, El) {
+    let (reduced, slide) = (host.reduced_motion(), session_view::roll::SLIDE);
     let ms = match content.completed {
         Some(done) => Some(done - content.started),
         None => Some(panel_clock(host) - content.started),
