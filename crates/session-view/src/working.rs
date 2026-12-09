@@ -429,18 +429,6 @@ fn eval_sync<S: TimelineHost>(
     let active_has_prose = turn_info.is_some_and(|(_, r)| r.is_some());
     let separate = s.timeline_detail().placement(crate::detail::Category::Thinking) == crate::detail::Placement::Separate;
     let active_run = active_sid.filter(|_| active_live).map(|id| (id, s.run_state(id)));
-    let held_for_drain = active_sid
-        .filter(|_| !active_live && active_draining)
-        .and_then(|id| {
-            let calm = w.settling_activity(id)?;
-            (!(separate && calm == LiveActivity::Thinking)).then(|| (id, words_for(s, Some(calm))))
-        });
-    let raw = active_run
-        .and_then(|(id, run)| {
-            // Where Thinking stands apart, `Block::Thought { live: true }` stands in for the status lane.
-            (!(separate && run.activity() == Some(LiveActivity::Thinking))).then(|| (id, status(s, run)))
-        })
-        .or(held_for_drain);
     let handoff_next = match (&w.handoff, active_sid, turn_info) {
         (cur, Some(sid), Some((rk, r))) if active_live || active_draining => {
             if matches!(cur, Handoff::Active { session, run_key, saw_reply } if session == sid && run_key == rk && *saw_reply == r.is_some()) {
@@ -467,6 +455,18 @@ fn eval_sync<S: TimelineHost>(
         HandoffNext::Idle | HandoffNext::Settled(..) => true,
         HandoffNext::Active(..) | HandoffNext::Settling(..) => false,
     };
+    let held_for_drain = active_sid
+        .filter(|_| !active_live && !next_idle_or_settled)
+        .and_then(|id| {
+            let calm = w.settling_activity(id)?;
+            (!(separate && calm == LiveActivity::Thinking)).then(|| (id, words_for(s, Some(calm))))
+        });
+    let raw = active_run
+        .and_then(|(id, run)| {
+            // Where Thinking stands apart, `Block::Thought { live: true }` stands in for the status lane.
+            (!(separate && run.activity() == Some(LiveActivity::Thinking))).then(|| (id, status(s, run)))
+        })
+        .or(held_for_drain);
     let working_exit = active_sid
         .filter(|sid| !active_live && !active_draining && next_idle_or_settled && w.fades.working.is_in_for(sid))
         .map_or(WorkingExit::None, |sid| {
@@ -492,7 +492,7 @@ fn eval_sync<S: TimelineHost>(
         && match (&w.shown, words) {
             (Some((a, _)), Some((b, _))) => a != b,
             (None, Some(_)) => true,
-            (_, None) => fades_resting || !w.last_since.as_ref().is_some_and(|(id, _)| Some(id.as_str()) == active_sid),
+            (_, None) => (next_idle_or_settled && fades_resting) || !w.last_since.as_ref().is_some_and(|(id, _)| Some(id.as_str()) == active_sid),
         };
     let is_live = |id: &str| if active_sid == Some(id) { active_live } else { s.is_session_live(id) };
     let mut quiet = !steady_changed && same_words && same_activity && same_since && !reset_relabel
