@@ -80,7 +80,7 @@ pub(crate) fn peer_session_value(
         && let Some(peer) = crate::servers::runtime::peer(key)
         && let Some(Some((info, busy, msgs))) = peer.with_data(|sessions, running, transcripts| {
             sessions.iter().find(|s| s.id == id).map(|s| {
-                (s.clone(), running.contains(&s.id), transcripts.get(&s.id).map(|t| t.messages.len()))
+                (s.clone(), running.contains(s.id.as_str()), transcripts.get(s.id.as_str()).map(|t| t.messages.len()))
             })
         })
     {
@@ -111,8 +111,8 @@ pub(crate) fn push_peer_sessions(
                 .iter()
                 .filter(|s| dir_filter.is_none_or(|d| s.directory == d))
                 .map(|s| {
-                    let busy = running.contains(&s.id);
-                    let msgs = transcripts.get(&s.id).map(|t| t.messages.len());
+                    let busy = running.contains(s.id.as_str());
+                    let msgs = transcripts.get(s.id.as_str()).map(|t| t.messages.len());
                     (s.clone(), busy, msgs)
                 })
                 .collect()
@@ -165,8 +165,7 @@ fn server_endpoint_record(
         return None;
     }
     let url = sanitize_endpoint_url(raw_url)?;
-    let same_machine = target.is_sidecar()
-        || reg.as_ref().is_some_and(|e| e.conn.local(own_url))
+    let same_machine = reg.as_ref().is_some_and(|e| e.conn.local(own_url))
         || live.as_ref().is_some_and(|s| s.is_local());
     Some(spec::ServerEndpointInfo { key: server_id(&target), url, same_machine })
 }
@@ -242,7 +241,7 @@ pub(super) fn session_status_for(
         "waiting-question"
     } else if busy {
         "busy"
-    } else if has_error || info.outcome.as_deref() == Some("failed") {
+    } else if has_error || info.outcome_str() == Some("failed") {
         "error"
     } else {
         "idle"
@@ -258,11 +257,12 @@ fn peer_session_record(
 ) -> JsResult<TypedVal<spec::Session>> {
     let status = if busy {
         spec::SessionStatus::Busy
-    } else if info.outcome.as_deref() == Some("failed") {
+    } else if info.outcome_str() == Some("failed") {
         spec::SessionStatus::Error
     } else {
         spec::SessionStatus::Idle
     };
+    let model = info.model.as_deref();
     let mut h = std::hash::DefaultHasher::new();
     (
         &info.title,
@@ -271,30 +271,29 @@ fn peer_session_record(
         busy,
         status.as_str(),
         messages,
-        &info.model.provider,
-        &info.model.id,
-        &info.model.variant,
+        model.map_or("", |m| m.provider.as_str()),
+        model.map_or("", |m| m.id.as_str()),
+        model.map_or("", |m| m.variant.as_str()),
         &info.agent,
     )
         .hash(&mut h);
     let version = h.finish();
     TypedVal::snapshot(ctx, &format!("session:{}:{}", server_id(key), info.id), version, || {
-        let has_model = !info.model.id.is_empty();
+        let has_model = model.is_some_and(|m| !m.id.is_empty());
         Ok(spec::Session {
-            id: info.id.clone(),
+            id: info.id.to_string(),
             server_id: server_id(key),
             directory: info.directory.clone(),
-            title: info.title.clone(),
-            parent_id: info.parent.clone(),
+            title: info.title.to_string(),
+            parent_id: info.parent.as_deref().map(str::to_owned),
             project_id: (!info.project.is_empty() && info.project != "global")
-                .then(|| info.project.clone()),
-            agent: (!info.agent.is_empty()).then(|| info.agent.clone()),
-            variant: (!info.model.variant.is_empty() && info.model.variant != "default")
-                .then(|| info.model.variant.clone()),
+                .then(|| info.project.as_str().to_owned()),
+            agent: (!info.agent.is_empty()).then(|| info.agent.as_str().to_owned()),
+            variant: model.and_then(|m| (!m.variant.is_empty() && m.variant != "default").then(|| m.variant.clone())),
             busy,
             version: (version >> 11) as i64,
-            provider_id: has_model.then(|| info.model.provider.clone()),
-            model_id: has_model.then(|| info.model.id.clone()),
+            provider_id: has_model.then(|| model.map(|m| m.provider.clone()).unwrap_or_default()),
+            model_id: has_model.then(|| model.map(|m| m.id.clone()).unwrap_or_default()),
             created: Some(info.created as f64),
             updated: Some(info.updated as f64),
             messages: messages.map(|m| m as i64),
@@ -379,8 +378,7 @@ impl servers_binding::Service for ServersHost {
                             Kind::Plugin(rec) if !rec.label.is_empty() => Some(rec.label.clone()),
                             _ => None,
                         };
-                        let local = x.key.is_sidecar()
-                            || x.connection.as_ref().is_some_and(|c| c.local(own.as_deref()));
+                        let local = x.connection.as_ref().is_some_and(|c| c.local(own.as_deref()));
                         let version = opencode_servers::health::version(x.health.as_ref())
                             .map(str::to_owned);
                         (
@@ -484,13 +482,8 @@ impl theme_binding::Service for ThemeHost {
     fn is_dark(&self, _ctx: &mut HostCtx<'_>) -> JsResult<bool> {
         with_app("Theme.IsDark", |app| Ok(app.plugins.dark.get()))
     }
-}
 
-/// Builds the `Theme` service object (`Current`, `IsDark`, `Resolve`, `Font`, `Changed`).
-pub(super) fn build_theme(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
-    theme_binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(ThemeHost))?;
-    method(ctx, obj, theme_binding::KEY_RESOLVE.as_str(), |ctx, args| {
-        let color = arg_str(ctx, args, 0)?;
+    fn resolve(&self, _ctx: &mut HostCtx<'_>, color: String) -> JsResult<Encoded<String>> {
         let dark = with_app("Theme.Resolve", |app| Ok(app.plugins.dark.get()))?;
         let c = if color.starts_with('#') {
             match spec::ColorSpec::parse(&color) {
@@ -503,8 +496,13 @@ pub(super) fn build_theme(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsR
             crate::plugin_host::vm::palette(&color, dark)
         };
         let c = c.unwrap_or(rune::Color::TRANSPARENT);
-        Ok(ctx.new_str(&c.hex()))
-    });
+        Ok(c.hex().into())
+    }
+}
+
+/// Builds the `Theme` service object (`Current`, `IsDark`, `Resolve`, `Font`, `Changed`).
+pub(super) fn build_theme(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
+    theme_binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(ThemeHost))?;
     // Handwritten opt-out (`rust: false`): falls back to `"Inter"` for any non-`"mono"` string.
     method(ctx, obj, theme_binding::KEY_FONT.as_str(), |ctx, args| {
         let family = arg_str(ctx, args, 0)?;
@@ -512,7 +510,7 @@ pub(super) fn build_theme(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsR
     });
     lazy_signals(ctx, vmx, obj, theme_binding::SERVICE, theme_binding::SIGNALS)
 }
-type ModelsVersionCache = (opencode_kit::servers::ServerKey, (u32, u64), (u32, u64), u64);
+type ModelsVersionCache = (opencode_kit::servers::ServerKey, (u64, u64), (u64, u64), u64);
 
 thread_local! {
     static MODELS_VERSION: std::cell::RefCell<Option<ModelsVersionCache>> = const { std::cell::RefCell::new(None) };

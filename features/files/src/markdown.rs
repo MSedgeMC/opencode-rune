@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use opencode_code_view::CodeDocState;
-use rune::{El, Icon, Tx, col, el, memo};
+use rune::{El, Icon, Tx, col, memo};
 use rune_kit::Markdown;
 use rune_kit::markdown::Case;
 use serde_json::Value;
@@ -266,7 +266,7 @@ pub fn rendered<H: FilesHost + 'static>(
     let shown = view.map_or_else(PropertiesShown::default, |v| v.properties);
     let body = memo(
         format!("md-body-{sid}-{path}"),
-        (doc.keys_rev, doc.rev, p.theme, p.generation, p.dark, opencode_ui::readability::stamp(), opencode_i18n::locale().id(), find_ver, paths.map(|c| c.rev), shown),
+        (doc.keys_rev, doc.rev, p.theme, p.generation, p.dark, opencode_ui::readability::stamp(), opencode_i18n::locale().id(), crate::link_tip::version(), find_ver, paths.map(|c| c.rev), shown),
         || {
             let (sid_link, path_link) = (sid.to_owned(), path.to_owned());
             let base = std::rc::Rc::new(opencode_kit::path::parent(path).to_owned());
@@ -295,9 +295,11 @@ pub fn rendered<H: FilesHost + 'static>(
                 .selectable(true)
                 // Official Markdown sets `overflow-wrap: break-word` (`packages/session-ui/src/components/markdown.css:54`).
                 .wrap_anywhere(true)
+                .on_link_key((sid, path))
                 .on_link_tx(move |s: &mut H, url: &str, tx: &mut Tx| {
                     crate::links::open_link(s, &sid_link, Some(&path_link), url, tx);
                 })
+                .link_help_key((base.as_str(), crate::link_tip::version(), opencode_i18n::locale().id()))
                 .link_help({
                     let base = base.clone();
                     move |url| crate::link_tip::tip(url, base.as_str())
@@ -306,7 +308,7 @@ pub fn rendered<H: FilesHost + 'static>(
                     let found = found.clone();
                     move |code| found.contains(code).then(|| code.to_owned())
                 })
-                .build(kit(p));
+                .build(&kit(p));
             match &split.properties {
                 Some(list) => col().w_full().child(crate::frontmatter::view::<H>(p, sid, path, list, shown)).child(text),
                 None => text,
@@ -350,9 +352,9 @@ pub fn rendered<H: FilesHost + 'static>(
             .radius(8.0)
             .fill(p.bg_base)
             .elevate(p.raised)
-            .child(col().w_full().grow(1.0).min_h(0.0).clip_rounded(8.0).child(scroll))
-            // The ring paints above the text and the bar, as `document-surface.css`'s `::after` does.
-            .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(8.0).border(0.5, p.border));
+            // `p.raised` already supplies the 0.5 pt outer ring; omit `document-surface.css`'s
+            // inner `::after` border so the sheet does not paint two adjacent 0.5 pt rings.
+            .child(col().w_full().grow(1.0).min_h(0.0).clip_rounded(8.0).child(scroll));
         // `[data-document-surface-inset]`: 1 pt above keeps the raised shadow's top edge.
         return col().key(pane).w_full().grow(1.0).min_h(0.0).px(gutter).pt(1.0).pb(foot).fill(p.layer1).child(sheet);
     }

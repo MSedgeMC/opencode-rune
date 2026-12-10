@@ -30,7 +30,7 @@ const NOTICE_TARGET: rune::TextStyle = rune::TextStyle::new(12.0, 440.0).lh(20.0
 pub fn view_bars(s: &App, p: &Pal, tab_id: u64) -> Vec<El> {
     let Some(tab) = s.workspace_panes.browser.host.tab(tab_id) else { return Vec::new() };
     let mut out = Vec::new();
-    let k = kit(p);
+    let k = &kit(p);
 
     if let Some(reason) = tab.prompts.blocked_guard_notice.as_ref()
         && (tab.prompts.agent_driven || matches!(reason, browser_pane::BlockedGuardReason::Passkey { .. }))
@@ -83,7 +83,7 @@ pub fn view_bars(s: &App, p: &Pal, tab_id: u64) -> Vec<El> {
                 .size(rune_kit::ButtonSize::Small)
                 // The import opens on the page's site, chosen already only in a tab of the person's;
                 // the notice stays until an import brings cookies (`panel.tsx:603-618`).
-                .on_press_tx(move |app: &mut App, tx: &mut Tx| {
+                .on_press(move |app: &mut App, tx: &mut Tx| {
                     let Some(tab) = app.workspace_panes.browser.host.tab(tab_id).filter(|t| t.prompts.blocked_guard_armed()) else {
                         return;
                     };
@@ -314,7 +314,7 @@ pub fn view_bars(s: &App, p: &Pal, tab_id: u64) -> Vec<El> {
 /// Centered in-pane modal (JS dialog or HTTP auth) rendered over the page surface.
 pub fn view_modal(s: &App, p: &Pal, tab_id: u64) -> Option<El> {
     let tab = s.workspace_panes.browser.host.tab(tab_id)?;
-    let k = kit(p);
+    let k = &kit(p);
     let ui = s.kernel.slots.get(&BROWSER_PROMPTS);
 
     if let DialogGate::Open { dialog, queue, repeat, .. } = &tab.prompts.dialog {
@@ -635,7 +635,6 @@ fn modal_frame(
         .padding(16.0)
         .radius(12.0)
         .fill(p.layer1)
-        .border(1.0, p.border)
         .elevate(p.overlay)
         .on_key(move |s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
             handle_modal_key(s, tab_id, ev, tx, true)
@@ -648,7 +647,7 @@ fn modal_frame(
         .padding(16.0)
         .fill(p.scrim)
         // Swallow clicks on the dimmed page and keep keyboard focus inside the dialog (`prompts.tsx:174`).
-        .on_press_tx(move |_app: &mut App, tx: &mut Tx| {
+        .on_press(move |_app: &mut App, tx: &mut Tx| {
             if !super::is_modal_key(tx.focused()) {
                 tx.focus(refocus_key, false);
             }

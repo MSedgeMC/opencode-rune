@@ -94,7 +94,7 @@ fn ticking(s: &mut App, tx: &mut Play<App>) {
         crate::stories::timeline::agent::spawn(s, tx);
         let now = *s.now_ms;
         let parent = s.fixture_run.fixture["open"].as_str().map(str::to_owned);
-        if let Some(c) = s.sessions.iter_mut().rev().find(|x| x.parent.is_some() && x.parent == parent) {
+        if let Some(c) = s.sessions.iter_mut().rev().find(|x| x.parent.is_some() && x.parent.as_deref() == parent.as_deref()) {
             c.created = now - 7_500;
         }
     });
@@ -107,12 +107,11 @@ fn ticking(s: &mut App, tx: &mut Play<App>) {
             if let Some(i) = s.sessions.iter_mut().find(|x| x.id == id) {
                 i.cost += add;
             }
-            let last = s.transcripts.get_mut(&id).and_then(|t| t.messages.iter_mut().rev().find_map(|m| match m {
-                Message::Assistant(a) => a.tokens.as_mut().filter(|t| t.context() > 0),
+            if let Some(a) = s.transcripts.get_mut(&id).and_then(|t| t.messages.iter_mut().rev().find_map(|m| match m {
+                Message::Assistant(a) if a.tokens().is_some_and(|t| t.context() > 0) => Some(a),
                 _ => None,
-            }));
-            if let Some(t) = last {
-                t.input += 2_300;
+            })) {
+                a.update_tokens(|t| t.input += 2_300);
             }
         });
     }

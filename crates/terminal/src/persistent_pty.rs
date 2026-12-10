@@ -10,20 +10,22 @@
 //! this worker feeds them and carries out what they return. It sleeps on the socket and its
 //! commands together (`inbox.rs`): an idle terminal's thread never runs.
 
+#![forbid(unsafe_code)]
+
 use std::io::ErrorKind;
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::TcpStream;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
-use rune::time::Instant;
+use rune_core::time::Instant;
 
 use opencode_kit::client::Server;
 use opencode_kit::persistent_pty::PersistentPtySnapshot;
 #[cfg(not(target_arch = "wasm32"))]
 use opencode_kit::persistent_pty::attachment_id;
-use rune::Waker;
-use rune::machine::Effects;
+use rune_core::Waker;
+use rune_core::machine::Effects;
 use serde_json::Value;
 use tungstenite::Message;
 #[cfg(not(target_arch = "wasm32"))]
@@ -135,10 +137,7 @@ pub(crate) fn run_persistent_worker(
             finish(&shared, &waker, status);
         }
         None => {
-            let mut ws = ws.into_inner();
-            tcp(&ws).set_nonblocking(false).ok();
-            ws.close(None).ok();
-            ws.flush().ok();
+            ws.close_blocking();
         }
     }
 }
@@ -368,7 +367,7 @@ impl Worker<'_> {
             self.screen.show(self.shared, self.waker, reply);
         }
         if !more {
-            self.screen.tick_idle();
+            self.screen.tick_idle(self.shared);
         }
         (Flow::Continue, more)
     }

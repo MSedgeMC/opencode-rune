@@ -2,16 +2,21 @@
 //! `ModeSketch` and `ModeCheck`, `interface-mode.css`; one style for both since opencode#65800):
 //! a 120 pt card whose window shows only its navigation and fades into the card's name.
 
+use opencode_i18n::t;
 use opencode_ui::focus::FocusExt;
 use opencode_ui::palette::{Pal, kit};
-use rune::{Color, Direction, El, col, el, row, text};
+use rune::{Color, Direction, El, Tx, col, el, row, text};
+
+use crate::host::SettingsHost;
+use crate::prefs::{Choice as _, Navigation};
+use crate::types::TabLayout;
 
 /// The card's name (`interface-mode-name`, `navigation-mode-name`): 12 pt, medium (530), the
 /// compact line height.
 const NAME: rune::TextStyle = rune::TextStyle::new(12.0, 530.0).lh(16.0);
 
 /// The cards' distance in their row (`gap: 10px`).
-pub(crate) const GAP: f32 = 10.0;
+const GAP: f32 = 10.0;
 
 /// The window's height (`height: 56px`); the name starts 14 pt above its foot.
 const WINDOW_H: f32 = 56.0;
@@ -44,7 +49,8 @@ const LIST_ROWS: [Line; 6] = [Line::Heading, Line::Session, Line::Session, Line:
 /// and a 1 pt border that takes its room, 78 pt tall. The chosen card has a 2 pt neutral border
 /// and a check outside its corner, so it never reads as the blue keyboard ring.
 pub(crate) fn card(p: &Pal, key: &'static str, label: &'static str, sketch: Sketch, checked: bool) -> El {
-    let c = &kit(p).c;
+    let k = kit(p);
+    let c = &k.c;
     let ease = rune::Curve::tween(0.12, rune::Easing::cubic(0.25, 0.1, 0.25, 1.0));
     let name = text(label).font(NAME).color(if checked { c.text_base } else { c.text_muted }).group_color(c.text_base).truncate();
     let place = |e: El| e.pin(Some(10.0), Some(10.0), Some(10.0), None).h(WINDOW_H);
@@ -91,8 +97,8 @@ pub(crate) fn card(p: &Pal, key: &'static str, label: &'static str, sketch: Sket
         .hover_group()
         .hover_motion(opencode_ui::style::INSTANT, opencode_ui::style::INSTANT)
         .child(body)
-        .child(ring("border", c.border_muted, 1.0).group_opacity(1.0, 0.0))
-        .child(ring("hover-border", c.border_strong, 1.0).group_opacity(0.0, 1.0))
+        .children((!checked).then(|| ring("border", c.border_muted, 1.0).group_opacity(1.0, 0.0)))
+        .children((!checked).then(|| ring("hover-border", c.border_strong, 1.0).group_opacity(0.0, 1.0)))
         .child(ring("checked-border", c.border_strong, 2.0).opacity(if checked { 1.0 } else { 0.0 }).opacity_motion(ease))
         .children(checked.then(|| check_badge(p)))
 }
@@ -101,7 +107,8 @@ pub(crate) fn card(p: &Pal, key: &'static str, label: &'static str, sketch: Sket
 /// with `text-contrast` inked, in a 2 pt ring of `layer-01` (opencode#65757). Official's `-7px` counts from
 /// inside the card's 1 px border, so the badge sits 6 pt outside the card's edge (measured in both apps).
 fn check_badge(p: &Pal) -> El {
-    let c = &kit(p).c;
+    let k = kit(p);
+    let c = &k.c;
     el().key("check")
         .pin(None, Some(-6.0), Some(-6.0), None)
         .size(16.0, 16.0)
@@ -117,7 +124,8 @@ fn check_badge(p: &Pal) -> El {
 /// `layer-01`, its navigation on `layer-02`, the chosen tab or row brightest; hairlines only
 /// finish the edges. Only the chosen card shows accent.
 fn window(p: &Pal, sketch: Sketch, checked: bool) -> El {
-    let c = &kit(p).c;
+    let k = kit(p);
+    let c = &k.c;
     let accent = |f: f32| c.bg_accent.alpha(f * c.bg_accent.a);
     let frame = |inner: El| inner.key("sketch").corners([5.0, 5.0, 0.0, 0.0]).clip_corners([5.0, 5.0, 0.0, 0.0]).fill(c.layer_01).box_shadow(Pal::ring_in(c.border_muted));
     // `[data-active]`: its own fill in a hairline, or 40% accent and no hairline on the chosen card.
@@ -177,4 +185,51 @@ fn window(p: &Pal, sketch: Sketch, checked: bool) -> El {
         }
     };
     frame(row()).child(list)
+}
+
+/// Shared radiogroup container for 120 pt layout/navigation mode cards (`gap: 10px`).
+pub(crate) fn group(key: &'static str, label: &'static str) -> El {
+    row()
+        .key(key)
+        .role("radiogroup")
+        .label_static(label)
+        .focus_group()
+        .gap(GAP)
+        .shrink()
+        .min_w(0.0)
+}
+
+/// Settings › General › Interface layout (`TabLayoutSetting`): three 120 pt radio cards.
+pub(crate) fn interface_control<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
+    let current = s.tab_layout();
+    let g = group("interface-mode", t!("settings.general.row.interfaceMode.title"));
+    let g = if crate::rows_wrap() { g.w_full().max_w(3.0 * 120.0 + 2.0 * GAP) } else { g };
+    TabLayout::ALL.into_iter().fold(g, |r, layout| {
+        let (key, sketch) = match layout {
+            TabLayout::Horizontal => ("interface-mode-top", Sketch::Top),
+            TabLayout::Vertical => ("interface-mode-side", Sketch::Side),
+            TabLayout::Inbox => ("interface-mode-inbox", Sketch::Inbox),
+        };
+        r.child(card(p, key, layout.label(), sketch, layout == current).on_press(move |s: &mut H, tx: &mut Tx| s.set_tab_layout(layout, tx)))
+    })
+}
+
+/// Settings › Preferences › Navigation (`NavigationSetting`, under Experimental › Consolidated):
+/// two 120 pt radio cards (Tabs and List).
+pub(crate) fn navigation_control<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
+    let current = s.settings().navigation();
+    let side = s.settings().tab_position() == TabLayout::Vertical;
+    let g = group("navigation-mode", t!("settings.general.row.navigation.title"));
+    Navigation::ALL.iter().copied().fold(g, |r, mode| {
+        let (key, sketch) = match mode {
+            Navigation::Tabs => ("navigation-mode-tabs", if side { Sketch::Side } else { Sketch::Top }),
+            Navigation::List => ("navigation-mode-list", Sketch::List),
+        };
+        r.child(card(p, key, mode.label(), sketch, mode == current).on_press(move |s: &mut H, tx: &mut Tx| pick_navigation(s, mode, tx)))
+    })
+}
+
+fn pick_navigation(host: &mut dyn SettingsHost, mode: Navigation, tx: &mut Tx) {
+    crate::change_settings(host, |x| x.navigation = mode);
+    host.sync_tab_layout(tx);
 }

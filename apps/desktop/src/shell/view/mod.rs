@@ -38,10 +38,12 @@ pub(crate) mod sidebar;
 pub(crate) mod tab_strip;
 pub(crate) mod tab_preview;
 mod titlebar;
+mod window_slots;
 
 pub(crate) use chrome::*;
 pub(crate) use settings_window::window_title as settings_window_title;
 pub(crate) use tab_strip::tab_strip;
+pub(super) use window_slots::resolve_window_slots;
 pub use composer::*;
 pub(crate) use draft::*;
 pub(crate) use header::*;
@@ -59,9 +61,9 @@ pub(crate) use session_view::style::{CODE, DOCK_SIDE, H2, INSTANT, UI, UI_MED, U
 pub(crate) const GLIDE: Spring = rune::tok::motion::GLIDE;
 
 /// Syncs per-window DPI, active theme, system contrast, and readability thread-locals for `cx`
-/// and returns the active static palette. Shared between `view::app` and isolated
+/// and returns the active shared palette. Shared between `view::app` and isolated
 /// `RetainedRegion` builders so cross-window UI-thread splices cannot drift.
-pub(crate) fn sync_window_palette(s: &App, cx: &Cx<App>) -> &'static Pal {
+pub(crate) fn sync_window_palette(s: &App, cx: &Cx<App>) -> std::sync::Arc<Pal> {
     session_view::scroller::set_device_scale(cx.env().scale);
     opencode_ui::keycap::set_scale(cx.env().scale);
     // A system contrast theme paints the app in its colours alone, whatever theme is picked.
@@ -81,8 +83,13 @@ pub(crate) fn sync_window_palette(s: &App, cx: &Cx<App>) -> &'static Pal {
 /// page zoom into the device scale, so every size, border, icon and motion is the zoomed one.
 pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     s.bump_view_runs();
+    rune::Tracked::untracked(&s.plugins).shared.images.borrow().sync_frame(s.view_runs());
+    let a11y_active = cx.a11y_active();
+    if let Some(term) = s.kernel.slots.try_untracked(&crate::terminal::TERMINAL) {
+        term.a11y_active.set(a11y_active);
+    }
     cx.zoom(*s.zoom);
-    let p = sync_window_palette(s, cx);
+    let p = &sync_window_palette(s, cx);
     session_view::knobs::sync_tables(&s.diag.knobs);
     s.appearance_state.motion.note_system(cx.system_reduced_motion());
     // Pages draw in the app's scheme, as Desktop's follow its `nativeTheme.themeSource`.
@@ -133,7 +140,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     }
     // Tooltips are Desktop's compact `Tooltip` (`tooltip.css`, `opencode#66789`), placed and timed
     // as its Kobalte: 4px 6px padding and `--line-height-compact` (16px) line-height.
-    let tip = rune_kit::TooltipStyle::from_kit(crate::palette::kit(p), rune_kit::TooltipAppearance::Compact);
+    let tip = rune_kit::TooltipStyle::from_kit(&crate::palette::kit(p), rune_kit::TooltipAppearance::Compact);
     let tip_font = opencode_ui::tooltip::compact_text_style(tip.text_style());
     let tip_key_font = rune::TextStyle { family: tip_font.family, ..opencode_ui::keycap::LABEL_SM };
     let (tip_px, tip_py) = opencode_ui::tooltip::COMPACT_PADDING;
@@ -151,7 +158,6 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     crate::files::link_tip::prepare(s);
     let mut inner = match *s.fixture_run.stage {
         Some(st) => {
-            crate::shell::perf::note_slot_display(s, crate::shell::perf::SlotDisplay::Hidden, None);
             cx.time_scale(crate::knobs::time_scale(s));
             cx.reduced_motion(*s.appearance_state.reduced_motion);
             crate::stories::page(s, p, st)
@@ -169,8 +175,9 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     let root = if top + right + bottom + left > 0.0 { root.pt(top).pr(right).pb(bottom).pl(left).fill(p.bg_deep) } else { root };
     // Arabic, Hebrew, Persian, Urdu… mirror the whole window, as Desktop's `dir` on the
     // document root does (`language.tsx:397`); the caption buttons Rune draws stay put.
-    let root = root.dir(ui_direction());
-    root.on_key_preview(|s: &mut App, ev, tx| {
+    let root = root
+        .dir(ui_direction())
+        .on_key_preview(|s: &mut App, ev, tx| {
             let changed = crate::tabs::navigation::before_key(s, ev, tx) | crate::panels::sync_main_focus(s);
             s.inbox_focus.note_key(ev);
             crate::shell::navigation::note_key_preview(s, ev, tx);
@@ -191,9 +198,11 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
                 crate::tabs::navigation::cancel(s);
                 *crate::shell::navigation::state(s).deferred_focus.borrow_mut() = crate::shell::navigation::DeferredFocus::Idle;
                 #[cfg(not(target_arch = "wasm32"))]
-                s.workspace_panes.browser.host.close_extension_popup();
+                s.workspace_panes.browser.host.close_extension_popup_without_engine_focus();
                 s.clear_app_link_reviews();
                 s.clear_preview(tx);
+                s.clear_hover_prefetch(tx);
+                crate::view::home::list::clear_home_hover(s, tx);
                 crate::tab_hints::window_left(s, tx);
                 crate::tabs::sections::window_left(s, tx);
                 crate::panels::release_strip_width_holds(s);
@@ -202,6 +211,16 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
                 crate::launch::network_available(s, tx);
                 if was_blurred {
                     crate::type_to_compose::restore_focus_on_window_return(s, tx);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if tx.focused() == Some("browser-surface")
+                        && let Some(id) = s.active_browser_tab_id()
+                    {
+                        crate::surfaces::browser::extensions::restore_popup_owner_focus_if_pane_focused(
+                            s,
+                            id,
+                            tx.focused(),
+                        );
+                    }
                 }
             }
             // The coordinator's `tip` opens on the window's `focus`.
@@ -216,8 +235,15 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
             let closed_popup = false;
             let flipped = s.observe_app_link_window_rect(rect, tx);
             if !crate::narrow::settle(s, tx) && !flipped && !closed_popup { tx.live_only(); }
-        })
-        .on_magnify(|s: &mut App, ev, tx| s.pinch(ev, tx))
+        });
+    // Only attach root magnify when pinch-to-zoom is enabled so Ctrl + scroll (e.g. a Ctrl+Opt
+    // push-to-talk hotkey) is not routed into pinch_wheel and swallowed before scrolling.
+    let root = if s.settings.pinch_zoom {
+        root.on_magnify(|s: &mut App, ev, tx| s.pinch(ev, tx))
+    } else {
+        root
+    };
+    root
         // A text field's menu shows and flips Settings › General › Spellcheck, as Desktop's
         // context menu does (`spellcheck.ts`).
         .on_spellcheck(s.settings.spellcheck, |s: &mut App, on, _| s.change_settings(|x| x.spellcheck = on))
@@ -247,7 +273,7 @@ fn observe_browser_window_size(s: &mut App, w: f32, h: f32) -> bool {
     }
     let key = {
         let b = rune::Tracked::untracked(&s.workspace_panes.browser);
-        (u64::from(rune::Tracked::id(&s.workspace_panes.browser)), std::ptr::from_ref(&b.host) as usize)
+        (rune::Tracked::id(&s.workspace_panes.browser), std::ptr::from_ref(&b.host) as usize)
     };
     let bits = (w.to_bits(), h.to_bits());
     if LAST.with_borrow(|entries| entries.iter().any(|(k, v)| *k == key && *v == bits)) {
@@ -284,7 +310,7 @@ pub(crate) fn session_timeline_visible(s: &App) -> bool {
 }
 
 fn shell(s: &App, cx: &mut Cx<App>) -> El {
-    let p = pal(s.dark(cx));
+    let p = &pal(s.dark(cx));
     cx.time_scale(crate::knobs::time_scale(s));
     cx.reduced_motion(*s.appearance_state.reduced_motion);
     let w = sidebar::effective_w(s);
@@ -368,6 +394,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
         *s.sidebar_open,
         s.can_tear(),
         crate::tab_hints::shown(s),
+        crate::session_cost::sessions_structural_version(s),
         crate::plugin_host::titlebar_surfaces_version(s, chrome_now.layout == crate::layout_state::TabLayout::Horizontal),
         crate::plugin_host::ui::tooltip::slot_version_any(s, &["titlebar:"]),
     );
@@ -430,11 +457,18 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     // full-width `titlebar-band` and `drag-inset` pinned on `window-body` stay visible above both
     // `window-main` and `plugin-window-right` (keeping native caption buttons on the true top-right
     // edge without reserving dead space mid-window).
-    let mut root = row()
+    let root = row()
         .key("window")
         .role("window")
         .w_full()
-        .h_full()
+        .h_full();
+    // Catch a single external `.runecap` dropped over sibling chrome or the composer dock (which
+    // rejects external files in favor of `page`/`window`), keeping mixed/multiple drops untouched.
+    #[cfg(not(target_arch = "wasm32"))]
+    let root = root
+        .on_drop_files(crate::dropzone::drop)
+        .accepts_drag(crate::diag_viewer::is_single_external_runecap_for);
+    let mut root = root
         // The hover peek's zones only listen for the pointer, which reaches them under anything:
         // under the sidebar and the page, a right-click lands on the row under the pointer
         // rather than on them, and its menu opens.
@@ -571,41 +605,6 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     el().key("web-root").w_full().h_full().padding(1.0).fill(p.bg_deep).child(web_shell)
 }
 
-/// Resolves both global edge slots (`window.bottom` and `window.right`), reading layout sizes
-/// strictly when at least one running plugin contributes to that slot (zero resize cost while
-/// closed/dormant), and commits this window's single [`SlotDisplay`] demand for `shell::perf`.
-pub(super) fn resolve_window_slots(
-    s: &App,
-    p: &Pal,
-    cx: &mut Cx<App>,
-    include_route_session: bool,
-    right_top: f32,
-    right_foot: f32,
-    titlebar_h: f32,
-) -> (crate::plugin_host::WindowSlotRender, crate::plugin_host::WindowSlotRender) {
-    use opencode_plugin_spec::SlotName;
-    let want_bottom = crate::plugin_host::has_running_slot(s, SlotName::WindowBottom);
-    let want_right = crate::plugin_host::has_running_slot(s, SlotName::WindowRight);
-    let zoom_sz = (want_bottom || want_right).then(|| cx.layout_size("zoom")).flatten();
-    let bottom_dims = want_bottom
-        .then_some(zoom_sz)
-        .flatten()
-        .map(|[w, h]| [w.round(), (h - titlebar_h - right_top - right_foot).max(0.0).round()]);
-    let right_dims = if want_right {
-        let body_sz = cx
-            .layout_size("window-body")
-            .or_else(|| zoom_sz.map(|[w, h]| [w, (h - titlebar_h).max(0.0)]));
-        body_sz.map(|[w, h]| [w.round(), (h - right_top - right_foot).max(0.0).round()])
-    } else {
-        None
-    };
-    let bottom_host = col().key("plugin-window-bottom").w_full();
-    let right_host = row().key("plugin-window-right").h_full().pt(right_top).pb(right_foot);
-    let bottom = crate::plugin_host::window_slot(s, p, SlotName::WindowBottom, include_route_session, bottom_dims, bottom_host);
-    let right = crate::plugin_host::window_slot(s, p, SlotName::WindowRight, include_route_session, right_dims, right_host);
-    crate::plugin_host::finish_window_slots(s, zoom_sz, !bottom.elements.is_empty(), !right.elements.is_empty());
-    (bottom, right)
-}
 
 // ---------------------------------------------------------------------------------------------
 // Pieces

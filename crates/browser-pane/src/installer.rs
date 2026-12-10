@@ -14,10 +14,10 @@ pub use crate::ended::Ended;
 use sha2::{Digest, Sha256};
 
 /// The engine programs this build speaks to: an engine's version is CEF's (`156.0.31`) and this
-/// revision (`156.0.31.40`). Bump it when the app needs an engine built from newer engine code (a
+/// revision (`156.0.31.43`). Bump it when the app needs an engine built from newer engine code (a
 /// protocol change); a release of a newer CEF with the same revision is an update for every app
 /// that accepts it.
-pub const ENGINE_REVISION: u32 = 40;
+pub const ENGINE_REVISION: u32 = 43;
 #[cfg(not(any(windows, target_os = "linux")))]
 pub const ENGINE_BUNDLE_NAME: &str = "OpenCode Browser Engine.app";
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -295,7 +295,7 @@ impl PauseReason {
 }
 
 /// An engine's version: CEF's three numbers, then the engine revision (`ENGINE_REVISION`).
-/// Written `156.0.31.40` (its folder) or `156.0.31-40` (the index's release version).
+/// Written `156.0.31.43` (its folder) or `156.0.31-43` (the index's release version).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
     pub cef: [u32; 3],

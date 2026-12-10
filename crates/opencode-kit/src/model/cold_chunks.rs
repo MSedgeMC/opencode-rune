@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use super::preview::{R, W};
 use super::{
-    Assistant, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice,
-    NoticeKind, Outcome, Part, Parts, Retry, StepError, TextPhase, Tokens, ToolPayload, ToolStatus,
+    Assistant, AssistantCold, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice, OptTimestamp, PackedTokens, intern_agent, intern_model, intern_tool_name,
+    NoticeKind, Outcome, Part, Parts, Retry, StepError, TextPhase, Tokens, ToolPart, ToolPayload, ToolStatus,
     Transcript,
 };
 
@@ -38,9 +38,20 @@ const COLD_VERSION: u8 = 1;
 
 static LIVE_COLD_USER_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+static LIVE_COLD_USERS: OnceLock<Mutex<HashMap<Box<str>, usize>>> = OnceLock::new();
+
 fn live_cold_users() -> &'static Mutex<HashMap<Box<str>, usize>> {
-    static MAP: OnceLock<Mutex<HashMap<Box<str>, usize>>> = OnceLock::new();
-    MAP.get_or_init(Default::default)
+    LIVE_COLD_USERS.get_or_init(Default::default)
+}
+
+pub(crate) fn store_bytes() -> usize {
+    let Some(lock) = LIVE_COLD_USERS.get() else { return 0 };
+    let map = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut total = map.capacity().saturating_mul(size_of::<Box<str>>() + size_of::<usize>() + 1);
+    for id in map.keys() {
+        total = total.saturating_add(id.len());
+    }
+    total
 }
 
 fn register_user_ids(ids: &[Box<str>]) {
@@ -213,7 +224,7 @@ impl Packing {
 
 impl Transcript {
     /// Creates a hot transcript with no cold chunks.
-    pub fn new(session: String, messages: Vec<Message>) -> Self { Self { session, messages, cold: Packing::Hot } }
+    pub fn new(session: String, messages: Vec<Message>) -> Self { Self { session, messages, cold: Packing::Hot, append_proofs: super::transcript::TextAppendTracker::Empty } }
     #[inline] pub fn has_cold(&self) -> bool { self.cold.is_tiered() }
     #[inline] pub fn cold_chunks(&self) -> &[ColdChunk] { self.cold.chunks() }
     pub fn cold_bytes(&self) -> usize { self.cold.chunks().iter().map(ColdChunk::stored_bytes).sum() }
@@ -241,6 +252,37 @@ impl Transcript {
         let mut out = Vec::new();
         for c in self.cold.chunks() { out.extend(c.user_ids().iter().map(Box::as_ref)); }
         for m in &self.messages {
+            if let Message::User { id, .. } = m { out.push(id.as_str()); }
+        }
+        out
+    }
+
+    /// `Message::User` IDs visible before a staged revert at `boundary` (oldest first).
+    /// Matches `boundary` by position in the transcript first, falling back to ID order only
+    /// when `boundary` is not currently loaded (`opencode#68219`).
+    pub fn visible_user_message_ids(&self, boundary: Option<&str>) -> Vec<&str> {
+        let Some(b) = boundary else { return self.user_message_ids() };
+        if let Some(pos) = self.messages.iter().position(|m| m.id() == b) {
+            let mut out = Vec::new();
+            for c in self.cold.chunks() { out.extend(c.user_ids().iter().map(Box::as_ref)); }
+            for m in &self.messages[..pos] {
+                if let Message::User { id, .. } = m { out.push(id.as_str()); }
+            }
+            return out;
+        }
+        let mut out = Vec::new();
+        let in_cold = self.cold.contains_id(b);
+        for c in self.cold.chunks() {
+            let hit = in_cold && c.contains_id(b);
+            for id in c.user_ids() {
+                if id.as_ref() == b { return out; }
+                if !in_cold && id.as_ref() >= b { continue; }
+                out.push(id.as_ref());
+            }
+            if hit { return out; }
+        }
+        if in_cold { return out; }
+        for m in &self.messages[..self.visible_len(Some(b))] {
             if let Message::User { id, .. } = m { out.push(id.as_str()); }
         }
         out
@@ -287,6 +329,7 @@ impl Transcript {
             user_ids, msg_count: count as u16, raw_len, payload,
         }));
         self.cold.step(PackEvent::PushChunk(chunk));
+        self.append_proofs.step(super::transcript::AppendEvent::InvalidateMessages(&self.messages[..count]));
         self.messages.drain(..count);
         if self.messages.capacity() > self.messages.len().saturating_add(32) { self.messages.shrink_to_fit(); }
         true
@@ -395,11 +438,6 @@ fn compress_or_raw(raw: Vec<u8>) -> ChunkPayload {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn decompress(bytes: &[u8], raw_len: usize) -> Option<Vec<u8>> {
-    zstd::bulk::decompress(bytes, raw_len).ok().filter(|out| out.len() == raw_len)
-}
-
 #[cfg(target_arch = "wasm32")]
 fn compress_or_raw(raw: Vec<u8>) -> ChunkPayload {
     use std::io::Write as _;
@@ -408,6 +446,11 @@ fn compress_or_raw(raw: Vec<u8>) -> ChunkPayload {
         return ChunkPayload::Compressed(c.into_boxed_slice());
     }
     ChunkPayload::Raw(raw.into_boxed_slice())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decompress(bytes: &[u8], raw_len: usize) -> Option<Vec<u8>> {
+    zstd::bulk::decompress(bytes, raw_len).ok().filter(|out| out.len() == raw_len)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -495,8 +538,14 @@ fn read_message(r: &mut R<'_>) -> Option<Message> {
 }
 
 fn write_assistant(w: &mut W, a: &Assistant) {
-    let Assistant { id, completed, parts, text_phases, cost, tokens, error, failure, retry, created, first_token, streamed, model, agent, changed } = a;
-    w.s(id); w.oi(*completed);
+    let Assistant { id, completed, parts, cost, tokens, created, first_token, streamed, model, agent, cold } = a;
+    let empty_cold;
+    let AssistantCold { text_phases, error, failure, retry, changed, tokens_overflow: _ } = match cold.as_deref() {
+        Some(c) => c,
+        None => { empty_cold = AssistantCold::default(); &empty_cold }
+    };
+    let full_tokens = tokens.get(cold.as_deref());
+    w.s(id); w.oi(completed.get());
     w.n(parts.len()); for p in parts { write_part(w, p); }
     let gens = parts.gens();
     w.n(gens.len()); for &g in gens { w.u64(g); }
@@ -504,20 +553,20 @@ fn write_assistant(w: &mut W, a: &Assistant) {
     for &(idx, phase) in text_phases {
         w.n(idx); w.push(match phase { TextPhase::Commentary => 0, TextPhase::FinalAnswer => 1 });
     }
-    w.f(*cost); write_tokens(w, tokens.as_ref()); w.os(error.as_deref());
+    w.f(*cost); write_tokens(w, full_tokens.as_ref()); w.os(error.as_deref());
     w.b(failure.is_some());
     if let Some(StepError { kind, message, status, retry_after_ms, body }) = failure {
         w.s(kind); w.s(message); w.oi(status.map(i64::from)); w.oi(*retry_after_ms); w.os(body.as_deref());
     }
     w.b(retry.is_some());
     if let Some(Retry { attempt, at, message }) = retry { w.u64(u64::from(*attempt)); w.i(*at); w.s(message); }
-    w.i(*created); w.oi(*first_token); w.oi(*streamed);
-    write_model(w, model.as_ref()); w.os(agent.as_deref());
+    w.i(*created); w.oi(first_token.get()); w.oi(streamed.get());
+    write_model(w, model.as_deref()); w.os(agent.as_deref());
     w.n(changed.len()); for c in changed { w.s(c); }
 }
 
 fn read_assistant(r: &mut R<'_>) -> Option<Assistant> {
-    let (id, completed) = (r.s()?, r.oi()?);
+    let (id, completed) = (r.s()?, OptTimestamp::from_option(r.oi()?));
     let items = (0..r.n()?).map(|_| read_part(r)).collect::<Option<Vec<_>>>()?;
     let gens = (0..r.n()?).map(|_| r.u64()).collect::<Option<Vec<_>>>()?;
     if gens.len() != items.len() { return None; }
@@ -527,7 +576,7 @@ fn read_assistant(r: &mut R<'_>) -> Option<Assistant> {
         let phase = match r.u8()? { 0 => TextPhase::Commentary, 1 => TextPhase::FinalAnswer, _ => return None };
         Some((idx, phase))
     }).collect::<Option<Vec<_>>>()?;
-    let (cost, tokens, error) = (r.f()?, read_tokens(r)?, r.os()?);
+    let (cost, raw_tokens, error) = (r.f()?, read_tokens(r)?, r.os()?);
     let failure = if r.b()? {
         Some(StepError {
             kind: r.s()?, message: r.s()?,
@@ -538,19 +587,25 @@ fn read_assistant(r: &mut R<'_>) -> Option<Assistant> {
     let retry = if r.b()? {
         Some(Retry { attempt: u32::try_from(r.u64()?).ok()?, at: r.i()?, message: r.s()? })
     } else { None };
-    let (created, first_token, streamed, model, agent) = (r.i()?, r.oi()?, r.oi()?, read_model(r)?, r.os()?);
+    let (created, first_token, streamed, model, agent) = (
+        r.i()?, OptTimestamp::from_option(r.oi()?), OptTimestamp::from_option(r.oi()?),
+        read_model(r)?, r.os()?.map(|s| intern_agent(&s)),
+    );
     let changed = (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()?;
-    Some(Assistant { id, completed, parts, text_phases, cost, tokens, error, failure, retry, created, first_token, streamed, model, agent, changed })
+    let mut cold = AssistantCold { text_phases, error, failure, retry, changed, tokens_overflow: None };
+    let tokens = PackedTokens::pack_with_cold(raw_tokens, &mut cold);
+    Some(Assistant { id, completed, parts, cost, tokens, created, first_token, streamed, model, agent, cold: Assistant::box_cold(cold) })
 }
 
 fn write_part(w: &mut W, p: &Part) {
     match p {
         Part::Text { text } => { w.push(0); w.s(text); }
-        Part::Reasoning { text, started, completed } => { w.push(1); w.s(text); w.i(*started); w.oi(*completed); }
-        Part::Tool { id, name, status, title, files, payload } => {
+        Part::Reasoning { text, started, completed } => { w.push(1); w.s(text); w.i(*started); w.oi(completed.get()); }
+        Part::Tool(tool) => {
+            let ToolPart { id, name, payload, files, status } = &**tool;
             w.push(2); w.s(id); w.s(name);
             w.push(match status { ToolStatus::Pending => 0, ToolStatus::Running => 1, ToolStatus::Completed => 2, ToolStatus::Error => 3 });
-            w.s(title); write_files_lossless(w, files); payload.write_preview(w);
+            write_files_lossless(w, files.as_deref().unwrap_or(&[])); payload.write_preview(w);
         }
     }
 }
@@ -558,18 +613,20 @@ fn write_part(w: &mut W, p: &Part) {
 fn read_part(r: &mut R<'_>) -> Option<Part> {
     Some(match r.u8()? {
         0 => Part::Text { text: r.s()? },
-        1 => Part::Reasoning { text: r.s()?, started: r.i()?, completed: r.oi()? },
+        1 => Part::Reasoning { text: r.s()?, started: r.i()?, completed: OptTimestamp::from_option(r.oi()?) },
         2 => {
-            let (id, name) = (r.s()?, r.s()?);
+            let id: Box<str> = r.str_slice()?.into();
+            let name = intern_tool_name(r.str_slice()?);
             let status = match r.u8()? { 0 => ToolStatus::Pending, 1 => ToolStatus::Running, 2 => ToolStatus::Completed, 3 => ToolStatus::Error, _ => return None };
-            let (title, files) = (r.s()?, read_files_lossless(r)?);
+            let files = read_files_lossless(r)?;
             let (in_raw, meta_raw) = (r.str_slice()?, r.str_slice()?);
             let content_out = r.os()?.map(String::into_boxed_str);
             let meta_out = r.os()?.map(String::into_boxed_str);
             let err = r.os()?.map(String::into_boxed_str);
             let ran = r.oi()?;
-            let (_, payload) = ToolPayload::from_preview(&name, in_raw, meta_raw, content_out, meta_out, err, ran);
-            Part::Tool { id, name, status, title, files, payload }
+            let payload = ToolPayload::from_preview(&name, in_raw, meta_raw, content_out, meta_out, err, ran);
+            let files = (!files.is_empty()).then(|| files.into_boxed_slice());
+            Part::Tool(Box::new(ToolPart { id, name, payload, files, status }))
         }
         _ => return None,
     })
@@ -604,9 +661,9 @@ fn write_model(w: &mut W, m: Option<&ModelRef>) {
     if let Some(ModelRef { id, provider, variant }) = m { w.s(id); w.s(provider); w.s(variant); }
 }
 
-fn read_model(r: &mut R<'_>) -> Option<Option<ModelRef>> {
+fn read_model(r: &mut R<'_>) -> Option<Option<Arc<ModelRef>>> {
     if !r.b()? { return Some(None); }
-    Some(Some(ModelRef { id: r.s()?, provider: r.s()?, variant: r.s()? }))
+    Some(Some(intern_model(ModelRef { id: r.s()?, provider: r.s()?, variant: r.s()? })))
 }
 
 fn write_outcome(w: &mut W, o: Outcome) {
@@ -621,7 +678,7 @@ fn write_notice(w: &mut W, Notice { id, kind }: &Notice) {
     w.s(id);
     match kind {
         NoticeKind::Agent { agent, previous } => { w.push(0); w.s(agent); w.os(previous.as_deref()); }
-        NoticeKind::Model { model, previous } => { w.push(1); write_model(w, Some(model)); write_model(w, previous.as_ref()); }
+        NoticeKind::Model { model, previous } => { w.push(1); write_model(w, Some(model)); write_model(w, previous.as_deref()); }
         NoticeKind::Moved { directory, previous } => { w.push(2); w.s(directory); w.os(previous.as_deref()); }
         NoticeKind::Instructions { sources } => { w.push(3); w.n(sources.len()); for s in sources { w.s(s); } }
         NoticeKind::Restart => w.push(4),
@@ -631,13 +688,14 @@ fn write_notice(w: &mut W, Notice { id, kind }: &Notice) {
         }
         NoticeKind::Text(t) => { w.push(6); w.s(t); }
         NoticeKind::Idle => w.push(7),
-        NoticeKind::Job { id, description, script, required } => {
+        NoticeKind::Job { id, description, script, required, body } => {
             w.push(8); w.s(id); w.s(description);
             match script {
                 None => w.push(0), Some(Outcome::Completed) => w.push(1),
                 Some(Outcome::Error) => w.push(2), Some(Outcome::Cancelled) => w.push(3),
             }
             w.b(*required);
+            w.os(body.as_deref());
         }
     }
 }
@@ -662,7 +720,9 @@ fn read_notice(r: &mut R<'_>) -> Option<Notice> {
                 0 => None, 1 => Some(Outcome::Completed), 2 => Some(Outcome::Error), 3 => Some(Outcome::Cancelled),
                 _ => return None,
             };
-            NoticeKind::Job { id, description, script, required: r.b()? }
+            let required = r.b()?;
+            let body = if r.b()? { super::notice::cap_job_body(r.str_slice()?) } else { None };
+            NoticeKind::Job { id, description, script, required, body }
         }
         _ => return None,
     };

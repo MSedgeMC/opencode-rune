@@ -158,9 +158,9 @@ impl ProjectSwitcherHost for App {
                 continue;
             }
             let kind = match &e.conn {
-                ServerConn::Sidecar { .. } => ServerKind::Current,
+                conn if conn.is_local_builtin() => ServerKind::Current,
                 ServerConn::Plugin { .. } => ServerKind::Plugin,
-                ServerConn::Http { .. } => ServerKind::Remote,
+                ServerConn::Sidecar { .. } | ServerConn::Http { .. } => ServerKind::Remote,
             };
             let drilled = drilled.clone();
             let read = move |s: &mut App| {
@@ -250,7 +250,7 @@ impl ProjectSwitcherHost for App {
     }
 
     fn after_project_switcher_close(&mut self, restore_composer: bool) {
-        if restore_composer && self.fixture_run.stage.is_none() {
+        if restore_composer && self.has_composer() && self.fixture_run.stage.is_none() {
             self.composer.focused = true;
         }
     }

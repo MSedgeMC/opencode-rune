@@ -393,7 +393,7 @@ pub fn button(s: &App, p: &Pal, key: &'static str, rel: &str) -> Option<El> {
         let chevron_key = format!("{key}-menu");
         let anchor = chevron_key.clone();
         let mark = match rune_theme_opencode::app_icons::named(icon_of(s.kernel.slots.get(&OPEN_IN).current()), p.dark) {
-            _ if busy => Loader::new().size(14.0).build(kit(p)),
+            _ if busy => Loader::new().size(14.0).build(&kit(p)),
             Some(glyph) => icon(glyph, 16.0),
             None => el().size(16.0, 16.0),
         };
@@ -408,7 +408,7 @@ pub fn button(s: &App, p: &Pal, key: &'static str, rel: &str) -> Option<El> {
             .label(opencode_i18n::t!("plugin.file.open.ariaLabel", app = label))
             .help(opencode_i18n::t!("plugin.file.open.ariaLabel", app = label))
             .layer_opacity(if busy { 0.5 } else { 1.0 })
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            .on_press(move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 open_current(s, &rel_main, false, false);
             })

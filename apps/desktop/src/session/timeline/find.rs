@@ -41,7 +41,7 @@ impl FindHost for App {
     }
 
     fn session_revert(&self, session: &str) -> Option<&str> {
-        self.session(session).and_then(|i| i.revert.as_deref())
+        self.session_untracked(session).and_then(opencode_kit::model::SessionInfo::revert)
     }
 
     fn is_session_stopped(&self, session: &str) -> bool {
@@ -66,6 +66,10 @@ impl FindHost for App {
 
     fn fold_user_messages(&self) -> bool {
         self.settings.fold_user
+    }
+
+    fn user_markdown_enabled(&self) -> bool {
+        self.diag.knobs.get(&session_view::knobs::USER_MARKDOWN) > 0.5
     }
 
     fn composer_focused_mut(&mut self) -> &mut bool {

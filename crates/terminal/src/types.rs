@@ -1,5 +1,7 @@
 //! Shared snapshot, cell, cursor, scrollback, selection, and input types for `crates/terminal`.
 
+#![forbid(unsafe_code)]
+
 use std::ffi::c_int;
 use std::sync::Arc;
 
@@ -105,17 +107,23 @@ impl CellFlags {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Packed 16-byte terminal cell (`40 B -> 16 B`, `-60%`, `Copy` with zero drop glue).
+///
+/// Cell backgrounds and selection fills are run-length encoded once per row in
+/// [`TerminalRow::bg_spans`] rather than duplicated in every cell; multi-codepoint grapheme
+/// clusters reference their UTF-8 slice inside [`TerminalRow::text`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderedCell {
     pub grapheme: crate::grapheme::Grapheme,
-    pub width: u8,
-    pub fg: Rgb,
-    pub bg: Option<Rgb>,
     pub underline_color: Option<Rgb>,
-    pub underline: UnderlineKind,
     pub flags: CellFlags,
+    pub fg: Rgb,
+    pub width: u8,
+    pub underline: UnderlineKind,
     pub selected: bool,
 }
+
+const _: () = assert!(std::mem::size_of::<RenderedCell>() == 16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BgSpan {
@@ -138,6 +146,43 @@ pub struct TerminalRow {
 impl TerminalRow {
     pub fn trimmed_text(&self) -> &str {
         self.text.trim_end_matches(' ')
+    }
+
+    /// Resolves a multi-codepoint [`crate::Grapheme`] slice stored in [`Self::text`].
+    pub fn cluster_str(&self, grapheme: crate::grapheme::Grapheme) -> &str {
+        grapheme
+            .slice_range()
+            .and_then(|(start, end)| self.text.get(start..end))
+            .unwrap_or_default()
+    }
+
+    /// Resolves `cell`'s UTF-8 text using `scratch` when stored as an inline `char`.
+    pub fn cell_str<'a>(&'a self, cell: &RenderedCell, scratch: &'a mut [u8; 4]) -> &'a str {
+        cell.grapheme.as_str_in(&self.text, scratch)
+    }
+
+    /// Appends `cell`'s UTF-8 text (or `' '` when empty) directly to `out`.
+    pub fn push_cell_text(&self, cell: &RenderedCell, out: &mut String) {
+        if cell.grapheme.is_empty() {
+            out.push(' ');
+        } else {
+            cell.grapheme.push_to(&self.text, out);
+        }
+    }
+
+    /// Allocates an owned `String` for `cell`'s grapheme (used for wide/emoji pinned glyphs).
+    pub fn cell_string(&self, cell: &RenderedCell) -> String {
+        let mut out = String::new();
+        cell.grapheme.push_to(&self.text, &mut out);
+        out
+    }
+
+    /// Approximate heap + struct bytes retained by this extracted row.
+    pub fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.cells.capacity().saturating_mul(std::mem::size_of::<RenderedCell>()))
+            .saturating_add(self.bg_spans.capacity().saturating_mul(std::mem::size_of::<BgSpan>()))
+            .saturating_add(self.text.capacity())
     }
 }
 
@@ -225,6 +270,25 @@ impl TerminalSnapshot {
         }
         lines.join("\n")
     }
+
+    /// Approximate heap bytes retained by this published snapshot and its extracted screen rows.
+    pub fn estimated_bytes(&self) -> usize {
+        let rows_bytes = self
+            .screen_rows
+            .iter()
+            .map(|r| r.estimated_bytes())
+            .fold(0usize, usize::saturating_add);
+        let find_bytes = self.find.as_ref().map_or(0, |f| {
+            f.hits.capacity().saturating_mul(std::mem::size_of::<FindHit>())
+        });
+        std::mem::size_of::<Self>()
+            .saturating_add(self.screen_rows.capacity().saturating_mul(std::mem::size_of::<Arc<TerminalRow>>()))
+            .saturating_add(rows_bytes)
+            .saturating_add(self.title.capacity())
+            .saturating_add(self.pwd.capacity())
+            .saturating_add(self.marks.capacity().saturating_mul(std::mem::size_of::<(u16, crate::CommandMark)>()))
+            .saturating_add(find_bytes)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,20 +306,6 @@ pub enum GridPoint {
     Viewport { col: u16, row: u16 },
     Screen { col: u16, row: u32 },
     Active { col: u16, row: u16 },
-}
-
-impl GridPoint {
-    pub(crate) fn to_ffi(self) -> GhosttyPoint {
-        match self {
-            Self::Viewport { col, row } => {
-                GhosttyPoint::new(GHOSTTY_POINT_TAG_VIEWPORT, col, u32::from(row))
-            }
-            Self::Screen { col, row } => GhosttyPoint::new(GHOSTTY_POINT_TAG_SCREEN, col, row),
-            Self::Active { col, row } => {
-                GhosttyPoint::new(GHOSTTY_POINT_TAG_ACTIVE, col, u32::from(row))
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

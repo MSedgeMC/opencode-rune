@@ -130,7 +130,7 @@ impl SessionMenuHost for App {
 
     fn session_copy_info(&self, server: &ServerKey, id: &str) -> Option<(String, String)> {
         if *server == self.active_server() {
-            return self.session(id).map(|i| (i.title.clone(), i.project.clone()));
+            return self.session(id).map(|i| (i.title.to_string(), i.project.as_str().to_owned()));
         }
         if !self.checkout.known(server, id) {
             return None;
@@ -291,7 +291,7 @@ impl SessionMenuHost for App {
     }
 
     fn close_tab(&mut self, uid: &str, tx: &mut Tx) {
-        App::close_tab(self, uid, tx);
+        App::close_tab_animated(self, uid, tx);
     }
 
     fn shown_tab(&self) -> Option<String> {
@@ -607,7 +607,7 @@ impl Feature<App> for SessionMenuFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(DELETE_OVERLAY_ID)
                 .with_render(crate::overlays::layer::ACTION_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     view::confirm(s, p, cx)
                 })
                 .with_key(|s, ev, tx| key(s, ev, tx))
@@ -619,7 +619,7 @@ impl Feature<App> for SessionMenuFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(RENAME_OVERLAY_ID)
                 .with_render(crate::overlays::layer::ACTION_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     rename_dialog::view(s, p, cx)
                 })
                 .above(DELETE_OVERLAY_ID)

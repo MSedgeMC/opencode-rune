@@ -73,17 +73,16 @@ fn open(s: &mut App, _: &mut Play<App>) {
 pub(crate) fn name_script(s: &mut App, session: &str, job: &str, code: &str) {
     use opencode_kit::model::{Assistant, Message, Part, ToolStatus};
     let Some(t) = s.transcripts.get_mut(session) else { return };
-    let call = Part::Tool {
-        id: format!("call_{job}"),
-        name: "execute".into(),
-        status: ToolStatus::Completed,
-        title: String::new(),
-        files: Vec::new(),
-        payload: opencode_kit::model::ToolPayload::new("execute", serde_json::json!({ "code": code }), serde_json::json!({ "jobID": job })),
-    };
+    let call = Part::tool(
+        format!("call_{job}"),
+        "execute",
+        ToolStatus::Completed,
+        Vec::new(),
+        opencode_kit::model::ToolPayload::new("execute", serde_json::json!({ "code": code }), serde_json::json!({ "jobID": job })),
+    );
     match t.messages.iter_mut().rev().find_map(|m| if let Message::Assistant(a) = m { Some(a) } else { None }) {
         Some(a) => {
-            a.parts.retain(|p| !matches!(p, Part::Tool { id, .. } if *id == format!("call_{job}")));
+            a.parts.retain(|p| !matches!(p, Part::Tool(t) if &*t.id == format!("call_{job}")));
             a.parts.push(call);
         }
         None => t.messages.push(Message::Assistant(Assistant { id: "msg_story_script".into(), parts: vec![call].into(), ..Default::default() })),
@@ -101,15 +100,15 @@ pub fn run_thirty(s: &mut App) {
         let ago = 20_000 + k as i64 * 47_000;
         let (created, idle) = if k % 3 == 2 { (*s.now_ms - ago * 40, Some(*s.now_ms - ago)) } else { (*s.now_ms - ago, None) };
         s.sessions.push(SessionInfo {
-            id: id.clone(),
-            parent: Some(parent.clone()),
+            id: id.as_str().into(),
+            parent: Some(Box::from(parent.as_str())),
             project: from.project.clone(),
-            directory: from.directory.clone(),
+            directory: from.directory.share(),
             title: (*title).into(),
-            agent: (*agent).into(),
+            agent: opencode_kit::model::intern_agent_opt(agent),
             created,
             updated: *s.now_ms,
-            idle,
+            idle: opencode_kit::model::OptTimestamp::from_option(idle),
             ..Default::default()
         });
         s.running.insert(id);

@@ -21,6 +21,7 @@ mod mermaid;
 pub mod narrow;
 pub mod ops;
 pub mod path_index;
+pub mod pdf;
 pub mod poll;
 mod table_view;
 pub mod trace;
@@ -65,7 +66,7 @@ pub use poll::{key_files, poll_files, poll_reply_links};
 pub struct SessionFiles {
     pub docs: HashMap<String, CodeDocState>,
     /// Shared across open tabs on the same `(server, directory)` (`path_index::SharedDir`).
-    pub known_files: std::sync::Arc<BTreeSet<String>>,
+    pub known_files: std::sync::Arc<path_index::PackedPaths>,
     pub(crate) dir_binding: path_index::DirBinding,
     /// Shared across open tabs on the same `(server, directory)` (`path_index::SharedDir`).
     pub known_dirs: std::sync::Arc<BTreeSet<String>>,
@@ -104,10 +105,16 @@ pub struct SessionFiles {
     pub(crate) tab_opened: HashSet<String>,
     /// Video files, each with its player and controls.
     pub videos: HashMap<String, video::FileVideo>,
+    /// Loaded PDF metadata and bounded bytes for inline browser-pane PDF preview.
+    pub pdfs: HashMap<String, pdf::FilePdf>,
     /// Root workspace directory listing lifecycle (`packages/app/src/workspaces/files/tree-machine.ts`).
     pub tree_load: TreeLoad,
     /// Throttled refresh lifecycle for an already-loaded workspace tree.
     pub tree_refresh: TreeRefresh,
+    /// Monotonic generation of the active live root load batch (0 = none).
+    pub(crate) tree_load_gen: u64,
+    /// Monotonic generation of the active live refresh batch (0 = none).
+    pub(crate) tree_refresh_gen: u64,
     /// Monotonic revision bumped whenever the rebuilt workspace tree changes.
     pub tree_rev: u64,
     /// What the narrow window's Files view shows (`narrow`).
@@ -158,6 +165,10 @@ pub enum TreeLoadEvent {
     Failed(Instant),
     /// Reset a failed state back to idle (e.g. off-screen session when stream reconnects).
     ResetFailed,
+    /// Release an in-flight `Loading` state whose reply was discarded as obsolete.
+    CancelLoading,
+    /// Reset any state back to idle (e.g. rebinding to another server or workspace directory).
+    Reset,
 }
 
 /// Effects returned by [`TreeLoad::step`].
@@ -171,13 +182,9 @@ pub enum TreeLoadEffect {
 }
 
 impl TreeLoad {
-    pub fn is_idle(self) -> bool {
-        matches!(self, Self::Idle)
-    }
-
-    pub fn is_ready(self) -> bool {
-        matches!(self, Self::Ready)
-    }
+    pub fn is_idle(self) -> bool { matches!(self, Self::Idle) }
+    pub fn is_ready(self) -> bool { matches!(self, Self::Ready) }
+    pub fn is_failed(self) -> bool { matches!(self, Self::Failed) }
 
     pub fn can_request_live(self, now: Instant) -> bool {
         match self {
@@ -189,30 +196,15 @@ impl TreeLoad {
 
     pub fn step(&mut self, event: TreeLoadEvent) -> TreeLoadEffect {
         match (*self, event) {
-            (Self::Idle, TreeLoadEvent::RequestLive(_)) => {
-                *self = Self::Loading { attempt: 0 };
-                TreeLoadEffect::FetchRoot
-            }
-            (Self::RetryWait { attempt, retry_at }, TreeLoadEvent::RequestLive(now)) if now >= retry_at => {
-                *self = Self::Loading { attempt };
-                TreeLoadEffect::FetchRoot
-            }
-            (Self::Idle | Self::RetryWait { .. } | Self::Failed, TreeLoadEvent::RetryNow) => {
-                *self = Self::Loading { attempt: 0 };
-                TreeLoadEffect::FetchRoot
-            }
-            (Self::RetryWait { retry_at, .. }, TreeLoadEvent::Poll(now)) if now < retry_at => {
-                TreeLoadEffect::WakeAfter(retry_at - now)
-            }
-            (Self::RetryWait { attempt, .. }, TreeLoadEvent::Poll(_)) => {
-                *self = Self::Loading { attempt };
-                TreeLoadEffect::FetchRoot
-            }
+            (Self::Idle, TreeLoadEvent::RequestLive(_)) => { *self = Self::Loading { attempt: 0 }; TreeLoadEffect::FetchRoot }
+            (Self::RetryWait { attempt, retry_at }, TreeLoadEvent::RequestLive(now)) if now >= retry_at => { *self = Self::Loading { attempt }; TreeLoadEffect::FetchRoot }
+            (Self::Idle | Self::RetryWait { .. } | Self::Failed, TreeLoadEvent::RetryNow) => { *self = Self::Loading { attempt: 0 }; TreeLoadEffect::FetchRoot }
+            (Self::RetryWait { retry_at, .. }, TreeLoadEvent::Poll(now)) if now < retry_at => TreeLoadEffect::WakeAfter(retry_at - now),
+            (Self::RetryWait { attempt, .. }, TreeLoadEvent::Poll(_)) => { *self = Self::Loading { attempt }; TreeLoadEffect::FetchRoot }
             (Self::Loading { attempt }, TreeLoadEvent::Failed(now)) => {
                 let next = attempt.saturating_add(1);
                 if next <= ROOT_RETRY_MAX_AUTO {
-                    let shift = u32::from(attempt).min(4);
-                    let delay = ROOT_RETRY_BASE.saturating_mul(1u32 << shift);
+                    let delay = ROOT_RETRY_BASE.saturating_mul(1u32 << u32::from(attempt).min(4));
                     *self = Self::RetryWait { attempt: next, retry_at: now + delay };
                     TreeLoadEffect::WakeAfter(delay)
                 } else {
@@ -220,14 +212,10 @@ impl TreeLoad {
                     TreeLoadEffect::None
                 }
             }
-            (Self::RetryWait { .. } | Self::Failed, TreeLoadEvent::ResetFailed) => {
-                *self = Self::Idle;
-                TreeLoadEffect::None
-            }
-            (_, TreeLoadEvent::Loaded) => {
-                *self = Self::Ready;
-                TreeLoadEffect::None
-            }
+            (Self::RetryWait { .. } | Self::Failed, TreeLoadEvent::ResetFailed)
+            | (Self::Loading { .. }, TreeLoadEvent::CancelLoading)
+            | (_, TreeLoadEvent::Reset) => { *self = Self::Idle; TreeLoadEffect::None }
+            (_, TreeLoadEvent::Loaded) => { *self = Self::Ready; TreeLoadEffect::None }
             _ => TreeLoadEffect::None,
         }
     }
@@ -264,6 +252,8 @@ pub enum TreeRefreshEvent {
     MarkStale,
     /// Background refresh batch completed.
     Finished(Instant),
+    /// In-flight refresh batch was discarded as obsolete; fall back to `Stale`.
+    Cancel,
     /// A sibling tab sharing this workspace directory just refreshed root and our expanded dirs.
     Synced(Instant),
     /// Frame poll check for a scheduled trailing refresh.
@@ -318,6 +308,10 @@ impl TreeRefresh {
             (Self::RunningStale { .. }, TreeRefreshEvent::Finished(now)) => {
                 *self = Self::Scheduled { due: now + TREE_REFRESH_THROTTLE };
                 TreeRefreshEffect::WakeAfter(TREE_REFRESH_THROTTLE)
+            }
+            (Self::Running { .. } | Self::RunningStale { .. }, TreeRefreshEvent::Cancel) => {
+                *self = Self::Stale;
+                TreeRefreshEffect::None
             }
             (Self::Stale | Self::Idle | Self::Cooldown { .. }, TreeRefreshEvent::Synced(now)) => {
                 *self = Self::Cooldown { until: now + TREE_REFRESH_THROTTLE };
@@ -399,7 +393,7 @@ impl Default for SessionFiles {
     fn default() -> Self {
         Self {
             docs: HashMap::new(),
-            known_files: path_index::empty_path_set(),
+            known_files: path_index::PackedPaths::empty_arc(),
             dir_binding: Default::default(),
             known_dirs: path_index::empty_path_set(),
             expanded_dirs: BTreeSet::new(),
@@ -425,8 +419,11 @@ impl Default for SessionFiles {
             doc_last_used: HashMap::new(),
             tab_opened: HashSet::new(),
             videos: HashMap::new(),
+            pdfs: HashMap::new(),
             tree_load: TreeLoad::Idle,
             tree_refresh: TreeRefresh::Idle,
+            tree_load_gen: 0,
+            tree_refresh_gen: 0,
             tree_rev: 0,
             narrow: narrow::NarrowFiles::default(),
         }
@@ -436,7 +433,7 @@ impl Default for SessionFiles {
 impl SessionFiles {
     /// A reread starts with no rendered document. Drop the projection at the same time as the
     /// source: two revisions with the same path, dimensions and query can have different hits.
-    pub fn invalidate_document(&mut self, path: &str) {
+    pub fn invalidate_document(&mut self, path: &str) -> bool {
         self.close_preview(path);
         if let Some(mut doc) = self.docs.remove(path) {
             doc.release_buffers_off_ui();
@@ -445,6 +442,7 @@ impl SessionFiles {
         self.evicted_docs.remove(path);
         self.doc_last_used.remove(path);
         self.code_paths.remove(path);
+        let had_pdf = self.pdfs.remove(path).is_some();
         if let Some(previous) = self.tables.remove(path) {
             self.table_find.forget(&previous);
             opencode_code_view::drop_off_ui(previous);
@@ -454,6 +452,7 @@ impl SessionFiles {
             opencode_code_view::drop_off_ui(previous);
         }
         self.md.remove(path);
+        had_pdf || pdf::is_pdf(path)
     }
 
     /// Only a loaded, shown table is a Find target. A table in the source view keeps CodeViewer's
@@ -514,6 +513,7 @@ impl SessionFiles {
         self.remove_image(path);
         self.tab_opened.remove(path);
         self.videos.remove(path);
+        self.pdfs.remove(path);
         self.code_paths.remove(path);
         self.pending_jump.remove(path);
         self.link_opens.remove(path);
@@ -531,6 +531,7 @@ impl SessionFiles {
         shrink_if_empty(&mut self.tables);
         shrink_if_empty(&mut self.html);
         shrink_if_empty(&mut self.videos);
+        shrink_if_empty(&mut self.pdfs);
         shrink_if_empty(&mut self.code_paths);
         shrink_if_empty(&mut self.md);
         if self.evicted_docs.is_empty() && self.evicted_docs.capacity() > 8 {
@@ -578,7 +579,7 @@ impl SessionFiles {
                 if let Some(w) = waker {
                     paths.set_waker(w.clone());
                 }
-                paths.changed(self.known_files.iter().cloned().collect());
+                paths.changed_packed(std::sync::Arc::clone(&self.known_files));
             }
             path_index::DirBinding::Shared(dir) => {
                 let mut shared = dir.borrow_mut();
@@ -588,8 +589,8 @@ impl SessionFiles {
                 if let Some(w) = waker {
                     shared.paths.set_waker(w.clone());
                 }
-                let list = shared.known_files.iter().cloned().collect();
-                shared.paths.changed(list);
+                let packed = std::sync::Arc::clone(&shared.known_files);
+                shared.paths.changed_packed(packed);
             }
         }
     }
@@ -628,6 +629,7 @@ pub(crate) type DirEntries = Vec<(String, bool)>;
 pub(crate) struct DirBatch {
     pub session_id: String,
     pub dir_key: Option<path_index::DirKey>,
+    pub generation: u64,
     pub is_refresh: bool,
     pub results: Vec<(String, Option<DirEntries>)>,
 }
@@ -656,13 +658,15 @@ pub struct FilesPane {
     pub(crate) shown_watched: Option<(String, String)>,
     /// Last observed `side_open()` state so collapsing the side panel on a non-file tab trims RAM.
     pub(crate) shown_side_open: bool,
+    /// Last settled [`FilesHost::visibility_stamp`] for zero-alloc quiet `poll_files` ticks.
+    pub(crate) last_vis_stamp: std::cell::Cell<Option<u64>>,
     /// Last observed set of concrete visible `file:` tabs across `Side`, `Split`, `Bottom`, narrow.
     pub(crate) shown_visible: Vec<(String, String)>,
     /// The session on screen last, so one that comes to show reads what changed meanwhile.
     pub(crate) shown_session: Option<String>,
-    /// The session whose workspace file tree was visible last, so reopening or switching back
-    /// triggers a throttled refresh.
-    pub(crate) shown_tree: Option<String>,
+    /// The session (and live `DirKey`, if any) whose workspace file tree was visible last, so
+    /// reopening, switching back, server moves, or `/cd` trigger a reload or throttled refresh.
+    pub(crate) shown_tree: Option<(String, Option<path_index::DirKey>)>,
     /// Completed directory listings and refresh batches from background workers.
     pub(crate) dir_results: (
         std::sync::mpsc::Sender<DirBatch>,
@@ -709,6 +713,7 @@ impl Default for FilesPane {
             shown: None,
             shown_watched: None,
             shown_side_open: false,
+            last_vis_stamp: std::cell::Cell::new(None),
             shown_visible: Vec::new(),
             shown_session: None,
             shown_tree: None,

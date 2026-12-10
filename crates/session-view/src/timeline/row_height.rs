@@ -1,82 +1,20 @@
 //! Resting-height seeds are opt-in per row. Prose and settled user prompts dominate remount
 //! cost; folding tool, footer and Working rows deliberately use Rune's estimate until laid out.
 //! Never key a historical row on the transcript revision or another tab's disclosures.
-use std::cell::{Cell, RefCell};
+mod text_scan;
+mod text_scan_bytes;
+
+use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroU64;
 use opencode_kit::model::{Message, Part, Transcript};
 use crate::{TimelineHost, palette::Pal};
-use super::lru::SessionLru;
 use super::{RowContent, RowSpec};
 
-pub(super) const FLAG_UI: u16 = 1 << 0;
-pub(super) const FLAG_MERMAID: u16 = 1 << 1;
-pub(super) const FLAG_FENCE: u16 = 1 << 2;
-pub(super) const FLAG_MATH: u16 = 1 << 3;
-pub(super) const FLAG_IMG: u16 = 1 << 4;
-pub(super) const FLAG_LINK: u16 = 1 << 5;
-pub(super) const FLAG_SES: u16 = 1 << 6;
-pub(super) const FLAG_TICK: u16 = 1 << 7;
-pub(super) const FLAG_VIDEO: u16 = 1 << 8;
-
-/// Cached content-flag bitmask and full-body hash for a `Part::Text`.
-#[derive(Clone, Copy)]
-pub(super) struct TextScan {
-    pub(super) flags: u16,
-    pub(super) hash: u64,
-}
-
-impl TextScan {
-    #[inline]
-    pub(super) fn has(self, bit: u16) -> bool {
-        self.flags & bit != 0
-    }
-
-    fn compute(body: &str) -> Self {
-        let has_fence = body.contains("```") || body.contains("~~~");
-        let mut flags = 0u16;
-        if has_fence { flags |= FLAG_FENCE; }
-        if has_fence && crate::genui::may_have_ui(body, false) { flags |= FLAG_UI; }
-        if super::group_hash::has_mermaid_fence(body) { flags |= FLAG_MERMAID; }
-        if rune_kit::math::may_have_math(body) { flags |= FLAG_MATH; }
-        if body.contains("![") { flags |= FLAG_IMG; }
-        if body.contains("://") { flags |= FLAG_LINK; }
-        if body.contains("ses_") { flags |= FLAG_SES; }
-        if body.contains('`') { flags |= FLAG_TICK; }
-        if opencode_kit::path::mentions_video(body) { flags |= FLAG_VIDEO; }
-        let mut h = DefaultHasher::new();
-        body.hash(&mut h);
-        Self { flags, hash: h.finish() }
-    }
-}
-
-const TEXT_SCAN_KEPT: usize = 512;
-
-thread_local! {
-    static TEXT_SCANS: RefCell<SessionLru<NonZeroU64, TextScan, TEXT_SCAN_KEPT>> = RefCell::new(SessionLru::new());
-    static LIVE_SCAN: Cell<Option<(NonZeroU64, TextScan)>> = const { Cell::new(None) };
-}
-
-/// Returns cached content flags and body hash keyed by authoritative `Assistant::part_gen`.
-/// Streaming (`live`) updates stay in a single-slot cell so per-token writes never evict settled
-/// rows from the 512-entry LRU, then promote once the part stops streaming.
-pub(super) fn text_scan(part_gen: Option<NonZeroU64>, body: &str, live: bool) -> TextScan {
-    let Some(g) = part_gen else { return TextScan::compute(body) };
-    if live {
-        if let Some((prev, scan)) = LIVE_SCAN.get() && prev == g {
-            return scan;
-        }
-        let scan = TextScan::compute(body);
-        LIVE_SCAN.set(Some((g, scan)));
-        return scan;
-    }
-    if let Some((prev, scan)) = LIVE_SCAN.get() && prev == g {
-        LIVE_SCAN.set(None);
-        TEXT_SCANS.with_borrow_mut(|m| { m.insert_or_evict(g, scan); });
-        return scan;
-    }
-    TEXT_SCANS.with_borrow_mut(|m| *m.get_or_insert_with(g, || TextScan::compute(body)).0)
-}
+pub(super) use text_scan::{
+    FLAG_FENCE, FLAG_IMG, FLAG_INDENT_FENCE, FLAG_LINK, FLAG_MATH, FLAG_MERMAID, FLAG_PIPE,
+    FLAG_SES, FLAG_SES_RAW, FLAG_TICK, FLAG_UI, FLAG_VIDEO, TextScan, text_scan, text_scan_prefix,
+};
 
 /// Minimum column width (pt) below which cold estimation bails out rather than clamping upward.
 const MIN_ESTIMATE_COL_W: f32 = 160.0;
@@ -133,13 +71,9 @@ fn col_width_from_bucket(bucket: Option<u32>, max_w: f32) -> Option<f32> {
 
 pub(super) fn layout<S: TimelineHost>(s: &S, p: &Pal, scroll_key: &str) -> LayoutInfo {
     let (max_w, sides) = (crate::style::content_w(), crate::style::sides());
-    // Read the held `"timeline"` growth stack (`.hold_landing_width()`) so side-panel springs and
-    // tab switches resolve the landing column width on Frame 0 without 4 pt seed churn; fall back
-    // to `timeline_frame` or `scroll-{id}` only before `"timeline"` has laid out once.
-    let bucket = rune::memo::layout_with("timeline", col_bucket).or_else(|| match s.timeline_frame() {
-        Some(frame) => rune::memo::layout_with(frame, col_bucket),
-        None => rune::memo::layout_with(scroll_key, col_bucket),
-    });
+    // Read held `"timeline"` landing width first so side-panel springs avoid 4 pt seed churn.
+    let bucket = rune::memo::layout_with("timeline", col_bucket)
+        .or_else(|| rune::memo::layout_with(s.timeline_frame().unwrap_or(scroll_key), col_bucket));
     let mut h = DefaultHasher::new();
     (
         s.transcript_source_id(),
@@ -250,12 +184,19 @@ fn quote_open_stamp(expanded: &crate::disclosure::Disclosures, id: &str) -> Opti
     Some(sum)
 }
 
+/// Whether the nearest preceding prompt before `message` is still in `Handoff::Settling`.
+/// Reads `working_state` tracked so `VirtualList::row_reads` invalidates on `Settling -> Settled`.
+#[inline]
+pub(super) fn is_turn_text_settling<S: TimelineHost>(s: &S, t: &Transcript, message: usize) -> bool {
+    let w = s.working_state();
+    super::prompt_before(t, message).is_some_and(|id| w.is_settling(&t.session, id))
+}
+
 pub(super) fn shape<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64) -> Option<u64> {
     shape_inner(s, t, r, layout, false)
 }
 
-/// Prefix edits have their own revision. Reading the active reveal/working cells here would
-/// otherwise subscribe every historical height to each tail token, defeating the suffix cache.
+/// Prefix edits have their own revision; pause reveal/working reads to keep the suffix cache hot.
 pub(super) fn prefix_shape<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64) -> Option<u64> {
     shape_inner(s, t, r, layout, true)
 }
@@ -286,11 +227,15 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
         };
         let quotes = quote_open_stamp(expanded, id)?;
         let mut h = DefaultHasher::new();
+        let md_shape = crate::user_markdown::active_on(text).then(|| {
+            let math_v = if rune_kit::math::may_have_math(text) { record_math_read(); rune_kit::math::version(&r.key) } else { 0 };
+            (super::group_hash::code_wrap_stamp(s.code_wrap_overrides(), &r.key), s.diagrams().hidden_in(text), s.media_store().markdown.version(), math_v)
+        });
         (
             layout, &t.session, &r.key, id.as_str(), text.as_str(),
             [*above, *below, fold_user, open, s.assistive()],
-            [top.to_bits(), viewport.to_bits(), r.room_under(s).to_bits()],
-            quotes, s.user_status_version(id),
+            [top.to_bits(), viewport.to_bits()],
+            quotes, s.user_status_version(id), md_shape,
         )
             .hash(&mut h);
         return Some(h.finish());
@@ -300,17 +245,15 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
     let Message::Assistant(a) = t.messages.get(*message)? else { return None };
     {
         let _paused = prefix.then(rune::tracked::Paused::new);
-        if s.line_hold().paced(&t.session, &a.id, *part).is_some() { return None; }
-        // Still refuse a measurement caught mid-motion. The mutable newest span never supplies
-        // known heights; a historical edit advances the prefix revision before it can use one.
-        if let Some(prompt) = t.messages[..*message].iter().rev().find(|m| matches!(m, Message::User { .. }))
-            && s.working_state().is_settling(&t.session, prompt.id()) { return None; }
+        if !s.line_hold().is_empty() && s.line_hold().paced(&t.session, &a.id, *part).is_some() { return None; }
+        if is_turn_text_settling(s, t, *message) { return None; }
     }
     let Part::Text { text: body } = a.parts.get(*part)? else { return None };
-    let scan = text_scan(a.part_gen(*part), body, false);
+    let scan = text_scan(a.part_gen(*part), t.text_append_proof(*message, *part), body, false);
     let mut h = DefaultHasher::new();
-    (layout, &t.session, &r.key, &a.id, part, scan.hash, body.len(), pt.to_bits(), r.room_under(s).to_bits(),
-        s.diagrams().hidden_in(body), s.expanded().stamp(&r.key)).hash(&mut h);
+    let hidden_diagram = scan.has(FLAG_FENCE).then(|| s.diagrams().hidden_in(body)).flatten();
+    (layout, &t.session, &r.key, &a.id, part, scan.hash, body.len(), pt.to_bits(),
+        hidden_diagram, s.expanded().stamp(&r.key)).hash(&mut h);
     // Same row-local keys as the Markdown element memo, without sorting/copying strings.
     super::group_hash::code_wrap_stamp(s.code_wrap_overrides(), &r.key).hash(&mut h);
     // Async media/math can resize text without a transcript edit.
@@ -370,10 +313,19 @@ fn cached_markdown_estimate(part_gen: Option<NonZeroU64>, body: &str, col_w_tent
     }
     let est = estimate_markdown(body, col_w_tenths, wrap_code);
     EST_CACHE.with_borrow_mut(|s| {
-        if s.is_empty() { s.resize(EST_CACHE_SLOTS, EstSlot::default()); }
+        if s.is_empty() { super::lru::ensure_rest_hook(); s.resize(EST_CACHE_SLOTS, EstSlot::default()); }
         s[idx] = EstSlot { part_gen: raw_gen, cfg, height: est.unwrap_or(0.0) };
     });
     est
+}
+
+pub(super) fn rest_trim(has_active: bool, full_rest: bool) {
+    text_scan::rest_trim(has_active, full_rest);
+    if full_rest || !has_active { EST_CACHE.with(|c| if let Ok(mut v) = c.try_borrow_mut() { v.clear(); v.shrink_to_fit(); }); }
+}
+pub(super) fn cache_bytes() -> usize {
+    text_scan::cache_bytes()
+        .saturating_add(EST_CACHE.with(|c| c.try_borrow().map_or(0, |v| v.capacity().saturating_mul(std::mem::size_of::<EstSlot>()))))
 }
 
 fn has_unwrap_override<S: TimelineHost>(s: &S, row_key: &str) -> bool {
@@ -458,7 +410,7 @@ fn plain_visible_tenths(line: &str) -> usize {
 }
 
 fn estimate_user(id: &str, text: &str, col_w: f32, fold_user: bool) -> Option<f32> {
-    if text.is_empty() { return None; }
+    if text.is_empty() || (crate::user_markdown::enabled() && (text.len() > ESTIMATE_MAX_BYTES || crate::user_markdown::has_markdown(text))) { return None; }
     let slice = cap_utf8(text, ESTIMATE_MAX_BYTES).trim_end();
     // Narrow comment-card bubbles use a fixed 342 pt width (`parts.rs`, > `col_w * 0.82` when `col_w < 417.1`).
     if slice.is_empty() || slice.contains("ses_") || !opencode_kit::mention::user_mentions(id).is_empty()

@@ -339,7 +339,7 @@ impl ProjectsHost for App {
     }
 
     fn restore_composer_focus(&mut self) {
-        if self.fixture_run.stage.is_none() {
+        if self.has_composer() && self.fixture_run.stage.is_none() {
             self.composer.focused = true;
         }
     }
@@ -568,7 +568,7 @@ impl Feature<App> for ProjectsFeature {
                 opencode_i18n::key!("command.project.copyID"),
                 crate::commands::order::COPY_PROJECT,
                 |s, tx| {
-                    let id = s.active_session_id().and_then(|id| s.session(id)).map(|i| i.project.clone());
+                    let id = s.active_session_id().and_then(|id| s.session(id)).map(|i| i.project.as_str().to_owned());
                     s.copy_id(id, tx);
                 },
             )
@@ -577,7 +577,7 @@ impl Feature<App> for ProjectsFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(crate::view::home::browse::OVERLAY_ID)
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     crate::view::home::browse::view(s, p, cx)
                 })
                 .with_key(crate::view::home::browse::key)
@@ -587,7 +587,7 @@ impl Feature<App> for ProjectsFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new("overlay.home_projects")
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     crate::view::home::home_projects_popover(s, p).into_iter().flatten().collect()
                 })
                 .above("overlay.worktree_picker"),
@@ -604,7 +604,7 @@ impl Feature<App> for ProjectsFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(REMOTE_PICKER_OVERLAY_ID)
                 .with_render(crate::overlays::layer::ELEVATED_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     remote_picker::view::view(s, p, cx)
                 })
                 .above(crate::settings::PROVIDER_REMOVAL_OVERLAY_ID)

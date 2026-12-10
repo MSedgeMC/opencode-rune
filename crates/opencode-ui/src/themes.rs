@@ -57,9 +57,10 @@ struct Head {
     name: String,
 }
 
+static DESKTOP: OnceLock<Vec<Arc<Info>>> = OnceLock::new();
+
 fn desktop() -> &'static [Arc<Info>] {
-    static ALL: OnceLock<Vec<Arc<Info>>> = OnceLock::new();
-    ALL.get_or_init(|| {
+    DESKTOP.get_or_init(|| {
         // Each element's own text, so one theme can be read alone later.
         let mut rest = THEMES.trim_start().strip_prefix('[').unwrap_or_else(|| panic!("themes.json: not a list"));
         let mut list: Vec<(Head, &'static str)> = Vec::new();
@@ -131,7 +132,9 @@ pub fn register(id: &str, name: &str, tokens: [Map<String, Value>; 2]) {
         None => list.push(info),
     }
     *guard = Some(Arc::from(list.into_boxed_slice()));
-    GENERATION.fetch_add(1, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::Release);
+    drop(guard);
+    crate::palette::prune_stale();
 }
 
 /// One plugin-contributed theme registration: `(id, display_name, [light_tokens, dark_tokens])`.
@@ -170,7 +173,9 @@ pub fn sync_plugin_themes(entries: Vec<PluginThemeEntry>) {
         next.push(Arc::new(Info { id, name, plugin_owned: true, tokens: Tokens::Given(toks) }));
     }
     *guard = Some(Arc::from(next.into_boxed_slice()));
-    GENERATION.fetch_add(1, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::Release);
+    drop(guard);
+    crate::palette::prune_stale();
 }
 
 /// Removes all plugin-owned themes contributed by `plugin_id` (keyed `"<plugin_id>:*"`).
@@ -187,7 +192,9 @@ pub fn unregister_plugin(plugin_id: &str) {
         .cloned()
         .collect();
     *guard = Some(Arc::from(next.into_boxed_slice()));
-    GENERATION.fetch_add(1, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::Release);
+    drop(guard);
+    crate::palette::prune_stale();
 }
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -195,7 +202,7 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Which registration of the themes is current: it moves each time [`register`] adds or
 /// changes one. Caches of a theme's colours key on it with the theme's index.
 pub fn generation() -> u64 {
-    GENERATION.load(Ordering::Relaxed)
+    GENERATION.load(Ordering::Acquire)
 }
 
 /// The index of `id` in [`all`], or the default's (0) for an unknown id.
@@ -295,4 +302,104 @@ fn forced(name: &str, col: rune::Color, bg: rune::Color, fg: rune::Color, c: &ru
     };
     // Borders draw solid: a contrast theme's lines are what separates its surfaces.
     rune::Color { a: if name.starts_with("border") { 1.0 } else { col.a }, ..pick }
+}
+
+fn token_map_bytes(map: &Map<String, Value>) -> usize {
+    let mut total = map.len().saturating_mul(size_of::<(String, Value)>());
+    for (k, v) in map {
+        total = total
+            .saturating_add(k.capacity())
+            .saturating_add(opencode_kit::json::value_heap_bytes(v));
+    }
+    total
+}
+
+fn info_bytes(info: &Arc<Info>, seen: &mut std::collections::HashSet<usize>) -> usize {
+    if !seen.insert(Arc::as_ptr(info) as usize) {
+        return 0;
+    }
+    let tokens = match &info.tokens {
+        Tokens::Asset { read, .. } => read
+            .get()
+            .map_or(0, |maps| token_map_bytes(&maps[0]).saturating_add(token_map_bytes(&maps[1]))),
+        Tokens::Given(maps) => token_map_bytes(&maps[0]).saturating_add(token_map_bytes(&maps[1])),
+    };
+    size_of::<Info>()
+        .saturating_add(info.id.capacity())
+        .saturating_add(info.name.capacity())
+        .saturating_add(tokens)
+}
+
+/// Approximate heap bytes retained by parsed theme tables and cached palettes/kits.
+/// Read-only and lock-safe: never parses uninitialized theme entries.
+pub fn estimated_bytes() -> usize {
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    if let Some(all) = DESKTOP.get() {
+        total = total.saturating_add(all.capacity().saturating_mul(size_of::<Arc<Info>>()));
+        for info in all {
+            total = total.saturating_add(info_bytes(info, &mut seen));
+        }
+    }
+    {
+        let guard = LIST.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = guard.as_ref() {
+            total = total.saturating_add(list.len().saturating_mul(size_of::<Arc<Info>>()));
+            for info in list.iter() {
+                total = total.saturating_add(info_bytes(info, &mut seen));
+            }
+        }
+    }
+    total.saturating_add(palette_cache_bytes())
+}
+
+fn palette_cache_bytes() -> usize {
+    use crate::palette::{DEFAULT_KITS, KITS, KitKey, PALS, Pal, PalKey, THEMED, THEMES, ThemeKey};
+    use rune::Theme;
+    use rune_kit::Kit;
+
+    let mut total = PALS
+        .iter()
+        .flatten()
+        .flatten()
+        .flatten()
+        .filter(|s| s.get().is_some())
+        .count()
+        .saturating_mul(size_of::<Pal>())
+        .saturating_add(
+            DEFAULT_KITS
+                .iter()
+                .flatten()
+                .flatten()
+                .filter(|s| s.get().is_some())
+                .count()
+                .saturating_mul(size_of::<Kit>()),
+        );
+    if let Some(lock) = THEMED.get() {
+        let m = lock.lock().unwrap_or_else(|e| e.into_inner());
+        total = total
+            .saturating_add(m.capacity().saturating_mul(size_of::<PalKey>() + size_of::<Arc<Pal>>() + 1))
+            .saturating_add(m.len().saturating_mul(size_of::<Pal>()));
+    }
+    if let Some(lock) = KITS.get() {
+        let m = lock.lock().unwrap_or_else(|e| e.into_inner());
+        total = total
+            .saturating_add(m.capacity().saturating_mul(size_of::<KitKey>() + size_of::<Arc<Kit>>() + 1))
+            .saturating_add(m.len().saturating_mul(size_of::<Kit>()));
+    }
+    // `rune::Theme` keeps its `colors` / `numbers` maps private; ~16 KiB approximates the ~230
+    // parsed tokens in `assets/theme.json` per cached thread-local `Theme`.
+    const THEME_MAPS_ESTIMATE: usize = 16 * 1024;
+    THEMES
+        .with(|c| {
+            c.try_borrow().map_or(0, |g| {
+                g.1.capacity()
+                    .saturating_mul(size_of::<ThemeKey>() + size_of::<Theme>() + 1)
+                    .saturating_add(
+                        g.1.values()
+                            .fold(0usize, |a, t| a.saturating_add(t.name.capacity()).saturating_add(THEME_MAPS_ESTIMATE)),
+                    )
+            })
+        })
+        .saturating_add(total)
 }

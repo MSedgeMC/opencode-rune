@@ -26,13 +26,13 @@ pub(crate) static SUBAGENT_FAILURES: Slot<SubagentFailures> = Slot::new();
 struct PollStamp {
     shells: u64,
     route: u64,
-    running: (u32, u64),
-    sessions: (u32, u64),
-    transcripts: (u32, u64),
+    running: (u64, u64),
+    sessions: (u64, u64),
+    transcripts: (u64, u64),
     expanded: u64,
     settings: u64,
     checkout: u64,
-    source: (u32, u64),
+    source: (u64, u64),
     agent_rows: u64,
 }
 
@@ -48,7 +48,7 @@ fn poll_stamp(s: &App) -> PollStamp {
         shells: slots.version(&SHELLS),
         route: Tracked::version(&s.route),
         running: (Tracked::id(&s.running), Tracked::version(&s.running)),
-        sessions: (Tracked::id(&s.sessions), Tracked::version(&s.sessions)),
+        sessions: crate::session_cost::sessions_structural_version(s),
         transcripts: (Tracked::id(&s.transcripts), Tracked::version(&s.transcripts)),
         expanded: Tracked::version(&s.timeline_fx.expanded),
         settings: Tracked::version(&s.settings),
@@ -67,7 +67,7 @@ impl SubagentsHost for App {
         self.kernel.slots.get_mut(&SHELLS)
     }
 
-    fn host_cache_id(&self) -> (u32, u32, u32) {
+    fn host_cache_id(&self) -> (u64, u64, u64) {
         (
             self.kernel.slots.cell_id(&SHELLS),
             rune::Tracked::id(&self.running),
@@ -83,16 +83,16 @@ impl SubagentsHost for App {
         Some(rune::Tracked::version(&self.running))
     }
 
-    fn session_infos_version(&self) -> Option<u64> {
-        Some(rune::Tracked::version(&self.sessions))
+    fn session_infos_version(&self) -> Option<(u64, u64)> {
+        Some(crate::session_cost::sessions_structural_version(self))
     }
 
     fn session_info(&self, id: &str) -> Option<&SessionInfo> {
-        self.session(id)
+        self.session_untracked(id)
     }
 
     fn sessions(&self) -> &[SessionInfo] {
-        &self.sessions
+        rune::Tracked::untracked(&self.sessions)
     }
 
     fn transcript(&self, id: &str) -> Option<&Transcript> {
@@ -132,21 +132,22 @@ impl SubagentsHost for App {
     }
 
     fn subagent_model(&self, id: &str) -> Option<SubagentModel> {
-        let info = self.session(id)?;
-        let m = if !info.model.id.is_empty() {
-            info.model.clone()
+        let info = self.session_untracked(id)?;
+        let m = if let Some(m) = info.model.as_deref().filter(|m| !m.id.is_empty()) {
+            m.clone()
         } else {
             // Fall back to the last assistant message's model (`region.tsx:565-568`).
             let t = rune::Tracked::untracked(&self.transcripts).get(id)?;
             t.messages.iter().rev().find_map(|msg| match msg {
-                opencode_kit::model::Message::Assistant(a) => a.model.as_ref().filter(|m| !m.id.is_empty()).cloned(),
+                opencode_kit::model::Message::Assistant(a) => a.model.as_deref().filter(|m| !m.id.is_empty()).cloned(),
                 _ => None,
             })?
         };
         let provider = self.composer_ext.pickers.provider_label(&m);
+        let provider_icon = session_view::pickers::mark::icon_for(&m.provider, None, Some(&m.id));
         let name = self.composer_ext.pickers.model_name(&m);
         let variant = (!m.variant.is_empty() && m.variant != "default").then(|| m.variant.clone());
-        Some(SubagentModel { provider, name, variant })
+        Some(SubagentModel { provider, provider_icon, name, variant })
     }
 
     fn subagent_waiting(&self, id: &str) -> bool {
@@ -181,12 +182,12 @@ impl SubagentsHost for App {
         if self.session(child).is_none() {
             let from = self.session(parent).cloned().unwrap_or_default();
             self.sessions.push(SessionInfo {
-                id: child.to_owned(),
-                parent: Some(parent.to_owned()),
+                id: opencode_kit::model::SharedStr::new(child),
+                parent: Some(Box::from(parent)),
                 project: from.project,
                 directory: from.directory,
-                title: title.to_owned(),
-                agent: agent.to_owned(),
+                title: Box::from(title),
+                agent: opencode_kit::model::intern_agent_opt(agent),
                 ..Default::default()
             });
             self.fetch_info(child);
@@ -326,7 +327,7 @@ impl Feature<App> for SubagentsFeature {
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("overlay.subagents")
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     if let crate::Route::Session { id, .. } = &*s.route
                         && let Some(panel) = panel(s, p, id)
                     {

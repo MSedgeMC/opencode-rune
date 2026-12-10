@@ -57,8 +57,15 @@ impl FilesPane {
         let mut docs = 0usize;
         let mut images = 0usize;
         let mut paths = 0usize;
+        let mut seen_packed: HashSet<usize> = HashSet::new();
         let mut seen_sets: HashSet<usize> = HashSet::new();
         let mut seen_dirs: HashSet<usize> = HashSet::new();
+        let mut count_packed = |set: &std::sync::Arc<crate::path_index::PackedPaths>| -> usize {
+            if !seen_packed.insert(std::sync::Arc::as_ptr(set) as usize) {
+                return 0;
+            }
+            set.estimated_bytes()
+        };
         let mut count_set = |set: &std::sync::Arc<std::collections::BTreeSet<String>>| -> usize {
             if !seen_sets.insert(std::sync::Arc::as_ptr(set) as usize) {
                 return 0;
@@ -81,20 +88,20 @@ impl FilesPane {
                 images = images.saturating_add(k.capacity()).saturating_add(img.decoded_bytes());
             }
             paths = paths
-                .saturating_add(count_set(&ws.known_files))
+                .saturating_add(count_packed(&ws.known_files))
                 .saturating_add(count_set(&ws.known_dirs));
             match &ws.dir_binding {
                 crate::path_index::DirBinding::Unbound(lp) => {
-                    paths = paths.saturating_add(lp.estimated_bytes());
+                    paths = paths.saturating_add(lp.estimated_bytes_with(&mut count_packed));
                 }
                 crate::path_index::DirBinding::Shared(shared) => {
                     if seen_dirs.insert(std::rc::Rc::as_ptr(shared) as usize)
                         && let Ok(dir) = shared.try_borrow()
                     {
                         paths = paths
-                            .saturating_add(count_set(&dir.known_files))
+                            .saturating_add(count_packed(&dir.known_files))
                             .saturating_add(count_set(&dir.known_dirs))
-                            .saturating_add(dir.paths.estimated_bytes());
+                            .saturating_add(dir.paths.estimated_bytes_with(&mut count_packed));
                     }
                 }
             }
@@ -116,6 +123,37 @@ impl FilesPane {
                     || !ws.evicted_previews.is_empty()
                     || !ws.evicted_docs.is_empty()
             })
+    }
+
+    /// Removes session `id` and offloads its heavy document, preview, image, PDF, and catalog
+    /// buffers off the UI thread via `bg-drop`.
+    pub fn remove_session(&mut self, id: &str) {
+        let Some(mut sess) = self.sessions.remove(id) else { return };
+        for (_, mut doc) in sess.docs.drain() {
+            doc.release_buffers_off_ui();
+        }
+        for (_, img) in sess.images.drain() {
+            img.drop_pixels_off_ui();
+        }
+        for table in sess.tables.values() {
+            sess.table_find.forget(table);
+        }
+        for page in sess.html.values() {
+            sess.html_find.forget(page);
+        }
+        let tables = std::mem::take(&mut sess.tables);
+        let html = std::mem::take(&mut sess.html);
+        let pdfs = std::mem::take(&mut sess.pdfs);
+        let known_files = std::mem::replace(&mut sess.known_files, crate::path_index::PackedPaths::empty_arc());
+        let known_dirs = std::mem::replace(&mut sess.known_dirs, crate::path_index::empty_path_set());
+        if !tables.is_empty()
+            || !html.is_empty()
+            || !pdfs.is_empty()
+            || !known_files.is_empty()
+            || !known_dirs.is_empty()
+        {
+            opencode_code_view::drop_off_ui((tables, html, pdfs, known_files, known_dirs));
+        }
     }
 }
 

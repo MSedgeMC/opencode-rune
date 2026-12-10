@@ -194,6 +194,10 @@ impl NarrowHost for App {
         };
         crate::session_menu::open(self, target, press, tx);
     }
+
+    fn on_narrow_more_open(&mut self) {
+        crate::plugin_host::panels::wake_mobile_panels(self);
+    }
 }
 
 impl App {
@@ -252,7 +256,7 @@ impl Feature<App> for NarrowFeature {
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("narrow.sheet")
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     sheet::layer(s, p, cx)
                 })
                 // Visually at the bottom (SURFACE_POPOVER), kept in `key_band::POPUP` after

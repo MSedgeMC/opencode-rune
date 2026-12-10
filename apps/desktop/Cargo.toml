@@ -32,8 +32,10 @@ browser-faults = ["browser-pane/faults"]
 alloc-sites = ["procwatch/alloc-sites", "rune/alloc-sites"]
 # Per-frame stage timings for a live window, written to RUNE_FRAME_LOG (a diagnostic build).
 frame-profile = ["rune/frame-profile"]
-# The ⌃⌥⌘K tuning layer.
+# The ⌥⇧⌘K tuning layer.
 knobs = ["rune-knobs/panel"]
+# Opt-in zero-backend browser playground preview (`apps/web` `--features playground`).
+web-preview = ["knobs"]
 
 [dependencies]
 base64.workspace = true
@@ -154,7 +156,7 @@ libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 browser-pane = { path = "../../crates/browser-pane", features = ["engine"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 # The exe's icon, version and manifest resources on Windows.

@@ -31,6 +31,7 @@ mod captures;
 mod outbound;
 mod refs;
 pub(super) use captures::{MAX_GLOBAL_IDLE_CAPTURE_BYTES, is_idle_evictable, prune_idle_captures};
+pub(super) use outbound::outbound_results_version;
 use outbound::{OutboundMsg, OutboundWorker};
 pub(super) use refs::TabRefs;
 
@@ -101,6 +102,7 @@ pub(super) struct SessionAttachment {
     pub attach: AttachMachine,
     pub attach_abort: Option<(u64, AbortHandle)>,
     pub outbound: Option<OutboundWorker>,
+    pub waker: Option<rune::Waker>,
     pub fetch_aborts: HashMap<String, AbortHandle>,
     pub wire_to_host: BTreeMap<String, u64>,
     pub host_to_wire: BTreeMap<u64, String>,
@@ -114,6 +116,7 @@ pub(super) struct SessionAttachment {
     pub captures: HashMap<u64, Vec<CapturedFile>>,
     pub capture_lru: VecDeque<(u64, String)>,
     pub last_activity: Instant,
+    pub idle: std::cell::Cell<super::idle_prune::IdleResidency>,
     pub download_wire_ids: HashMap<(u64, String), String>,
     pub trace_recording: Option<TraceRecording>,
     pub cpu_started: HashMap<u64, CpuRecording>,
@@ -134,6 +137,7 @@ impl SessionAttachment {
         location: LocationRef,
         server: Server,
         diag_scope_seed: u64,
+        waker: Option<rune::Waker>,
     ) -> Self {
         Self {
             server_key,
@@ -144,6 +148,7 @@ impl SessionAttachment {
             attach: AttachMachine::new(),
             attach_abort: None,
             outbound: None,
+            waker,
             fetch_aborts: HashMap::new(),
             wire_to_host: BTreeMap::new(),
             host_to_wire: BTreeMap::new(),
@@ -157,6 +162,7 @@ impl SessionAttachment {
             captures: HashMap::new(),
             capture_lru: VecDeque::new(),
             last_activity: Instant::now(),
+            idle: std::cell::Cell::new(super::idle_prune::IdleResidency::Active),
             download_wire_ids: HashMap::new(),
             trace_recording: None,
             cpu_started: HashMap::new(),
@@ -168,6 +174,14 @@ impl SessionAttachment {
             active_commands: Vec::new(),
             hold_touched: Vec::new(),
             diag_scope_seed,
+        }
+    }
+
+    #[inline]
+    pub(super) fn owner_token(&self) -> super::router::TabOwner {
+        super::router::TabOwner {
+            key: (self.server_key.clone(), self.session_id.clone()),
+            generation: self.generation,
         }
     }
 
@@ -210,6 +224,10 @@ impl SessionAttachment {
         }
     }
 
+    pub fn has_pending_outbound(&self) -> bool {
+        self.outbound.as_ref().is_some_and(OutboundWorker::has_pending_results)
+    }
+
     pub fn ensure_outbound(&mut self, connection_id: &str) {
         if self.outbound.as_ref().is_some_and(|w| w.connection_id() == connection_id && !w.is_stopped()) {
             return;
@@ -220,6 +238,7 @@ impl SessionAttachment {
             self.location.clone(),
             self.session_id.clone(),
             connection_id.to_owned(),
+            self.waker.clone(),
         ));
     }
 
@@ -432,7 +451,9 @@ impl SessionAttachment {
             .copied()
             .filter(|id| !host_ids.contains(id))
             .collect();
+        let mut removed_ids: Vec<u64> = Vec::new();
         for host_id in stale {
+            removed_ids.push(host_id);
             if let Some(wire) = self.host_to_wire.remove(&host_id) {
                 self.wire_to_host.remove(&wire);
                 if self.agent_tab_id.as_deref() == Some(wire.as_str()) {
@@ -467,12 +488,14 @@ impl SessionAttachment {
             self.download_origins.retain(|(hid, _), _| *hid != host_id);
         }
 
+        let mut added_ids: Vec<u64> = Vec::new();
         let mut tabs = Vec::with_capacity(host_ids.len());
         for host_id in &host_ids {
             let wire_id = self
                 .host_to_wire
                 .entry(*host_id)
                 .or_insert_with(|| {
+                    added_ids.push(*host_id);
                     let wid = new_tab_id();
                     self.wire_to_host.insert(wid.clone(), *host_id);
                     wid
@@ -526,6 +549,16 @@ impl SessionAttachment {
             .or(active_wire)
             .or_else(|| tabs.first().map(|t| t.id.clone()));
 
+        if !removed_ids.is_empty() || !added_ids.is_empty() {
+            let owner = self.owner_token();
+            let router = &mut app.kernel.slots.get_mut(&super::BROWSER_RPC).router;
+            for hid in removed_ids {
+                router.unregister_tab(hid, &owner.key);
+            }
+            for hid in added_ids {
+                router.register_tab(hid, owner.clone());
+            }
+        }
         let state = BrowserState { tabs, focused_tab_id };
         let hash = hash_state(&state);
         (state, hash)

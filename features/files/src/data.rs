@@ -32,6 +32,10 @@ pub enum FilePayload {
     Binary(usize),
     /// A picture file's bytes (`image::is_image`).
     Image(Vec<u8>),
+    /// A PDF document's bounded bytes (`pdf::is_pdf`).
+    Pdf(Vec<u8>),
+    /// A PDF document exceeding `pdf::MAX_PDF_BYTES`; carries its byte length for fallback UI.
+    PdfTooLarge(usize),
     Missing,
     /// The read failed for another reason (the server away, a sign-in page answering): the raw
     /// error, which the panel says in words and which a reopen reads again. Desktop's
@@ -137,6 +141,13 @@ fn payload(path: &str, bytes: Vec<u8>) -> FilePayload {
     if super::image::is_image(path) {
         return FilePayload::Image(bytes);
     }
+    if super::pdf::is_pdf(path) {
+        return if bytes.len() > super::pdf::MAX_PDF_BYTES {
+            FilePayload::PdfTooLarge(bytes.len())
+        } else {
+            FilePayload::Pdf(bytes)
+        };
+    }
     if bytes.contains(&0) {
         return FilePayload::Binary(bytes.len());
     }
@@ -217,15 +228,15 @@ pub fn fetch_live_find(server: &Server, directory: &str, query: &str, limit: usi
 /// Builds a `TreeModel` over known files and directories; empty directories keep a placeholder
 /// sentinel child so they render with an expandable folder chevron until opened.
 pub fn build_workspace_tree(
-    files: &BTreeSet<String>,
+    files: &crate::path_index::PackedPaths,
     dirs: &BTreeSet<String>,
     expanded: &BTreeSet<String>,
 ) -> TreeModel<FileNode<bool>> {
-    let mut entries: Vec<(String, bool)> = files.iter().map(|p| (p.clone(), false)).collect();
+    let mut entries: Vec<(String, bool)> = files.iter().map(|p| (p.to_owned(), false)).collect();
     for d in dirs {
         let prefix = format!("{d}/");
-        let has_child = files.iter().any(|f| f.starts_with(&prefix))
-            || dirs.iter().any(|other| other.starts_with(&prefix));
+        let has_child = files.has_prefix(&prefix)
+            || opencode_search::path_index::btree_has_prefix(dirs, &prefix);
         if !has_child {
             entries.push((format!("{d}/__placeholder__"), true));
         }

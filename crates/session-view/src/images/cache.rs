@@ -11,7 +11,7 @@ use std::sync::Condvar;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
-use rune::{Image, ImageCache, Waker};
+use rune::{Image, ImageCache, ImageLimits, Waker};
 
 use super::{Fetch, Fetched};
 
@@ -32,13 +32,18 @@ pub const FAVICON_MAX_PT: f32 = 32.0;
 /// screenshot-heavy sessions never decode off-screen images on the UI thread or self-evict.
 pub(super) const PREPARE_MAX_IMAGES: usize = 6;
 /// Maximum decoded thumbnail pixel budget eagerly prepared/awaited on session open.
-pub(super) const PREPARE_PIXEL_BUDGET: usize = 8 << 20;
+pub(super) const PREPARE_PIXEL_BUDGET: usize = 6 << 20;
 
 /// Maximum decoded CPU pixel bytes kept in `MediaStore` (inline + `media:` refs combined).
 /// Current-frame images are always protected by `evict_pixels`, so visible tiles never flicker.
-pub const PIXEL_BUDGET: usize = 24 << 20;
-/// Tighter decoded pixel budget kept when resting (current-frame tiles remain pinned).
-pub const REST_PIXEL_BUDGET: usize = 8 << 20;
+pub const PIXEL_BUDGET: usize = 12 << 20;
+/// Tight warm decoded pixel ceiling kept across tab switches (`on_tab_switch`): dehydrates
+/// departing-tab tiles (`RefSlot::Decoded -> RefSlot::Held`) while keeping compressed `ref_bytes`
+/// intact for fast switch-back and leaving destination-tab pixels pinned.
+pub const TAB_SWITCH_PIXEL_BUDGET: usize = 4 << 20;
+/// Tighter decoded pixel budget kept on idle rest and active-server quiet maintenance
+/// (keeps 1–2 recent 2× thumbnails warm while demoting older/background tiles to `RefSlot::Held`).
+pub const REST_PIXEL_BUDGET: usize = 4 << 20;
 /// Maximum encoded `media:` ref bytes kept in `MediaStore` while active.
 /// `refs` holds only server-backed `media:<hash>` blobs (inline/`data:` attachments live in
 /// `Attachment.bytes` and are never evicted here).
@@ -46,7 +51,7 @@ pub const REF_BYTES_BUDGET: usize = 24 << 20;
 /// Tighter encoded `media:` ref bytes kept at idle rest (`rest`, with current-frame and open
 /// lightbox entries pinned) and on 0-tab/parked servers (`rest_pixels`). Offscreen entries
 /// refetch on demand via `Media::get` / `full_load` when scrolled back or opened in lightbox.
-pub const REST_REF_BYTES_BUDGET: usize = 6 << 20;
+pub const REST_REF_BYTES_BUDGET: usize = 4 << 20;
 /// Cap on auxiliary metadata caches (`ref_sizes`, `shas`, and failed `Media.state` records).
 pub const MAX_META_ENTRIES: usize = 256;
 
@@ -95,14 +100,10 @@ fn step_media_idle(state: &mut MediaIdle, event: MediaIdleEvent) -> MediaIdleSte
             *state = MediaIdle::Cooling { last, deadline };
             MediaIdleStep::WaitGrace(deadline.saturating_duration_since(now))
         }
-        (MediaIdle::Cooling { .. }, MediaIdleEvent::Empty { now, timed_out: true }) => {
-            *state = MediaIdle::Clean { last: Some(now) };
-            MediaIdleStep::CollectIdle
-        }
-        (MediaIdle::Cooling { deadline, .. }, MediaIdleEvent::Empty { now, timed_out: false }) => {
-            match deadline.checked_duration_since(now) {
-                Some(rem) if !rem.is_zero() => MediaIdleStep::WaitGrace(rem),
-                _ => {
+        (MediaIdle::Cooling { deadline, .. }, MediaIdleEvent::Empty { now, timed_out }) => {
+            match (!timed_out).then(|| deadline.checked_duration_since(now)).flatten().filter(|r| !r.is_zero()) {
+                Some(rem) => MediaIdleStep::WaitGrace(rem),
+                None => {
                     *state = MediaIdle::Clean { last: Some(now) };
                     MediaIdleStep::CollectIdle
                 }
@@ -111,9 +112,24 @@ fn step_media_idle(state: &mut MediaIdle, event: MediaIdleEvent) -> MediaIdleSte
         (MediaIdle::Clean { .. }, MediaIdleEvent::Empty { .. }) => MediaIdleStep::Park,
     }
 }
-/// Maximum pixel count (width × height) for inline timeline animations kept animated via `load`.
-/// Above this (e.g. a 4K animated WebP that could allocate 256 MiB of mip frames), thumbnails
-/// decode frame 0 via `load_scaled` and full animation plays on demand in the lightbox viewer.
+/// Decoded animation byte threshold above which native animated GIF/WebP/APNG images stream frames
+/// on demand (frame 0 + up to 2 resident frames) instead of eagerly decoding every frame up to
+/// Rune's 256 MiB cap. Small animations (`<= 4 MiB`) stay eagerly decoded for smooth playback.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const STREAM_ANIMATIONS_OVER_BYTES: u64 = 4 << 20;
+
+/// Per-load decode limits for `session-view` animated images: native streams over 4 MiB; `wasm32`
+/// has no streaming decoder so `u64::MAX` (clamped to 256 MiB) keeps scaled web animations playing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const ANIM_STREAM_LIMITS: ImageLimits =
+    ImageLimits::new().with_stream_animations_over(STREAM_ANIMATIONS_OVER_BYTES);
+#[cfg(target_arch = "wasm32")]
+pub(crate) const ANIM_STREAM_LIMITS: ImageLimits =
+    ImageLimits::new().with_stream_animations_over(u64::MAX);
+
+/// Maximum pixel count (width × height) for inline timeline animations kept animated via
+/// `load_scaled_with_limits`. Above this (e.g. a 4K animated WebP), thumbnails decode frame 0
+/// still via `load_scaled` and full animation plays on demand in the lightbox viewer.
 const MAX_INLINE_ANIM_PIXELS: u64 = 2_000_000;
 
 /// Current display scale factor for thumbnail sizing, clamped to a safe range.
@@ -158,13 +174,36 @@ pub(crate) fn scaled_weight(size: Option<[u32; 2]>, max_px: u32) -> usize {
     (nw.saturating_mul(nh).saturating_mul(16) / 3).max(4096)
 }
 
-/// Actual decoded pixel weight once `image` is ready (reconciles SVGs/AVIFs whose header
-/// `dimensions()` returned `None`).
-pub(crate) fn live_weight(image: &Image, fallback: usize) -> usize {
-    match image.size() {
-        Some([w, h]) if w > 0 && h > 0 => (w as usize).saturating_mul(h as usize).saturating_mul(16) / 3,
-        _ => fallback,
+/// Whether `image` is a native streamed animation retaining an internal `Arc<[u8]>` clone of its
+/// encoded bytes (`StreamMotion::bytes`). Always `false` on `wasm32` (no streaming decoder).
+pub(crate) fn is_streamed_anim(image: &Image) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        image.is_animated()
+            && image.size().is_some_and(|[w, h]| {
+                let per_frame = (u64::from(w) * u64::from(h) * 16 / 3).max(1);
+                (image.frame_count() as u64).saturating_mul(per_frame) > STREAM_ANIMATIONS_OVER_BYTES
+            })
     }
+    #[cfg(target_arch = "wasm32")]
+    { let _ = image; false }
+}
+
+/// Internal `Arc<[u8]>` refcount held by an inline entry's own `(bytes, image)` pair: `1` for
+/// `bytes` plus `1` when `image` is a streamed animation holding `StreamMotion::bytes`.
+pub(crate) fn self_byte_refs(image: &Image) -> usize {
+    1 + usize::from(is_streamed_anim(image))
+}
+
+/// Actual decoded pixel weight once `image` is ready, using `Image::decoded_bytes()`. Subtracts
+/// shared `encoded_bytes` for streamed animations (already counted in `Attachment.bytes` /
+/// `ref_bytes` / `md_bytes`). Falls back to `fallback` while decode is still pending.
+pub(crate) fn live_weight(image: &Image, encoded_bytes: usize, fallback: usize) -> usize {
+    let decoded = image.decoded_bytes();
+    if decoded == 0 {
+        return if image.is_ready() { 0 } else { fallback };
+    }
+    if is_streamed_anim(image) { decoded.saturating_sub(encoded_bytes) } else { decoded }
 }
 
 /// Content-sniffed SVG / SVGZ check (handles extensionless URLs like shields.io badges).
@@ -184,7 +223,8 @@ pub(crate) fn is_svg_bytes(bytes: &[u8]) -> bool {
 }
 
 /// Sniffs whether `bytes` is an animated PNG (APNG `acTL` chunk before `IDAT`), animated WebP
-/// (`ANIM` chunk), or GIF (so APNGs served as `image/png` keep animating in the timeline).
+/// (RFC 9649 `VP8X` animation flag or `ANIM` chunk), or GIF (so APNGs served as `image/png` keep
+/// animating in the timeline).
 fn is_animated_bytes(bytes: &[u8], mime: &str) -> bool {
     if matches!(mime, "image/gif" | "image/apng") || bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         return true;
@@ -206,8 +246,11 @@ fn is_animated_bytes(bytes: &[u8], mime: &str) -> bool {
         }
         return false;
     }
-    // WebP: check RIFF/WEBP header for `ANIM` chunk in the first 64 bytes.
+    // WebP: check RFC 9649 VP8X animation flag directly; fall back to `ANIM` chunk scan otherwise.
     if bytes.len() >= 20 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        if bytes.len() >= 21 && &bytes[12..16] == b"VP8X" {
+            return (bytes[20] & 0x02) != 0;
+        }
         let head = &bytes[12..bytes.len().min(64)];
         return head.windows(4).any(|w| w == b"ANIM");
     }
@@ -224,8 +267,10 @@ pub(crate) fn md_effective_pt(size: Option<[u32; 2]>, max_pt: f32) -> f32 {
 }
 
 /// Decodes a thumbnail into `cache`, downscaling oversized rasters before mipmap generation via
-/// `ImageCache::load_scaled`. SVGs (by MIME or content sniff) and animations <= 2 MP keep `load`
-/// so small badges stay at natural 2× size and normal GIF/WebP/APNG timelines animate smoothly.
+/// `ImageCache::load_scaled`. SVGs (by MIME or content sniff) keep `load` so small badges stay at
+/// natural 2× size; animations <= 2 MP use `load_scaled_with_limits` with `ANIM_STREAM_LIMITS` so
+/// small GIF/WebP/APNGs play eagerly while larger native ones stream at thumbnail scale (on
+/// `wasm32`, `ANIM_STREAM_LIMITS` keeps scaled web animations eager up to Rune's 256 MiB cap).
 pub(crate) fn load_thumb(
     cache: &ImageCache,
     bytes: Arc<[u8]>,
@@ -239,23 +284,39 @@ pub(crate) fn load_thumb(
     let is_anim = !is_svg
         && is_animated_bytes(&bytes, mime)
         && size.is_some_and(|[w, h]| u64::from(w) * u64::from(h) <= MAX_INLINE_ANIM_PIXELS);
-    let image = if is_svg || is_anim { cache.load(bytes) } else { cache.load_scaled(bytes, max_pt, scale) };
+    let image = if is_svg {
+        cache.load(bytes)
+    } else if is_anim {
+        cache.load_scaled_with_limits(bytes, max_pt, scale, ANIM_STREAM_LIMITS)
+    } else {
+        cache.load_scaled(bytes, max_pt, scale)
+    };
     (image, max_px)
+}
+
+/// Decodes an image at full source resolution for the lightbox viewer. On native, animated
+/// GIF/WebP/APNG payloads use `load_with_limits` with `ANIM_STREAM_LIMITS` to stream over 4 MiB;
+/// SVGs, static rasters, and `wasm32` loads use plain `load` to share cached `ImageCache` entries.
+pub(crate) fn load_full(cache: &ImageCache, bytes: Arc<[u8]>) -> Image {
+    #[cfg(not(target_arch = "wasm32"))]
+    if !is_svg_bytes(&bytes) && is_animated_bytes(&bytes, "") {
+        return cache.load_with_limits(bytes, ANIM_STREAM_LIMITS);
+    }
+    cache.load(bytes)
 }
 
 /// Unified per-ref entry state inside `MediaStore`.
 pub(crate) enum RefSlot {
     /// Encoded bytes kept without decoded CPU pixels; re-decodes without refetching.
-    Held { bytes: Arc<[u8]>, size: Option<[u32; 2]>, last_used: u64 },
+    Held { bytes: Arc<[u8]>, size: Option<[u32; 2]>, last_used: u64, last_frame: u64 },
     /// Decoded thumbnail pixels + encoded bytes (kept intact so lightbox/copy/drag always work).
     Decoded { image: Image, bytes: Arc<[u8]>, size: Option<[u32; 2]>, max_px: u32, weight: usize, last_used: u64, last_frame: u64 },
 }
 
 impl RefSlot {
     pub(crate) fn bytes(&self) -> &Arc<[u8]> {
-        match self {
-            RefSlot::Held { bytes, .. } | RefSlot::Decoded { bytes, .. } => bytes,
-        }
+        let (RefSlot::Held { bytes, .. } | RefSlot::Decoded { bytes, .. }) = self;
+        bytes
     }
 
     pub(crate) fn size(&self) -> Option<[u32; 2]> {
@@ -266,37 +327,37 @@ impl RefSlot {
     }
 
     pub(crate) fn last_used(&self) -> u64 {
-        match self {
-            RefSlot::Held { last_used, .. } | RefSlot::Decoded { last_used, .. } => *last_used,
-        }
+        let (RefSlot::Held { last_used, .. } | RefSlot::Decoded { last_used, .. }) = self;
+        *last_used
     }
 
     pub(crate) fn last_frame(&self) -> u64 {
-        match self {
-            RefSlot::Held { .. } => 0,
-            RefSlot::Decoded { last_frame, .. } => *last_frame,
-        }
+        let (RefSlot::Held { last_frame, .. } | RefSlot::Decoded { last_frame, .. }) = self;
+        *last_frame
     }
 
     pub(crate) fn pixel_weight(&self) -> usize {
         match self {
             RefSlot::Held { .. } => 0,
-            RefSlot::Decoded { image, weight, .. } => live_weight(image, *weight),
+            RefSlot::Decoded { image, bytes, weight, .. } => live_weight(image, bytes.len(), *weight),
         }
     }
 
-    pub(crate) fn demote(&mut self) -> usize {
-        match self {
-            RefSlot::Held { .. } => 0,
-            RefSlot::Decoded { image, bytes, size, weight, last_used, .. } => {
-                let freed = live_weight(image, *weight);
-                let sz = (*size).or_else(|| image.size());
-                *self = RefSlot::Held { bytes: bytes.clone(), size: sz, last_used: *last_used };
-                freed
-            }
+    pub(crate) fn demote(&mut self) -> Option<(usize, Image)> {
+        let RefSlot::Decoded { image, bytes, size, weight, last_used, last_frame, .. } = self else {
+            return None;
+        };
+        let freed = live_weight(image, bytes.len(), *weight);
+        let sz = (*size).or_else(|| image.size());
+        let held = RefSlot::Held { bytes: bytes.clone(), size: sz, last_used: *last_used, last_frame: *last_frame };
+        match std::mem::replace(self, held) {
+            RefSlot::Decoded { image, .. } => Some((freed, image)),
+            RefSlot::Held { .. } => None,
         }
     }
 }
+
+pub(crate) use super::MediaGarbage;
 
 #[cfg(not(target_arch = "wasm32"))]
 enum QueueState {
@@ -387,13 +448,7 @@ impl Media {
             let (state, landed, hash) = (self.state.clone(), self.landed.clone(), hash.to_owned());
             let wake = waker.cloned().unwrap_or_else(|| Arc::new(|| {}));
             rune::task::spawn("opencode-media", move || {
-                let result = match fetch(&hash) {
-                    Ok(bytes) => Fetched::Ready(bytes.into()),
-                    Err(e) => Fetched::Failed(e),
-                };
-                state.lock().unwrap_or_else(|e| e.into_inner()).insert(hash, result);
-                landed.store(true, Ordering::Release);
-                wake();
+                fetch_into_state(&fetch, hash, &state, &landed, &wake);
             })
             .ok();
             Fetched::Loading
@@ -420,14 +475,20 @@ impl Media {
         }
     }
 
+    pub(super) fn has_ready(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).values().any(|v| matches!(v, Fetched::Ready(_)))
+    }
+
     /// Drops fetched-but-unconsumed `Fetched::Ready` bytes that never entered `refs` (for example
     /// when a row scrolled away or a tab switched before the HTTP fetch completed), bounds stale
     /// `Fetched::Failed` entries to `MAX_META_ENTRIES`, and shrinks excess bucket capacity.
-    pub(super) fn prune_orphaned_ready(&self, refs: &HashMap<String, RefSlot>, pin: Option<&str>) {
+    pub(super) fn prune_orphaned_ready(&self, refs: &HashMap<String, RefSlot>, pin: super::budget::Pin<'_>, garbage: &mut MediaGarbage) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.retain(|hash, v| {
-            !matches!(v, Fetched::Ready(_)) || pin == Some(hash.as_str()) || refs.contains_key(hash)
-        });
+        garbage.fetched.extend(
+            state
+                .extract_if(|hash, v| matches!(v, Fetched::Ready(_)) && !pin.matches_ref(hash) && !refs.contains_key(hash))
+                .map(|(_, v)| v),
+        );
         let failed = state.values().filter(|v| matches!(v, Fetched::Failed(_))).count();
         if failed > MAX_META_ENTRIES {
             state.retain(|_, v| !matches!(v, Fetched::Failed(_)));
@@ -486,17 +547,27 @@ fn spawn_fetcher(
                     }
                 }
             };
-            let result = match fetch(&hash) {
-                Ok(bytes) => Fetched::Ready(bytes.into()),
-                Err(e) => Fetched::Failed(e),
-            };
-            state.lock().unwrap_or_else(|e| e.into_inner()).insert(hash, result);
-            landed.store(true, Ordering::Release);
-            wake();
+            fetch_into_state(&fetch, hash, &state, &landed, &wake);
         }
     }) {
         panic!("spawn media thread: {e}");
     }
+}
+
+fn fetch_into_state(
+    fetch: &Fetch,
+    hash: String,
+    state: &Mutex<HashMap<String, Fetched>>,
+    landed: &AtomicBool,
+    wake: &Waker,
+) {
+    let result = match fetch(&hash) {
+        Ok(bytes) => Fetched::Ready(bytes.into()),
+        Err(e) => Fetched::Failed(e),
+    };
+    state.lock().unwrap_or_else(|e| e.into_inner()).insert(hash, result);
+    landed.store(true, Ordering::Release);
+    wake();
 }
 
 /// Clears `map` once it exceeds `MAX_META_ENTRIES` and releases its bucket table.
@@ -521,35 +592,44 @@ pub(crate) fn prune_orphan_inline(
     images: &mut HashMap<(usize, usize), super::InlineEntry>,
     refs: &HashMap<String, RefSlot>,
     media_state: &Mutex<HashMap<String, Fetched>>,
+    garbage: &mut MediaGarbage,
 ) {
     if images.is_empty() {
         return;
     }
     let needs_ref_scan = !refs.is_empty()
         && images.values().any(|e| {
+            let own = self_byte_refs(&e.prepared.image);
             let c = Arc::strong_count(&e.prepared.bytes);
-            c > 1 && c <= 3
+            c > own && c <= own + 3
         });
     if !needs_ref_scan {
-        images.retain(|_, e| Arc::strong_count(&e.prepared.bytes) > 1);
+        garbage.inlines.extend(
+            images.extract_if(|_, e| Arc::strong_count(&e.prepared.bytes) <= self_byte_refs(&e.prepared.image)).map(|(_, e)| e),
+        );
         return;
     }
     let state = media_state.lock().unwrap_or_else(|e| e.into_inner());
-    images.retain(|_, e| {
-        let count = Arc::strong_count(&e.prepared.bytes);
-        if count <= 1 {
-            return false;
-        }
-        let in_refs = refs.values().filter(|s| Arc::ptr_eq(s.bytes(), &e.prepared.bytes)).count();
-        if in_refs == 0 {
-            return true;
-        }
-        let in_ready = state
-            .values()
-            .filter(|v| matches!(v, Fetched::Ready(b) if Arc::ptr_eq(b, &e.prepared.bytes)))
-            .count();
-        count > 1 + in_refs + in_ready
-    });
+    garbage.inlines.extend(
+        images
+            .extract_if(|_, e| {
+                let own = self_byte_refs(&e.prepared.image);
+                let count = Arc::strong_count(&e.prepared.bytes);
+                if count <= own { return true; }
+                let own_id = is_streamed_anim(&e.prepared.image).then(|| e.prepared.image.id());
+                let (mut in_refs, mut ref_streamed) = (0usize, 0usize);
+                for s in refs.values().filter(|s| Arc::ptr_eq(s.bytes(), &e.prepared.bytes)) {
+                    in_refs += 1;
+                    if let RefSlot::Decoded { image, .. } = s && is_streamed_anim(image) && own_id != Some(image.id()) {
+                        ref_streamed += 1;
+                    }
+                }
+                if in_refs == 0 { return false; }
+                let in_ready = state.values().filter(|v| matches!(v, Fetched::Ready(b) if Arc::ptr_eq(b, &e.prepared.bytes))).count();
+                count <= own + in_refs + ref_streamed + in_ready
+            })
+            .map(|(_, e)| e),
+    );
 }
 
 /// Looks up an inline entry whose SHA-256 matches `hash`, removing it on transfer when no
@@ -567,7 +647,7 @@ pub(crate) fn take_inline_copy(
             .or_insert_with(|| format!("{:x}", Sha256::digest(&e.prepared.bytes)));
         (digest == hash).then_some(k)
     })?;
-    if Arc::strong_count(&images[&key].prepared.bytes) == 1 {
+    if Arc::strong_count(&images[&key].prepared.bytes) <= self_byte_refs(&images[&key].prepared.image) {
         return images.remove(&key).map(|e| {
             shas.remove(&e.prepared.image.id());
             e.prepared
@@ -592,9 +672,12 @@ pub(crate) fn shrink_store_tables(
 
 /// Thumbnail target logical size for a slice of attachments (320 pt for a lone image tile,
 /// matching `thumbnail_size`; 480 pt for multi-image bento grids).
+fn shown_in_slice(files: &[opencode_kit::model::Attachment]) -> usize {
+    files.iter().filter(|f| super::shows(std::slice::from_ref(f))).count()
+}
+
 pub(crate) fn slice_max_pt(files: &[opencode_kit::model::Attachment]) -> f32 {
-    let count = files.iter().filter(|f| super::shows(std::slice::from_ref(f))).count();
-    if count == 1 { SINGLE_THUMB_MAX_PT } else { THUMB_MAX_PT }
+    if shown_in_slice(files) == 1 { SINGLE_THUMB_MAX_PT } else { THUMB_MAX_PT }
 }
 
 /// Thumbnail target logical size across an assistant message's tool parts (320 pt only when the
@@ -603,9 +686,7 @@ pub(crate) fn assistant_max_pt(parts: &[opencode_kit::model::Part]) -> f32 {
     let count: usize = parts
         .iter()
         .filter_map(|p| match p {
-            opencode_kit::model::Part::Tool { files, .. } => {
-                Some(files.iter().filter(|f| super::shows(std::slice::from_ref(f))).count())
-            }
+            opencode_kit::model::Part::Tool(t) => Some(shown_in_slice(t.files())),
             _ => None,
         })
         .sum();
@@ -616,13 +697,6 @@ pub(crate) fn assistant_max_pt(parts: &[opencode_kit::model::Part]) -> f32 {
 /// visible rows that have not yet run on frame `N` when an earlier row triggers eviction).
 pub(crate) fn is_recent_frame(last_frame: u64, cur_frame: Option<u64>) -> bool {
     cur_frame.is_some_and(|cur| last_frame > 0 && last_frame.saturating_add(1) >= cur)
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum Pin<'a> {
-    None,
-    Inline((usize, usize)),
-    Ref(&'a str),
 }
 
 /// Total decoded CPU pixel weight across inline attachments and `media:` refs.
@@ -648,44 +722,49 @@ pub(crate) fn evict_pixels(
     images: &mut HashMap<(usize, usize), super::InlineEntry>,
     refs: &mut HashMap<String, RefSlot>,
     budget: usize,
-    pin: Pin<'_>,
+    pin: super::budget::Pin<'_>,
     cur_frame: Option<u64>,
+    garbage: &mut MediaGarbage,
 ) -> Vec<(String, Arc<[u8]>)> {
     let mut total = pixel_bytes(images, refs);
     if total <= budget {
         return Vec::new();
     }
-    enum Victim { Inline((usize, usize)), Ref(String) }
     let mut demoted = Vec::new();
     while total > budget {
         let oldest_inline = images
             .iter()
-            .filter(|(k, e)| !matches!(pin, Pin::Inline(pk) if pk == **k) && !is_recent_frame(e.last_frame, cur_frame))
+            .filter(|(k, e)| !pin.matches_inline(**k) && !is_recent_frame(e.last_frame, cur_frame))
             .min_by_key(|(_, e)| e.last_used)
             .map(|(&k, e)| (k, e.last_used));
         let oldest_ref = refs
             .iter()
-            .filter(|(k, s)| s.pixel_weight() > 0 && !matches!(pin, Pin::Ref(pr) if pr == k.as_str()) && !is_recent_frame(s.last_frame(), cur_frame))
+            .filter(|(k, s)| s.pixel_weight() > 0 && !pin.matches_ref(k.as_str()) && !is_recent_frame(s.last_frame(), cur_frame))
             .min_by_key(|(_, s)| s.last_used())
             .map(|(k, s)| (k.clone(), s.last_used()));
-        let victim = match (oldest_inline, oldest_ref) {
-            (Some((k, ti)), Some((r, tr))) => if ti <= tr { Victim::Inline(k) } else { Victim::Ref(r) },
-            (Some((k, _)), None) => Victim::Inline(k),
-            (None, Some((r, _))) => Victim::Ref(r),
-            (None, None) => break,
-        };
-        match victim {
-            Victim::Inline(k) => {
+        match (oldest_inline, oldest_ref) {
+            (Some((k, _)), None) => {
                 if let Some(removed) = images.remove(&k) {
                     total = total.saturating_sub(removed.weight());
+                    garbage.inlines.push(removed);
                 }
             }
-            Victim::Ref(hash) => {
-                if let Some(slot) = refs.get_mut(&hash) {
-                    total = total.saturating_sub(slot.demote());
+            (Some((k, ti)), Some((_, tr))) if ti <= tr => {
+                if let Some(removed) = images.remove(&k) {
+                    total = total.saturating_sub(removed.weight());
+                    garbage.inlines.push(removed);
+                }
+            }
+            (_, Some((hash, _))) => {
+                if let Some(slot) = refs.get_mut(&hash)
+                    && let Some((freed, image)) = slot.demote()
+                {
+                    total = total.saturating_sub(freed);
+                    garbage.images.push(image);
                     demoted.push((hash, slot.bytes().clone()));
                 }
             }
+            (None, None) => break,
         }
     }
     demoted
@@ -696,23 +775,23 @@ pub(crate) fn evict_pixels(
 pub(crate) fn evict_ref_bytes(
     refs: &mut HashMap<String, RefSlot>,
     budget: usize,
-    pin: Option<&str>,
+    pin: super::budget::Pin<'_>,
     cur_frame: Option<u64>,
+    garbage: &mut MediaGarbage,
 ) -> Vec<String> {
     let mut total = ref_bytes(refs);
-    if total <= budget {
-        return Vec::new();
-    }
+    if total <= budget { return Vec::new(); }
     let mut dropped = Vec::new();
     while total > budget {
         let oldest = refs
             .iter()
-            .filter(|(k, s)| pin != Some(k.as_str()) && !is_recent_frame(s.last_frame(), cur_frame))
+            .filter(|(k, s)| !pin.matches_ref(k.as_str()) && !is_recent_frame(s.last_frame(), cur_frame))
             .min_by_key(|(_, s)| (s.pixel_weight() > 0, s.last_used()))
             .map(|(k, _)| k.clone());
         let Some(hash) = oldest else { break };
         if let Some(slot) = refs.remove(&hash) {
             total = total.saturating_sub(slot.bytes().len());
+            garbage.refs.push(slot);
             dropped.push(hash);
         }
     }

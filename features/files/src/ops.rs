@@ -11,8 +11,8 @@ use crate::data::{
     rank_file_query,
 };
 use crate::{
-    DirBatch, FilesHost, FilesJob, FilesReply, TreeLoadEffect, TreeLoadEvent, TreeRefreshEffect,
-    TreeRefreshEvent, code_paths, delimited, html, narrow, video, watch,
+    DirBatch, FilesHost, FilesJob, FilesReply, TreeLoadEvent, TreeRefreshEffect, TreeRefreshEvent,
+    code_paths, delimited, html, narrow, path_index, video, watch,
 };
 
 /// Executes a [`FilesJob`] off the UI thread against the live [`Server`].
@@ -41,6 +41,25 @@ pub fn apply_reply(host: &mut dyn FilesHost, reply: FilesReply, tx: &mut Tx) {
     }
 }
 
+/// Delivers the completed (or failed fallback) [`DirBatch`] on drop so a spawn error or worker
+/// unwind never leaves `TreeLoad::Loading` or `TreeRefresh::Running` wedged.
+struct DirBatchGuard {
+    sender: std::sync::mpsc::Sender<DirBatch>,
+    waker: Option<rune::Waker>,
+    pending: Option<DirBatch>,
+}
+
+impl Drop for DirBatchGuard {
+    fn drop(&mut self) {
+        if let Some(batch) = self.pending.take()
+            && self.sender.send(batch).is_ok()
+            && let Some(w) = self.waker.take()
+        {
+            w();
+        }
+    }
+}
+
 /// Spawns one background task that lists `dirs` in `directory` and delivers a [`DirBatch`].
 pub(crate) fn spawn_dir_batch(
     host: &dyn FilesHost,
@@ -49,28 +68,34 @@ pub(crate) fn spawn_dir_batch(
     directory: String,
     dirs: Vec<String>,
     is_refresh: bool,
+    generation: u64,
 ) {
-    let dir_key = Some(crate::path_index::DirKey::live(&server.base, &directory));
+    let dir_key = Some(path_index::DirKey::live(&server.base, &directory));
     let (sender, waker) = (host.files().dir_results.0.clone(), host.files().waker.clone());
+    let fallback = dirs.iter().map(|rel| (rel.clone(), None)).collect();
+    let mut guard = DirBatchGuard {
+        sender,
+        waker,
+        pending: Some(DirBatch { session_id, dir_key, generation, is_refresh, results: fallback }),
+    };
     drop(rune::task::spawn("file-dir-list", move || {
         let mut results = Vec::with_capacity(dirs.len());
         for rel in dirs {
             let entries = fetch_live_dir(&server, &directory, &rel);
             results.push((rel, entries));
         }
-        if sender.send(DirBatch { session_id, dir_key, is_refresh, results }).is_ok()
-            && let Some(w) = waker
-        {
-            w();
+        if let Some(batch) = guard.pending.as_mut() {
+            batch.results = results;
         }
+        drop(guard);
     }));
 }
 
 pub fn ensure_workspace_files(host: &mut dyn FilesHost, session_id: &str) {
-    if host.files().sessions.get(session_id).is_some_and(|w| w.tree_load.is_ready()) {
-        return;
-    }
     let Some(srv) = host.live_server().cloned() else {
+        if host.files().sessions.get(session_id).is_some_and(|w| w.tree_load.is_ready()) {
+            return;
+        }
         // Only populate from fixture when a real fixture/demo workspace is configured;
         // if the live server simply has not connected yet, remain Idle so we fetch once live.
         let Some(fixture) = host.fixture_root().filter(|v| !v.is_null()) else {
@@ -110,35 +135,25 @@ pub fn ensure_workspace_files(host: &mut dyn FilesHost, session_id: &str) {
         return;
     };
     let now = Instant::now();
-    if host
-        .files()
-        .sessions
-        .get(session_id)
-        .is_some_and(|w| !w.tree_load.can_request_live(now))
-    {
+    if host.files().sessions.get(session_id).is_some_and(|w| {
+        w.matches_live_dir(&srv.base, &directory)
+            && (w.tree_load.is_ready() || !w.tree_load.can_request_live(now))
+    }) {
         return;
     }
-    let dir_key = crate::path_index::DirKey::live(&srv.base, &directory);
-    let effect = {
-        let pane = host.files_mut();
-        if pane.bind_session_dir(session_id, dir_key) {
-            // Another open tab in the same workspace directory already listed the root: reuse its
-            // shared `Arc<BTreeSet<String>>` and `Arc<PathIndex>` without a duplicate RPC.
-            let ws = pane.sessions.entry(session_id.to_owned()).or_default();
-            ws.tree_load.step(TreeLoadEvent::Loaded);
-            ws.rebuild_tree();
-            return;
-        }
-        let ws = pane.sessions.entry(session_id.to_owned()).or_default();
-        ws.tree_load.step(TreeLoadEvent::RequestLive(now))
-    };
-    if effect == TreeLoadEffect::FetchRoot {
-        spawn_dir_batch(host, srv, session_id.to_owned(), directory, vec![String::new()], false);
+    if let Some(batch_gen) = path_index::prepare_root_load(
+        host.files_mut(),
+        session_id,
+        &srv.base,
+        &directory,
+        TreeLoadEvent::RequestLive(now),
+    ) {
+        spawn_dir_batch(host, srv, session_id.to_owned(), directory, vec![String::new()], false, batch_gen);
     }
 }
 
-/// Immediately retries a root directory listing if it is `Idle`, waiting on retry backoff, or
-/// `Failed` (e.g. when the server stream connects or the user reopens the Files panel).
+/// Immediately retries a root directory listing if it is `Idle`, waiting on retry backoff,
+/// `Failed`, or bound to an obsolete `(server, directory)` (e.g. sidecar port move or `/cd`).
 pub fn retry_workspace_files(host: &mut dyn FilesHost, session_id: &str) {
     let Some(srv) = host.live_server().cloned() else {
         ensure_workspace_files(host, session_id);
@@ -151,12 +166,14 @@ pub fn retry_workspace_files(host: &mut dyn FilesHost, session_id: &str) {
     else {
         return;
     };
-    let effect = {
-        let ws = host.files_mut().sessions.entry(session_id.to_owned()).or_default();
-        ws.tree_load.step(TreeLoadEvent::RetryNow)
-    };
-    if effect == TreeLoadEffect::FetchRoot {
-        spawn_dir_batch(host, srv, session_id.to_owned(), directory, vec![String::new()], false);
+    if let Some(batch_gen) = path_index::prepare_root_load(
+        host.files_mut(),
+        session_id,
+        &srv.base,
+        &directory,
+        TreeLoadEvent::RetryNow,
+    ) {
+        spawn_dir_batch(host, srv, session_id.to_owned(), directory, vec![String::new()], false, batch_gen);
     }
 }
 
@@ -177,7 +194,7 @@ pub fn refresh_workspace_tree(host: &mut dyn FilesHost, session_id: &str, force:
         .files()
         .sessions
         .get(session_id)
-        .is_some_and(|w| w.tree_load.is_ready());
+        .is_some_and(|w| w.tree_load.is_ready() && w.matches_live_dir(&srv.base, &directory));
     if !ready {
         if force {
             retry_workspace_files(host, session_id);
@@ -188,14 +205,15 @@ pub fn refresh_workspace_tree(host: &mut dyn FilesHost, session_id: &str, force:
     }
     let now = Instant::now();
     let event = if force { TreeRefreshEvent::Force(now) } else { TreeRefreshEvent::Request(now) };
-    let dirs = {
+    let (dirs, batch_gen) = {
         let Some(ws) = host.files_mut().sessions.get_mut(session_id) else { return };
         if ws.tree_refresh.step(event) != TreeRefreshEffect::Run {
             return;
         }
-        collect_refresh_dirs(&ws.expanded_dirs)
+        ws.tree_refresh_gen = ws.tree_refresh_gen.wrapping_add(1).max(1);
+        (collect_refresh_dirs(&ws.expanded_dirs), ws.tree_refresh_gen)
     };
-    spawn_dir_batch(host, srv, session_id.to_owned(), directory, dirs, true);
+    spawn_dir_batch(host, srv, session_id.to_owned(), directory, dirs, true, batch_gen);
 }
 
 /// Collects root `""` followed by all currently expanded folders in sorted (parent-first) order.
@@ -239,7 +257,7 @@ pub fn toggle_workspace_dir(host: &mut dyn FilesHost, dir_path: &str) {
         else {
             return;
         };
-        spawn_dir_batch(host, srv, sid, directory, vec![dir_path.to_owned()], false);
+        spawn_dir_batch(host, srv, sid, directory, vec![dir_path.to_owned()], false, 0);
     }
 }
 
@@ -253,7 +271,7 @@ pub fn relist_workspace_dir(host: &mut dyn FilesHost, sid: &str, dir: &str) {
     else {
         return;
     };
-    spawn_dir_batch(host, server, sid.to_owned(), directory, vec![dir.to_owned()], false);
+    spawn_dir_batch(host, server, sid.to_owned(), directory, vec![dir.to_owned()], false, 0);
 }
 
 pub fn ensure_file_loaded(host: &mut dyn FilesHost, session_id: &str, path: &str) {
@@ -275,28 +293,32 @@ pub fn ensure_file_loaded(host: &mut dyn FilesHost, session_id: &str, path: &str
             return;
         };
         let (_, contents) = load_fixture_workspace(fixture);
-        let pane = host.files_mut();
-        let wrap = pane.wrap;
-        // A file outside the folder, and a skill's virtual file, is no row of the tree.
-        if !crate::data::is_outside(path) {
-            pane.insert_known_file(session_id, path.to_owned());
-        }
-        let ws = pane.sessions.entry(session_id.to_owned()).or_default();
-        let mut doc = wrap.doc(path, "");
-        ws.invalidate_document(path);
-        if let Some(txt) = contents.get(path) {
-            doc.set_text(txt);
-            if let Some(table) = delimited::Table::parse(path, txt) {
-                ws.tables.insert(path.to_owned(), table.into());
+        let close_pdf = {
+            let pane = host.files_mut();
+            let wrap = pane.wrap;
+            // A file outside the folder, and a skill's virtual file, is no row of the tree.
+            if !crate::data::is_outside(path) {
+                pane.insert_known_file(session_id, path.to_owned());
             }
-            if let Some(page) = html::Page::parse(path, txt) {
-                ws.html.insert(path.to_owned(), page);
+            let ws = pane.sessions.entry(session_id.to_owned()).or_default();
+            let mut doc = wrap.doc(path, "");
+            let close_pdf = ws.invalidate_document(path);
+            if let Some(txt) = contents.get(path) {
+                doc.set_text(txt);
+                if let Some(table) = delimited::Table::parse(path, txt) {
+                    ws.tables.insert(path.to_owned(), table.into());
+                }
+                if let Some(page) = html::Page::parse(path, txt) {
+                    ws.html.insert(path.to_owned(), page);
+                }
+            } else {
+                doc.set_missing();
             }
-        } else {
-            doc.set_missing();
-        }
-        ws.docs.insert(path.to_owned(), doc);
-        ws.rebuild_tree();
+            ws.docs.insert(path.to_owned(), doc);
+            ws.rebuild_tree();
+            close_pdf
+        };
+        if close_pdf { host.close_pdf_preview(session_id, path); }
         return;
     };
 
@@ -454,10 +476,11 @@ pub fn start_read(host: &mut dyn FilesHost, sid: &str, path: &str, attempt: u64)
         let need_cache = crate::image::is_image(path) || (crate::image::is_svg(path) && !forced_source);
         (find, prior, need_cache)
     };
+    let Some(local_pdf) = crate::pdf::prepare_pdf_read(host, &server, sid, &directory, path) else { return };
     let pane = host.files_mut();
     let image_cache = need_image_cache.then(|| pane.image_cache());
     pane.reads
-        .start(&server, &directory, sid, path, attempt, find, prior, image_cache);
+        .start(&server, &directory, sid, path, attempt, find, prior, image_cache, local_pdf);
 }
 
 /// Opens workspace-relative `path` (local or remote) as an isolated `oc-preview://` tab.
@@ -547,23 +570,21 @@ pub fn prepare_preview_reload(host: &mut dyn FilesHost, sid: &str, path: &str) -
         }
         return false;
     }
-    let pane = host.files_mut();
-    let running = pane.reads.running(sid, path);
-    let Some(ws) = pane.sessions.get_mut(sid) else {
-        return running;
+    let (result, close_pdf) = {
+        let pane = host.files_mut();
+        let running = pane.reads.running(sid, path);
+        let Some(ws) = pane.sessions.get_mut(sid) else { return running };
+        // Do not include `evicted_docs`: `ensure_file_loaded` already kicks off read attempt #1
+        // when `ws.docs` lacks `path`, so returning `true` here would force a duplicate download.
+        let has_content = ws.docs.get(path).is_some_and(|d| d.content().has_content())
+            || ws.evicted_images.contains_key(path);
+        let close_pdf = ws.docs.get(path)
+            .is_some_and(|d| d.content().is_missing() || d.content().is_failed())
+            && ws.invalidate_document(path);
+        (has_content || running, close_pdf)
     };
-    // Do not include `evicted_docs`: `ensure_file_loaded` already kicks off read attempt #1
-    // when `ws.docs` lacks `path`, so returning `true` here would force a duplicate download.
-    let has_content = ws.docs.get(path).is_some_and(|d| d.content().has_content())
-        || ws.evicted_images.contains_key(path);
-    if ws
-        .docs
-        .get(path)
-        .is_some_and(|d| d.content().is_missing() || d.content().is_failed())
-    {
-        ws.invalidate_document(path);
-    }
-    has_content || running
+    if close_pdf { host.close_pdf_preview(sid, path); }
+    result
 }
 
 /// Opens `path` directly in the Files code viewer in forced source mode (never bouncing back to
@@ -610,6 +631,9 @@ fn open_workspace_file_in_viewer(
             ws.close_preview(path);
             ws.md.entry(path.to_owned()).or_default().mode.step(crate::markdown::PreviewModeEvent::ShowSource);
         }
+    }
+    if host.files().sessions.get(sid).is_some_and(|w| w.tree_load.is_failed()) {
+        retry_workspace_files(host, sid);
     }
     ensure_file_loaded(host, sid, path);
     // A file outside the session's folder (`links::open_outside_file`), and a skill's virtual
@@ -695,6 +719,7 @@ pub(crate) fn prune_closed_tabs(host: &mut dyn FilesHost, sid: &str, keep_path: 
         pane.maybe_drop_image_cache();
     }
     for path in &stale {
+        host.close_pdf_preview(sid, path);
         watch::unwatch(host, sid, path);
     }
 }

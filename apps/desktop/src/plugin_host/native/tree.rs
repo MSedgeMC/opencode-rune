@@ -241,7 +241,7 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
                 if let Some(cb) = &pick {
                     let cb = cb.clone();
                     let p_sel = path.clone();
-                    r = r.on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                    r = r.on_press(move |s: &mut App, tx: &mut Tx| {
                         cb.run(s, tx, vec![("path", Data::String(p_sel.clone()))]);
                     });
                 }
@@ -272,7 +272,7 @@ fn workspace(app: &App, p: &Pal, a: &NodeArgs, sid: &str, kinds: Rc<HashMap<Stri
     let empty = crate::files::SessionFiles::default();
     let ws = app.kernel.slots.get(&crate::files::FILES).sessions.get(sid).unwrap_or(&empty);
     if !ws.tree_load.is_ready() {
-        return col().key("files-tree-loading").w_full().grow(1.0).px(10.0).pt(8.0).child(text(opencode_i18n::t!("ui.sessionReview.image.loading")).font(UI_SMALL).color(p.muted));
+        return crate::files::view::tree_status_view::<App>(p, sid, ws.tree_load);
     }
     if filter.is_empty() {
         // Probe installed external apps off-thread as soon as the tree mounts, matching
@@ -385,7 +385,7 @@ fn change_tree(app: &App, p: &Pal, sid: &str, kinds: Rc<HashMap<String, String>>
                     .children(sr.folder_label(tr.id).map(|label| text(label).font(MONO_COUNT).color(pal.faint).ml(6.0)));
                 let row = if dir {
                     let sid = sid_rows.clone();
-                    row.on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                    row.on_press(move |s: &mut App, tx: &mut Tx| {
                         tx.instant();
                         if let Some(open) = s.kernel.slots.get(&crate::review::REVIEW).sessions.get(&sid).map(|sr| sr.tree.is_expanded(&id)) {
                             s.expand_review_dir(&sid, &id, !open);

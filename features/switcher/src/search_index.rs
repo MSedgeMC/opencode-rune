@@ -41,7 +41,7 @@ const IDLE: Duration = Duration::from_secs(10);
 const IDLE_POLL: Duration = Duration::from_secs(30);
 
 /// The sessions' and projects' cells and versions, and SessionSearch::invalidate's count.
-type Version = (u32, u64, u32, u64, u64);
+type Version = (u64, u64, u64, u64, u64);
 
 /// Frees a retired [`Built`] index off the UI thread on native builds via Rune's shared task pool
 /// when large (`>= EAGER` rows), avoiding UI-thread stalls and dedicated OS thread spawns.
@@ -154,6 +154,26 @@ impl Built {
             })));
         }
         built
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let projects = self.projects.iter().fold(
+            self.projects.len().saturating_mul(size_of::<Box<str>>()),
+            |a, p| a.saturating_add(p.len()),
+        );
+        let first = self.first.as_deref().map_or(0, |arr| {
+            arr.iter().fold(size_of::<[Box<[(i32, i64, u32)]>; 26]>(), |a, b| {
+                a.saturating_add(b.len().saturating_mul(size_of::<(i32, i64, u32)>()))
+            })
+        });
+        self.id_data.len()
+            .saturating_add(self.id_ends.len().saturating_mul(size_of::<u32>()))
+            .saturating_add(self.rows.len().saturating_mul(size_of::<Row>()))
+            .saturating_add(projects)
+            .saturating_add(self.arena.allocated_bytes())
+            .saturating_add(self.recent[0].len().saturating_add(self.recent[1].len()).saturating_mul(size_of::<u32>()))
+            .saturating_add(first)
     }
 
     fn id(&self, i: usize) -> &str {
@@ -374,6 +394,19 @@ impl SessionSearch {
     pub fn version(&self) -> (u64, u64) {
         (self.generation.get(), self.landed.get())
     }
+
+    /// Non-blocking export-time estimate of heap bytes held by the built index and cached answers.
+    pub fn estimated_bytes(&self) -> usize {
+        let built = self.state.try_borrow().ok().and_then(|s| s.built().map(Built::estimated_bytes)).unwrap_or(0);
+        let last = self.last.try_borrow().map_or(0, |answers| {
+            answers.iter().fold(answers.capacity().saturating_mul(std::mem::size_of::<CachedAnswer>()), |a, (scope, q, rows)| {
+                let scope_b = match scope { Scope::Home { project: Some(p) } => p.capacity(), _ => 0 };
+                let rows_b = rows.iter().fold(rows.capacity().saturating_mul(std::mem::size_of::<(i32, i64, Box<str>)>()), |r, (_, _, id)| r.saturating_add(id.len()));
+                a.saturating_add(scope_b).saturating_add(q.capacity()).saturating_add(rows_b)
+            })
+        });
+        built.saturating_add(last)
+    }
 }
 
 fn session_version(host: &dyn SwitcherHost) -> Version {
@@ -451,7 +484,7 @@ fn session_snapshot(host: &dyn SwitcherHost) -> Snapshot {
     let mut ends = Vec::with_capacity(root_count);
     let mut rows = Vec::with_capacity(root_count);
     for s in host.sessions().iter().filter(|s| s.parent.is_none()) {
-        let (label, project) = labels.entry((&s.project, &s.directory)).or_insert_with(|| {
+        let (label, project) = labels.entry((s.project.as_str(), s.directory.as_str())).or_insert_with(|| {
             let project = host.project_for_session(s).map_or(u32::MAX, |p| match projects.iter().position(|x| x.as_ref() == p.id) {
                 Some(i) => i as u32,
                 None => {

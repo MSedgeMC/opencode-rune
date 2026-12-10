@@ -286,7 +286,7 @@ impl Search {
         match &self.status {
             Status::Idle => (0, None, None),
             Status::LookingUp { attempt, .. } => (1, Some(*attempt), None),
-            Status::Found(session) => (2, None, Some(session.id.clone())),
+            Status::Found(session) => (2, None, Some(session.id.to_string())),
         }
     }
 
@@ -339,6 +339,10 @@ impl HomeSearch {
         self.lookup = Latest::new(waker.clone());
         self.project_sessions.set_waker(waker.clone());
         self.remote_search.set_waker(waker);
+    }
+
+    pub fn is_activated(&self, id: &str) -> bool {
+        matches!(&self.active, Highlight::Chosen { key, by: opencode_search::query::Lit::Keys } if key == id)
     }
 
     pub fn activate(&mut self, id: String) {
@@ -585,7 +589,7 @@ pub fn home_search_key(host: &mut dyn HomeSearchHost, ev: &KeyEvent, tx: &mut Tx
     }
     if !m.alt && !m.cmd && !m.ctrl && home_search_open(host) {
         let selected = host.home_selected().cloned();
-        let ids: Vec<String> = home_search_results(host, selected.as_ref()).into_iter().map(|s| s.id.clone()).collect();
+        let ids: Vec<String> = home_search_results(host, selected.as_ref()).into_iter().map(|s| s.id.to_string()).collect();
         match ev.key {
             Key::Down | Key::Up if !m.shift && !ids.is_empty() => {
                 let active = home_search_active(host, &ids);

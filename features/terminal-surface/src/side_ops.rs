@@ -161,6 +161,21 @@ pub fn key_terminal(host: &mut dyn TerminalSurfaceHost, ev: &KeyEvent, tx: &mut 
 
 pub fn ime_terminal(host: &mut dyn TerminalSurfaceHost, ime: &Ime) -> bool {
     let Some((wk, id)) = terminal_focus(host) else { return false };
+    let has_preedit = host
+        .terminal()
+        .workspaces
+        .get(&wk)
+        .and_then(|ws| ws.tabs.iter().find(|t| t.id == id))
+        .is_some_and(|t| t.preedit.is_some());
+    let needs_dispatch = match ime {
+        Ime::Preedit(text, ..) => !text.is_empty() || has_preedit,
+        Ime::Commit(text) => !text.is_empty(),
+        Ime::Disabled => has_preedit,
+        _ => false,
+    };
+    if !needs_dispatch {
+        return false;
+    }
     host.speech_terminal_key(&wk, &id);
     let now = host.clock();
     let Some(tab) = ops::terminal_tab_mut(host, &wk, &id) else { return false };
@@ -393,6 +408,7 @@ pub(crate) fn remove_exited_pty(host: &mut dyn TerminalSurfaceHost, pty_id: &str
 
     // An exited terminal's tab leaves the strip with the panel's listing (it's transient).
     if removed {
+        crate::grid::evict_tab_rows(pty_id);
         persist::queue_terminal_save(host);
     }
     removed

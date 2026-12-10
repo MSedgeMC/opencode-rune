@@ -24,6 +24,7 @@ mod files;
 mod lists;
 mod log;
 pub mod script;
+pub mod secret;
 pub(crate) mod plain;
 
 use std::borrow::Cow;
@@ -37,10 +38,29 @@ use crate::focus::FocusExt;
 use crate::palette::Pal;
 use crate::style::{HOVER_FADE, INSTANT, TOOL_CODE, UI, arrow, readable};
 
+pub(crate) use console::script_console;
 pub use console::{console_open, follow as shell_follow};
 pub use details::{is_open as details_open, on_key as details_key, overlay as details_overlay};
 pub use files::{draws_card as file_draws_card, group as file_group, is_file_tool, shut_files, shut_group};
 pub use execute::script_output_text;
+
+/// Approximate UI-thread heap bytes retained in tool-view TLS caches
+/// (`FLAT_CALLS_CACHE` + `OPEN_DIFFS` + `EDIT_COUNTS`/`CHAINED_COUNTS` + `VIEWABLE` +
+/// `turns::codemode::cache::CACHE`).
+pub fn tls_cache_bytes() -> usize {
+    execute::flat_calls_cache_bytes()
+        .saturating_add(files::open_diffs_cache_bytes())
+        .saturating_add(files::counts_cache_bytes())
+        .saturating_add(execute::viewable_cache_bytes())
+        .saturating_add(crate::turns::codemode::cache_bytes())
+}
+
+pub(crate) fn rest_trim(keep_sessions: Option<&[&str]>, full_rest: bool) {
+    execute::viewable_rest_trim(keep_sessions);
+    execute::rest_trim(full_rest);
+    files::rest_trim(full_rest);
+    crate::turns::codemode::rest_trim(full_rest);
+}
 pub(crate) use lists::{column_below, column_min};
 pub use lists::{read_group, skill_group, skill_name};
 pub use plain::strip_ansi;
@@ -169,7 +189,7 @@ impl Display {
 pub fn default_open<S: TimelineHost>(s: &S, c: &Call) -> bool {
     let d = s.timeline_detail();
     let category = crate::detail::tool_category(c.name);
-    let is_failed = crate::detail::failed_summary(c.name, c.status, c.summary());
+    let is_failed = crate::activity::rules::failed_summary(c.name, c.status, c.summary());
     if d.placement(category) == crate::detail::Placement::Hidden && is_failed {
         return true;
     }
@@ -203,9 +223,8 @@ pub fn shows_body<S: TimelineHost>(s: &S, cx: Ctx, c: &Call) -> bool {
 pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes: bool) -> bool {
     let is_shell_msg = c.summary().shell_message;
     let cx = if is_shell_msg { Ctx { live: true, ..cx } } else { cx };
-    let stopped_shell = matches!(c.name, "shell" | "bash") && c.is_stopped();
     let script_error = c.is_script_error();
-    if *c.status == ToolStatus::Error && (script_error || c.name != "execute") && !stopped_shell {
+    if *c.status == ToolStatus::Error && (script_error || c.name != "execute") && !c.is_stopped() {
         return crate::disclosure::is_open(s, &key(c.id), default_open(s, c));
     }
     match c.name {
@@ -217,12 +236,7 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
         }
         "shell" | "bash" => matches!(log::Excerpt::new(console::current_output(s, c)), log::Excerpt::Ends { .. }) || Display::of(s, cx, c, true).open(),
         "execute" if s.full_codemode(cx.session) && !s.flatten_code_mode() => {
-            let call = if c.is_stopped() {
-                Call { status: &ToolStatus::Completed, ..*c }
-            } else {
-                *c
-            };
-            execute::shows_flat_body(&call, after_changes)
+            execute::shows_flat_body(&as_flat_execute(c), after_changes)
         }
         "execute" => false,
         "edit" | "multiedit" | "write" | "patch" | "apply_patch" => files::draws_card(c),
@@ -255,11 +269,10 @@ pub fn view_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_chang
     let is_shell_msg = c.summary().shell_message;
     let cx = if is_shell_msg { Ctx { live: true, ..cx } } else { cx };
     let build = || {
-        // A command the user stopped shows as one that ran, its row saying it was stopped
-        // (`ToolDisplay`'s `stopped`).
-        let stopped_shell = matches!(c.name, "shell" | "bash") && c.is_stopped();
+        // A call stopped by the user or interrupted by a sibling error renders as its own tool row
+        // rather than a failure card (`ToolDisplay`'s `stopped`, `opencode#68000`).
         let script_error = c.is_script_error();
-        if *c.status == ToolStatus::Error && (script_error || c.name != "execute") && !stopped_shell {
+        if *c.status == ToolStatus::Error && (script_error || c.name != "execute") && !c.is_stopped() {
             return error::card(s, p, cx.session, c);
         }
         match c.name {
@@ -268,12 +281,7 @@ pub fn view_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_chang
             // Under `full_codemode`, keep scripts as one flat Execute block (`tool-display.tsx:84,102`,
             // `opencode#67434`); a stopped flat script draws as completed rather than failed.
             "execute" if s.full_codemode(cx.session) && !s.flatten_code_mode() => {
-                if c.is_stopped() {
-                    let call = Call { status: &ToolStatus::Completed, ..*c };
-                    execute::execute(s, p, cx, &call, after_changes)
-                } else {
-                    execute::execute(s, p, cx, c, after_changes)
-                }
+                execute::execute(s, p, cx, &as_flat_execute(c), after_changes)
             }
             "execute" => codemode::script_tool(s, p, cx, c),
             crate::turns::codemode::CODEMODE_SEARCH_TOOL => codemode::codemode_search_tool(s, p, cx, c),
@@ -345,7 +353,7 @@ fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_c
         if flat && c.name == "execute" {
             execute::shown_calls(s, c.id).hash(&mut h);
         } else if flatten && let Some(sid) = c.summary().source_call_id() {
-            details::can_view_code(s, cx.session, sid).hash(&mut h);
+            execute::can_view_code(s, cx.session, sid).hash(&mut h);
         }
         // The output the host read from the call's shell (`console::follow`). Include
         // `shell_output_version` so rolling tails capped at 64 KiB still invalidate inner memos.
@@ -457,20 +465,26 @@ pub fn trigger<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, t
             .focus_default(p)
             .hover_group_focus()
             .hover_motion(HOVER_FADE, HOVER_FADE)
-            .on_press_tx(crate::disclosure::set::<S>(k, default_open(s, c), id));
+            .on_press(crate::disclosure::set::<S>(k, default_open(s, c), id));
     }
     let code_act = source_execute_code_action(s, p, cx.session, c);
     let host = s.tool_row_action(p, cx.session, c);
     let actions: Vec<El> = action.into_iter().chain(code_act).chain(host).collect();
     // Snap trigger layout when a shell or execute drops its inline command on open so the
     // chevron lands beside "Shell" at once instead of gliding across the width of the row.
-    let line = row().key("line").w_full().h(28.0).gap(2.0).center_y();
+    action_line(row().key("line").w_full().h(28.0).gap(2.0).center_y(), button, actions)
+}
+
+fn as_flat_execute<'a>(c: &'a Call<'a>) -> Call<'a> {
+    if c.is_stopped() { Call { status: &ToolStatus::Completed, ..*c } } else { *c }
+}
+
+pub(super) fn action_line(line: El, button: El, actions: Vec<El>) -> El {
     if actions.is_empty() {
-        return line.child(button.grow(1.0));
+        line.child(button.grow(1.0))
+    } else {
+        line.justify_between().child(button).child(row().key("actions").gap(2.0).center_y().children(actions))
     }
-    // The buttons' glyphs rest hidden (`group_opacity`), the buttons themselves still pressable,
-    // as Desktop's `basic-tool-action` is, pinned to the trailing edge (`timeline-next.css`).
-    line.justify_between().child(button).child(row().key("actions").gap(2.0).center_y().children(actions))
 }
 
 fn title<S: TimelineHost>(s: &S, p: &Pal, t: &str, font: rune::TextStyle, d: Display) -> El {
@@ -491,7 +505,7 @@ pub(super) fn source_execute_code_action<S: TimelineHost>(s: &S, p: &Pal, sessio
         return None;
     }
     let source_id = c.summary().source_call_id()?;
-    let viewable = details::can_view_code(s, session, source_id);
+    let viewable = execute::can_view_code(s, session, source_id);
     viewable.then(|| execute::view_code_button::<S>(p, session, source_id).ml(4.0))
 }
 
@@ -638,6 +652,43 @@ pub(crate) fn byte_lru_cache<K, V: Clone>(
         }
         cache.push((k, bytes, v.clone()));
         v
+    })
+}
+
+pub(super) fn byte_lru_rest_trim<K, V>(
+    slot: &'static ByteLruSlot<K, V>,
+    full_rest: bool,
+    maint_cap: usize,
+    maint_bytes: usize,
+) {
+    slot.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else { return };
+        if full_rest {
+            cache.clear();
+            cache.shrink_to_fit();
+            return;
+        }
+        let mut total: usize = cache.iter().map(|(_, b, _)| *b).fold(0, usize::saturating_add);
+        while cache.len() > maint_cap || (cache.len() > 1 && total > maint_bytes) {
+            let (_, old_b, _) = cache.remove(0);
+            total = total.saturating_sub(old_b);
+        }
+        if cache.is_empty() {
+            cache.shrink_to_fit();
+        } else if cache.capacity() > cache.len().max(2).saturating_mul(2) {
+            let len = cache.len();
+            cache.shrink_to(len);
+        }
+    });
+}
+
+pub(super) fn byte_lru_cache_bytes<K, V>(slot: &'static ByteLruSlot<K, V>) -> usize {
+    slot.with(|cell| {
+        cell.try_borrow().map_or(0, |v| {
+            v.capacity()
+                .saturating_mul(std::mem::size_of::<(K, usize, V)>())
+                .saturating_add(v.iter().fold(0usize, |a, (_, b, _)| a.saturating_add(*b)))
+        })
     })
 }
 

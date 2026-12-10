@@ -1,14 +1,18 @@
-// Desktop's built-in Session details plugin (`packages/gui-plugins/src/details`): the `[grid]`
-// button in the session header (its `session.header` slot, order 20) and the popover it opens
-// (mod+shift+y), with the server's Extensions: its MCP servers (each with its status, its switch
+// Desktop's built-in Session details plugin (`packages/gui-plugins/src/details`): the popover
+// opened from the native session header button (order 20) or `mod+shift+y`, with the server's
+// Extensions: its MCP servers (each with its status, its switch
 // or Sign in, and its error), its plugins and its skills, each list beside its row; the MCP
 // error and sign-in dialogs; and in a narrow window the same card as More > Session details,
 // each row opening its list as a view of the drawer. Offered for sessions of a project only.
 
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
-const lists = require("./lists");
-const mcp = require("./mcp");
+const SERVICE_PATHS = Object.freeze({ mcp: "/api/mcp", plugins: "/api/plugin", skills: "/api/skill" });
+let _lists = null;
+let _mcp = null;
+function getMcp() {
+    return _mcp || (_mcp = require("./mcp.js"));
+}
 
 // What the app's session header keeps at its end for its popovers to hang from (Desktop's
 // `Popover.Anchor`, 12 from the end, 10 down, 28 tall).
@@ -49,7 +53,16 @@ module.exports = plugin.defineWindow((ctx) => {
     const Dialog = ctx.GetService("Dialog");
     const System = ctx.GetService("System");
     const Toast = ctx.GetService("Toast");
-    lists.init(Theme);
+    function getLists() {
+        if (_lists === null) {
+            _lists = require("./lists.js");
+            _lists.init(Theme);
+            // `lists.js` eagerly requires `./mcp`, so populating `_mcp` here costs nothing and
+            // keeps `editor.*` and `onDismiss` handlers in sync with sign-ins started from lists.
+            _mcp = _mcp || require("./mcp.js");
+        }
+        return _lists;
+    }
     const changed = ctx.CreateSignal();
     const editor = ctx.CreateEditor();
     const state = { opens: 0, parsed: {}, dirOrder: [], actions: {} };
@@ -66,10 +79,10 @@ module.exports = plugin.defineWindow((ctx) => {
         editor,
         states: {},
         signIn: { current: null },
-        location: (directory) => lists.location(env, directory),
-        servers: (json) => lists.servers(json),
+        location: (directory) => getLists().location(env, directory),
+        servers: (json) => getLists().servers(json),
         // Every location's `/api/mcp`, keeping what the lists show until it reads again.
-        invalidate: () => lists.invalidate(env, "mcp", null),
+        invalidate: () => getLists().invalidate(env, "mcp", null),
         redraw,
     };
     env = {
@@ -88,10 +101,14 @@ module.exports = plugin.defineWindow((ctx) => {
     };
 
     editor.Changed.Connect((text) => {
-        mcp.signInStep(mcpEnv, { type: "paste.changed", value: text });
+        if (_mcp !== null || _lists !== null) {
+            getMcp().signInStep(mcpEnv, { type: "paste.changed", value: text });
+        }
     });
     editor.Submitted.Connect(() => {
-        mcp.signInStep(mcpEnv, { type: "paste.submitted" });
+        if (_mcp !== null || _lists !== null) {
+            getMcp().signInStep(mcpEnv, { type: "paste.submitted" });
+        }
     });
 
     function eventDirectory(event) {
@@ -111,14 +128,28 @@ module.exports = plugin.defineWindow((ctx) => {
     // Keep open Extensions lists in sync with live server events
     // (`packages/gui-plugins/src/details/server-panel.tsx:787-795`,
     // `packages/client/src/solid/data.ts:1539, 1602-1606`).
+    function invalidateService(service, directory) {
+        if (_lists !== null) {
+            _lists.invalidate(env, service, directory);
+            return;
+        }
+        const prefix = SERVICE_PATHS[service];
+        if (prefix != null) {
+            const target =
+                directory != null && directory !== ""
+                    ? `${prefix}?location%5Bdirectory%5D=${Server.EncodeUri(directory)}`
+                    : prefix;
+            Server.Invalidate(target);
+        }
+    }
     Server.OnEvent("plugin.updated").Connect((event) => {
-        lists.invalidate(env, "plugins", eventDirectory(event));
+        invalidateService("plugins", eventDirectory(event));
     });
     Server.OnEvent("skill.updated").Connect((event) => {
-        lists.invalidate(env, "skills", eventDirectory(event));
+        invalidateService("skills", eventDirectory(event));
     });
     Server.OnEvent("mcp.status.changed").Connect((event) => {
-        lists.invalidate(env, "mcp", eventDirectory(event));
+        invalidateService("mcp", eventDirectory(event));
     });
 
     // Desktop's `DetailsHeader`: only a session of a project has the details.
@@ -183,46 +214,6 @@ module.exports = plugin.defineWindow((ctx) => {
         },
     });
 
-    // The header's button, for a session of a project.
-    ctx.AddSlot({
-        id: "details",
-        at: "session.header",
-        order: 20,
-        render: (view, props) => {
-            const session = Sessions.Get(props.sessionId || "");
-            if (session == null || !ofProject(session)) {
-                return null;
-            }
-            const open = Popover.IsOpen("main");
-            const keys = Commands.Keybind("details.toggle");
-            const tip = keys ? `${I18n.T("tooltip")}  ${keys}` : I18n.T("tooltip");
-            const version = `${open}:${tip}:${Theme.Current().id}:${Theme.IsDark()}`;
-            return view.Memo(`trigger-${session.id}`, version, () => {
-                // The memo keys its root, so the button's own key sits a level down.
-                return ui.row({}, [
-                    ui.row(
-                        {
-                            key: "details-trigger",
-                            role: "button",
-                            label: I18n.T("title"),
-                            help: tip,
-                            w: 28,
-                            h: 28,
-                            center: true,
-                            radius: 6,
-                            hover: "surface-hover",
-                            press: "surface-press",
-                            hoverTransition: "instant",
-                            fill: open ? "surface-press" : null,
-                            onPress: toggle,
-                        },
-                        [ui.icon("window-analytics", { size: 16, color: open ? "icon-base" : "icon-weak" })]
-                    ),
-                ]);
-            });
-        },
-    });
-
     // The popover: the Extensions card. Each row shows its list beside the card (`list`).
     ctx.AddPopover({
         id: "main",
@@ -232,6 +223,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (session == null) {
                 return null;
             }
+            const lists = getLists();
             const rows = [];
             for (const service of lists.all()) {
                 const [load] = lists.read(env, service, session.directory);
@@ -278,7 +270,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 return null;
             }
             const service = data.service;
-            return ui.col(FLYOUT, [lists.pane(env, view, service, session.directory)]);
+            return ui.col(FLYOUT, [getLists().pane(env, view, service, session.directory)]);
         },
     });
 
@@ -291,7 +283,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (!data || typeof data !== "object") {
                 return null;
             }
-            const [load] = lists.read(env, "mcp", data.directory);
+            const [load] = getLists().read(env, "mcp", data.directory);
             let status = null;
             if (load.kind === "ready") {
                 for (const item of load.items) {
@@ -300,9 +292,13 @@ module.exports = plugin.defineWindow((ctx) => {
                     }
                 }
             }
-            return mcp.renderError(mcpEnv, view, data, status);
+            return getMcp().renderError(mcpEnv, view, data, status);
         },
         onDismiss: () => {
+            if (_mcp === null && _lists === null) {
+                return;
+            }
+            const mcp = getMcp();
             for (const [directory, s] of Object.entries(mcpEnv.states)) {
                 if (s.dialog.status === "open") {
                     mcp.dispatch(mcpEnv, directory, { type: "error.dismissed", attempt: s.dialog.attempt });
@@ -314,9 +310,11 @@ module.exports = plugin.defineWindow((ctx) => {
     // `McpSignInDialog`: waits for the browser's sign-in, or takes its redirect URL.
     ctx.AddDialog({
         id: "mcp-sign-in",
-        render: (view, _props) => mcp.renderSignIn(mcpEnv, view),
+        render: (view, _props) => getMcp().renderSignIn(mcpEnv, view),
         onDismiss: () => {
-            mcp.signInDismissed(mcpEnv);
+            if (_mcp !== null || _lists !== null) {
+                getMcp().signInDismissed(mcpEnv);
+            }
         },
     });
 
@@ -335,6 +333,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (session == null || !ofProject(session)) {
                 return null;
             }
+            const lists = getLists();
             const dark = Theme.IsDark();
             const nested = props.drawer;
             if (nested && typeof nested.service === "string") {

@@ -259,7 +259,7 @@ pub fn action(s: &App, p: &Pal, session: &str, call: &session_view::tools::Call)
         // reveals it, not only its own.
         .group_opacity(if session_view::style::hover_none() { 1.0 } else { 0.0 }, 1.0)
         .child(rune::icon(&rune_theme_opencode::icons::SIDEBAR, 14.0).color(ink))
-        .on_press_tx({
+        .on_press({
             let (step, t) = (step.clone(), t.clone());
             move |s: &mut App, tx: &mut Tx| s.open_tool_step(&step, t.clone(), tx)
         })
@@ -278,7 +278,7 @@ impl App {
         let directory = self.session(sid).map(|i| i.directory.as_str()).unwrap_or("");
         self.transcripts.get(sid)?.messages.iter().find_map(|m| match m {
             opencode_kit::model::Message::Assistant(a) => a.parts.iter().find_map(|p| match p {
-                opencode_kit::model::Part::Tool { id: i, name, status, payload, .. } if i == id => target(name, status, &payload.input(), &payload.metadata(), directory),
+                opencode_kit::model::Part::Tool(t) if &*t.id == id => target(&t.name, &t.status, &t.payload.input(), &t.payload.metadata(), directory),
                 _ => None,
             }),
             _ => None,

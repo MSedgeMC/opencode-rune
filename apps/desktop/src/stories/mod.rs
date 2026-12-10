@@ -1,5 +1,5 @@
 //! The storybook (⌘⇧D), on Rune's `App::playground`: one story per component, grouped by type,
-//! each alone on a plain stage with only its knobs (the values ⌃⌥⌘K tunes) and its triggers
+//! each alone on a plain stage with only its knobs (the values ⌥⇧⌘K tunes) and its triggers
 //! beside it. A story is a scene: a fresh fixture world, with its R step setting the component
 //! up and starting its motion, so a replay runs the same every time. The app as it was waits
 //! beside the playground untouched and comes back on Esc or ⌘⇧D, with the knobs as the stories
@@ -11,6 +11,7 @@ pub mod demo;
 pub mod demo_script;
 pub mod fixture_ids;
 pub mod open;
+#[cfg(not(all(target_arch = "wasm32", feature = "web-preview")))]
 mod order;
 pub mod scenes;
 #[cfg(feature = "stories")]
@@ -28,7 +29,9 @@ use std::sync::{Arc, OnceLock};
 use opencode_kit::model::{Attachment, Delivery, InboxItem, Message};
 use rune::{Cx, El, Play, Playground, Step, TextEdit, Tx, col};
 use rune_knobs::Group;
-use rune_register::{collect, register, slice};
+#[cfg(not(all(target_arch = "wasm32", feature = "web-preview")))]
+use rune_register::collect;
+use rune_register::{register, slice};
 use serde_json::{Value, json};
 
 use crate::knobs::*;
@@ -104,7 +107,6 @@ const WORKING_KNOBS: &[Group] = &[WORKING];
 const ACTIONS_KNOBS: &[Group] = &[Group::new("Turn actions", "stage", &[ACTIONS_TAIL])];
 const SUBAGENT_KNOBS: &[Group] = &[Group::new("Subagent", "stage", &[CAPSULE_FILL, CAPSULE_RADIUS, CAPSULE_RING])];
 const IMAGE_KNOBS: &[Group] = &[Group::new("Images", "stage", &[IMAGE_FLIGHT, ROW_GROWTH])];
-const JUMP_KNOBS: &[Group] = &[Group::new("Jump to latest", "stage", &[JUMP_PLACE, JUMP_IN, JUMP_OUT, JUMP_RISE])];
 
 const COMPOSER_KEYS: &[Trigger] = &[replay(composer_open)];
 const HEADER_KEYS: &[Trigger] = &[replay(|s, _| s.finish_stream())];
@@ -137,16 +139,16 @@ const IMAGE_KEYS: &[Trigger] = &[
     Trigger { key: 'z', label: "Zoom in", run: |s, tx| s.composer_ext.attach.store.zoom.zoom_in(tx) },
     Trigger { key: 'e', label: "Escape", run: |_, tx| tx.press(rune::Key::Escape) },
 ];
-const JUMP_KEYS: &[Trigger] = &[
-    replay(jump_open),
-    Trigger { key: 'u', label: "Scroll up", run: scroll_up },
-    Trigger { key: 'b', label: "Back to latest", run: |s, tx| tx.scroll_to_bottom(scroll_key(s)) },
-];
+
+/// Shared descriptor for the interactive Composer story (also included in the opt-in wasm preview).
+pub(crate) const COMPOSER_STORY_PATH: &str = "Composer/Composer";
+const COMPOSER_STORY: Story =
+    Story::composer(COMPOSER_STORY_PATH, COMPOSER_KEYS).knobs(COMPOSER_KNOBS).variants(COMPOSER_VARIANTS);
 
 slice!(pub STORY_LIST: Story);
 
 register!(STORY_LIST: Story = [
-    Story::composer("Composer/Composer", COMPOSER_KEYS).knobs(COMPOSER_KNOBS).variants(COMPOSER_VARIANTS),
+    Story { path: "Composer/Composer", ..COMPOSER_STORY },
     Story::session("Composer/Queue dock", QUEUE_KEYS).knobs(ROW_KNOBS),
     Story { path: "Header/Session header", scene: |s| stage(s, header_view), knobs: &[], keys: HEADER_KEYS, variants: &[] },
     Story::session("Timeline/Remote prompt", ARRIVAL_KEYS),
@@ -157,7 +159,6 @@ register!(STORY_LIST: Story = [
     Story::session("Timeline/Steer and Pending", STEER_KEYS).knobs(ROW_KNOBS),
     Story::session("Timeline/Subagent", SUBAGENT_KEYS).knobs(SUBAGENT_KNOBS),
     Story::session("Timeline/Images", IMAGE_KEYS).knobs(IMAGE_KNOBS),
-    Story::session("Timeline/Jump to latest", JUMP_KEYS).knobs(JUMP_KNOBS),
     Story::session("Timeline/Turn actions", TURN_KEYS).knobs(ACTIONS_KNOBS),
     Story::session("Timeline/Copy tick", COPY_KEYS).knobs(&[crate::copied::GROUP]),
 ]);
@@ -165,10 +166,20 @@ register!(STORY_LIST: Story = [
 /// Every story, in the storybook's order.
 pub fn stories() -> &'static [Story] {
     static ALL: OnceLock<Vec<Story>> = OnceLock::new();
-    ALL.get_or_init(|| ordered(collect(&STORY_LIST), order::ORDER, |st| st.path))
+    ALL.get_or_init(|| {
+        #[cfg(all(target_arch = "wasm32", feature = "web-preview"))]
+        {
+            vec![COMPOSER_STORY]
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web-preview")))]
+        {
+            ordered(collect(&STORY_LIST), order::ORDER, |st| st.path)
+        }
+    })
 }
 
 /// `items` with those named in `order` first, in that order; the rest keep their place after them.
+#[cfg(not(all(target_arch = "wasm32", feature = "web-preview")))]
 pub(crate) fn ordered<T>(mut items: Vec<T>, order: &[&str], name: impl Fn(&T) -> &str) -> Vec<T> {
     items.sort_by_key(|i| order.iter().position(|n| *n == name(i)).unwrap_or(usize::MAX));
     items
@@ -203,8 +214,9 @@ const ARRIVED: &str = "msg_zzzzstory0000";
 /// The window's storybook: each story a scene, its triggers, knobs and variants.
 pub fn playground() -> Playground<App> {
     let mut pg = Playground::<App>::new()
-        // The audit's headless release captures open stories too (`--playground`).
-        .enabled(cfg!(debug_assertions) || crate::headless())
+        // The audit's headless release captures open stories too (`--playground`); the opt-in
+        // static browser playground (`web-preview`) enables the storybook in release wasm builds.
+        .enabled(cfg!(debug_assertions) || crate::headless() || cfg!(all(target_arch = "wasm32", feature = "web-preview")))
         .scenes(|name| name.contains('/'))
         .fresh(fresh)
         .keep(keep)
@@ -236,11 +248,16 @@ pub fn playground() -> Playground<App> {
     pg
 }
 
+/// Whether storybook folds and column widths read/write persistent storage.
+/// Disabled in headless runs and in the opt-in static browser playground (`web-preview`).
+fn persist_storybook() -> bool {
+    !crate::headless() && !cfg!(all(target_arch = "wasm32", feature = "web-preview"))
+}
+
 /// The groups folded in the list, kept in the app's database (`rune.dev` `storybook`, in the
-/// boot packet). Headless runs and tests neither read nor write them, so a capture's
-/// list never depends on what was folded at the desk.
+/// boot packet). Headless runs and browser previews neither read nor write them.
 fn load_folds() -> Vec<String> {
-    if crate::headless() {
+    if !persist_storybook() {
         return Vec::new();
     }
     crate::storage::json(crate::storage::DEV, "storybook").and_then(|mut v| serde_json::from_value(v["folded"].take()).ok()).unwrap_or_default()
@@ -249,19 +266,19 @@ fn load_folds() -> Vec<String> {
 /// The story list's and side column's widths, beside the folds (Rune keeps them in a file of its
 /// own unless the app does). Zero leaves Rune's defaults.
 fn load_widths() -> (f32, f32) {
-    let v = if crate::headless() { None } else { crate::storage::json(crate::storage::DEV, "storybook.widths") };
+    let v = if persist_storybook() { crate::storage::json(crate::storage::DEV, "storybook.widths") } else { None };
     let w = |k: &str| v.as_ref().and_then(|v| v[k].as_f64()).map_or(0.0, |w| w as f32);
     (w("list"), w("side"))
 }
 
 fn save_widths(list: f32, side: f32) {
-    if !crate::headless() {
+    if persist_storybook() {
         crate::storage::set_json(crate::storage::DEV, "storybook.widths", &json!({ "list": list, "side": side }));
     }
 }
 
 fn save_folds(folded: &[String]) {
-    if !crate::headless() {
+    if persist_storybook() {
         crate::storage::set_json(crate::storage::DEV, "storybook", &json!({ "folded": folded }));
     }
 }
@@ -270,8 +287,8 @@ pub type SceneEntry = (&'static str, fn(&mut App));
 
 /// The app's scenes, then a scene per story under its path.
 pub fn scenes() -> &'static [SceneEntry] {
-    let all: Vec<_> = self::scenes::all().into_iter().chain(stories().iter().map(|st| (st.path, st.scene))).collect();
-    Box::leak(all.into_boxed_slice())
+    static SCENES: OnceLock<Box<[SceneEntry]>> = OnceLock::new();
+    SCENES.get_or_init(|| self::scenes::all().into_iter().chain(stories().iter().map(|st| (st.path, st.scene))).collect())
 }
 
 /// A story's world: the fixture, opened on its session, with what stays the same between the
@@ -311,6 +328,7 @@ fn fresh(real: &App) -> App {
 /// What the stories tuned stays in the app.
 fn keep(stage: &App, real: &mut App) {
     real.diag.knobs = stage.diag.knobs.clone();
+    crate::knobs::reseed_mirrors(real);
 }
 
 /// Sets up a story's stage: `view` alone on it.
@@ -353,7 +371,7 @@ fn knobs_style(p: &Pal) -> rune_knobs::Style {
 
 /// The story's knobs, beside its stage; `active` with the keyboard on them.
 fn side(s: &App, knobs: &'static [Group], active: bool, cx: &mut Cx<App>) -> El {
-    let p = pal(s.dark(cx));
+    let p = &pal(s.dark(cx));
     rune_knobs::inline(&s.diag.knobs, knobs, knobs_style(p), |s: &mut App| &mut s.diag.knobs, active)
 }
 
@@ -638,7 +656,7 @@ pub(crate) fn serve_pictures(w: &App) {
 /// A finished reply that shows the storybook's picture inline, at the end of the open session.
 pub(crate) fn add_picture_reply(s: &mut App) {
     let text = format!("Fixed: the first heartbeat after a wake now waits for the socket. Here it is after the fix:\n\n![The sidebar after the fix](/story/{REPLY_PICTURE})\n");
-    let reply = opencode_kit::model::Assistant { id: format!("{ARRIVED}imgreply"), completed: Some(1), parts: vec![opencode_kit::model::Part::Text { text }].into(), ..Default::default() };
+    let reply = opencode_kit::model::Assistant { id: format!("{ARRIVED}imgreply"), completed: Some(1).into(), parts: vec![opencode_kit::model::Part::Text { text }].into(), ..Default::default() };
     let session = sid(s);
     if let Some(t) = s.transcripts.get_mut(&session) { t.messages.push(Message::Assistant(reply)); }
 }
@@ -688,15 +706,4 @@ fn images_open(s: &mut App, tx: &mut Play<App>) {
 fn view_image(s: &mut App, tx: &mut Play<App>) {
     let id = format!("{ARRIVED}img");
     crate::attachments::view_image(s, &format!("user-attachments:{id}"), &opencode_kit::model::user_files(&id), 0, tx);
-}
-
-/// The timeline glides up past a screen, Jump to latest shows, and takes it back down.
-fn jump_open(s: &mut App, tx: &mut Play<App>) {
-    s.finish_stream();
-    tx.after(0.4, scroll_up);
-    tx.after(2.0, |s, tx| tx.scroll_to_bottom(scroll_key(s)));
-}
-
-fn scroll_up(s: &mut App, tx: &mut Play<App>) {
-    tx.scroll_to(scroll_key(s), 0.0, 0.0);
 }

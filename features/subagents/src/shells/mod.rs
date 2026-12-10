@@ -144,7 +144,7 @@ pub struct Shells {
 const FOLLOWABLE_KEPT: usize = 8;
 
 struct FollowableEntry {
-    host_id: (u32, u32, u32),
+    host_id: (u64, u64, u64),
     scope: String,
     session: String,
     version: u64,
@@ -207,7 +207,7 @@ pub fn running_for<'a>(host: &'a dyn SubagentsHost, id: &str) -> Vec<&'a Shell> 
     let reply = host.transcript(id).and_then(|t| t.open_reply());
     let running = || {
         reply.into_iter().flat_map(|a| a.parts.iter()).filter_map(|p| match p {
-            Part::Tool { id, name, status: ToolStatus::Running, payload, .. } => Some((id.as_str(), name.as_str(), payload)),
+            Part::Tool(t) if t.status == ToolStatus::Running => Some((&*t.id, t.name.as_str(), &t.payload)),
             _ => None,
         })
     };
@@ -257,30 +257,6 @@ pub fn work(host: &dyn SubagentsHost) -> Work {
         scripts: jobs::scripts(host, id).into_iter().map(|s| s.id).collect(),
         shells: running_for(host, id).into_iter().map(|sh| sh.id.clone()).collect(),
     }
-}
-
-/// Whether the capsule counts the shown shell as well: one that ended while its panel is open.
-pub fn held(host: &dyn SubagentsHost) -> bool {
-    activity::held(&host.shells().activity, &work(host))
-}
-
-/// Reuses already-computed capsule slices for the active session without building `Work` twice.
-pub(crate) fn held_for(
-    host: &dyn SubagentsHost,
-    subagents: &[crate::Running],
-    scripts: &[jobs::Script],
-    shells: &[&Shell],
-) -> bool {
-    if host.shells().activity.shown().is_none() {
-        return false;
-    }
-    let w = Work {
-        enabled: host.background_activity_enabled(),
-        subagents: subagents.iter().map(|r| r.session.clone()).collect(),
-        scripts: scripts.iter().map(|s| s.id.clone()).collect(),
-        shells: shells.iter().map(|sh| sh.id.clone()).collect(),
-    };
-    activity::held(&host.shells().activity, &w)
 }
 
 /// Tells the list's machine `event` and runs what it asks for.
@@ -505,7 +481,7 @@ pub fn sync_capsule(host: &dyn SubagentsHost, active_session: Option<&str>) -> b
         match active_session {
             Some(id) if host.active_session_id() == Some(id) => {
                 let w = &sh.work;
-                (w.subagents.len(), w.scripts.len(), w.shells.len() + usize::from(activity::held(&sh.activity, w)))
+                (w.subagents.len(), w.scripts.len() + usize::from(activity::held_script(&sh.activity, w)), w.shells.len() + usize::from(activity::held(&sh.activity, w)))
             }
             Some(id) => crate::counts(host, id),
             None => (0, 0, 0),
@@ -557,7 +533,7 @@ pub fn poll(host: &mut dyn SubagentsHost, tx: &mut Tx) -> bool {
     }
     let current_work = work(host);
     if current_work != host.shells().work {
-        dispatch_with_work(host, Event::WorkSynced, current_work);
+        dispatch_with_work(host, Event::WorkSynced { now }, current_work);
     }
     let shown = followed(host);
     if !shown.is_empty() || host.shells().follow.shows_any() {
@@ -609,8 +585,8 @@ fn followed(host: &dyn SubagentsHost) -> Vec<(String, String, bool)> {
             .filter_map(|(mi, m)| assistant_step(m).map(|a| (mi, a)))
             .flat_map(|(mi, a)| a.parts.iter().enumerate().map(move |(pi, p)| (mi, pi, p)))
             .filter_map(|(mi, pi, p)| match p {
-                Part::Tool { id, name, status, payload, .. } if name == "shell" => {
-                    let call = session_view::tools::Call::from_payload(id, name, status, payload);
+                Part::Tool(t) if t.name == "shell" => {
+                    let call = session_view::tools::Call::from_payload(&t.id, &t.name, &t.status, &t.payload);
                     // A saved shell has nothing to follow, running or not.
                     session_view::tools::shell_follow(&call, |_| false).map(|_| (mi, pi))
                 }
@@ -622,8 +598,8 @@ fn followed(host: &dyn SubagentsHost) -> Vec<(String, String, bool)> {
         calls
             .iter()
             .filter_map(|&(mi, pi)| match assistant_step(t.messages.get(mi)?)?.parts.get(pi)? {
-                Part::Tool { id, name, status, payload, .. } => {
-                    let call = session_view::tools::Call::from_payload(id, name, status, payload);
+                Part::Tool(t) => {
+                    let call = session_view::tools::Call::from_payload(&t.id, &t.name, &t.status, &t.payload);
                     let (shell, live) = session_view::tools::shell_follow(&call, running)?;
                     host.is_shell_console_open(&call).then(|| (shell.to_owned(), directory.to_owned(), live))
                 }

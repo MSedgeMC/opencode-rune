@@ -25,6 +25,17 @@ const KEYS: &[Trigger] = &[
             sec::toggle(s, &id, tx);
         }
     } },
+    Trigger { key: 'z', label: "Undo section edit", run: |s, tx| {
+        sec::run_undo(s, false, tx);
+    } },
+    Trigger { key: 'c', label: "Close a grouped tab", run: |s, tx| {
+        if let Some(u) = sec::state(s).doc.sections.first().and_then(|x| x.members.first()).cloned() {
+            s.close_tab_animated(&u, tx);
+        }
+    } },
+    Trigger { key: 't', label: "Reopen closed tab", run: |s, tx| {
+        s.reopen_tab(tx);
+    } },
 ];
 
 const TABS: [(&str, &str); 8] = [
@@ -52,7 +63,7 @@ fn setup(s: &mut App) {
     let mut tabs = Vec::new();
     for (id, title) in TABS {
         if let Some(info) = s.sessions.iter_mut().find(|x| x.id == id) {
-            info.title = title.to_owned();
+            info.title = Box::from(title);
             tabs.push(crate::tabs::Tab::session(id, title, info.directory.clone()));
         }
     }
@@ -66,6 +77,7 @@ fn setup(s: &mut App) {
     st.selection = select::Selection::Empty;
     st.naming = Default::default();
     st.drag = Default::default();
+    st.history = Default::default();
 }
 
 fn pick(s: &mut App) {
@@ -149,7 +161,7 @@ fn carry(s: &mut App, play: &mut rune::Play<'_, App>, dy: Option<f32>) {
         None => drag::Event::DownSection {
             id,
             items: sec::shown_items(s),
-            end: super::look::section_end(s),
+            end: super::look::section_style(s),
             start_scroll: 0.0,
             touch: false,
         },
@@ -200,7 +212,7 @@ fn full_scene(s: &mut App) {
         ("ses_fx0016aaaaaaaaaaaaaaaaaa", "Pin linker version"),
     ] {
         if let Some(info) = s.sessions.iter_mut().find(|x| x.id == id) {
-            info.title = title.to_owned();
+            info.title = Box::from(title);
             s.tabs.push(crate::tabs::Tab::session(id, title, info.directory.clone()));
         }
     }
@@ -211,5 +223,5 @@ rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
 ]);
 
 rune_register::register!(crate::stories::STORY_LIST: Story = [
-    Story { path: "Shell/Whisper sections", scene: |s| { setup(s); stage(s, view); }, knobs: &[], keys: KEYS, variants: VARIANTS },
+    Story { path: "Shell/Whisper sections", scene: |s| { setup(s); stage(s, view); }, knobs: &[super::super::tab_groups::look::SIDE_TABS], keys: KEYS, variants: VARIANTS },
 ]);

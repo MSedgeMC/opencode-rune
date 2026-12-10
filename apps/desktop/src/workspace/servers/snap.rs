@@ -12,7 +12,7 @@ use rune::Tracked;
 use crate::layout_state::TabLayout;
 use crate::{App, TabStatus};
 
-pub(super) type CellVer = (u32, u64);
+pub(super) type CellVer = (u64, u64);
 
 /// What a tab of a server the window isn't checked out on shows, as of its last checkout.
 #[derive(Clone, Debug, Default)]
@@ -198,7 +198,7 @@ fn snap_tabs(s: &mut App, key: &ServerKey) -> bool {
         .collect();
     for id in ids {
         let status = s.tab_status(&id);
-        if let Some((title, dir)) = s.session(&id).map(|i| (i.title.clone(), i.directory.clone()))
+        if let Some((title, dir)) = s.session(&id).map(|i| (i.title.to_string(), i.directory.clone()))
             && Tracked::untracked(&s.tabs)
                 .iter()
                 .any(|t| t.id == id && t.server == *key && (t.title != title || t.directory != dir))

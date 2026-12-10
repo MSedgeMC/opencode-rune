@@ -87,7 +87,8 @@ impl ParsedCache {
     }
 }
 
-fn rest_parsed_caches() {
+/// Clears and shrinks all live per-store parsed JSON caches on this UI thread.
+pub(crate) fn rest_parsed_caches() {
     PARSED_CACHES.with_borrow_mut(|list| {
         list.retain(|weak| {
             let Some(rc) = weak.upgrade() else { return false };
@@ -130,7 +131,23 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str, obj: Val) -> JsRe
             struct ConsoleHost {
                 own: Rc<str>,
             }
+            impl ConsoleHost {
+                fn push(&self, ctx: &mut HostCtx<'_>, level: LogLevel, args: Vec<Val>) -> JsResult<()> {
+                    let parts: Vec<String> = args.into_iter().map(|v| ctx.format_val(v)).collect();
+                    console::push(&self.own, level, &parts.join("\t"));
+                    Ok(())
+                }
+            }
             impl console_binding::Service for ConsoleHost {
+                fn log(&self, ctx: &mut HostCtx<'_>, arg0: Vec<Val>) -> JsResult<()> {
+                    self.push(ctx, LogLevel::Info, arg0)
+                }
+                fn warn(&self, ctx: &mut HostCtx<'_>, arg0: Vec<Val>) -> JsResult<()> {
+                    self.push(ctx, LogLevel::Warn, arg0)
+                }
+                fn error(&self, ctx: &mut HostCtx<'_>, arg0: Vec<Val>) -> JsResult<()> {
+                    self.push(ctx, LogLevel::Error, arg0)
+                }
                 fn lines(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Encoded<Vec<spec::ConsoleLine>>> {
                     cx::read(Dep::Console);
                     with_app("Console.Lines", |app| Ok(console::lines(app).into()))
@@ -167,23 +184,7 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str, obj: Val) -> JsRe
                 obj,
                 spec_half(vmx.half.kind),
                 Rc::new(ConsoleHost { own: vmx.half.id.clone() }),
-            )?;
-            for (method_name, level) in [
-                (console_binding::KEY_LOG.as_str(), LogLevel::Info),
-                (console_binding::KEY_WARN.as_str(), LogLevel::Warn),
-                (console_binding::KEY_ERROR.as_str(), LogLevel::Error),
-            ] {
-                let plugin = vmx.half.id.clone();
-                method(ctx, obj, method_name, move |ctx, args| {
-                    let mut parts = Vec::with_capacity(args.len());
-                    for i in 0..args.len() {
-                        parts.push(ctx.format_val(args.get(i)));
-                    }
-                    console::push(&plugin, level, &parts.join("\t"));
-                    Ok(Val::UNDEFINED)
-                });
-            }
-            Ok(())
+            )
         }
     }
 }
@@ -467,6 +468,18 @@ pub fn withdraw_owner(owner: &str, kind: Kind, keep: Option<u64>) {
     if opencode_plugin_runtime::contracts::withdraw_owner(owner, kind, keep) {
         crate::plugin_host::bump();
     }
+}
+
+/// Forgets what plugin `owner`'s `kind` half provided specifically from `vm`.
+pub fn withdraw_vm(owner: &str, kind: Kind, vm: u64) {
+    if opencode_plugin_runtime::contracts::withdraw_vm(owner, kind, vm) {
+        crate::plugin_host::bump();
+    }
+}
+
+/// Whether plugin `owner`'s `kind` half currently provides any contract from `vm`.
+pub fn owns_contract_from_vm(owner: &str, kind: Kind, vm: u64) -> bool {
+    opencode_plugin_runtime::contracts::owns_any_from_vm(owner, kind, vm)
 }
 
 fn invoke_contract_in_vm(vm_id: u64, f: &JsFn, args: &[Data]) -> Result<Data, String> {

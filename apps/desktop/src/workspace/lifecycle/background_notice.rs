@@ -251,13 +251,13 @@ fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     }
     let title = t!("desktop.backgroundNotice.message");
     let detail = t!("desktop.backgroundNotice.detail");
-    let k = kit(p);
+    let k = &kit(p);
     let open_settings = widgets::button(t!("desktop.backgroundNotice.openSettings"), ButtonVariant::Neutral)
-        .on_press_tx(|s: &mut App, tx: &mut Tx| choose(s, Choice::Settings, tx))
+        .on_press(|s: &mut App, tx: &mut Tx| choose(s, Choice::Settings, tx))
         .build(k)
         .key("background-notice-settings");
     let quit = widgets::button(t!("desktop.backgroundNotice.quit"), ButtonVariant::Contrast)
-        .on_press_tx(|s: &mut App, tx: &mut Tx| choose(s, Choice::Quit, tx))
+        .on_press(|s: &mut App, tx: &mut Tx| choose(s, Choice::Quit, tx))
         .build(k)
         .key("background-notice-quit")
         .autofocus();
@@ -309,7 +309,7 @@ impl Feature<App> for BackgroundNoticeFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(OVERLAY_ID)
                 .with_render(crate::overlays::layer::ELEVATED_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     view(s, p, cx)
                 })
                 .with_key(key)

@@ -80,7 +80,7 @@ fn folder(s: &App) -> Option<(&str, &str, &str)> {
     if s.queue.starts.has(id) {
         return None;
     }
-    let directory = match s.session(id) {
+    let directory = match s.session_untracked(id) {
         Some(info) => info.directory.as_str(),
         None => s.tabs.iter().find(|t| t.id == *id && t.kind == crate::tabs::TabKind::Session).map(|t| t.directory.as_str())?,
     };
@@ -104,7 +104,7 @@ pub(crate) fn replaces_composer(s: &App) -> bool {
 fn subject_ref(s: &App) -> Option<(&str, &str, Option<&str>)> {
     let (id, directory) = gone(s)?;
     let project = s
-        .session(id)
+        .session_untracked(id)
         .map(|i| i.project.as_str())
         .filter(|p| !p.is_empty())
         .or_else(|| s.project_at(directory).map(|p| p.id.as_str()));
@@ -655,12 +655,12 @@ pub(crate) fn scene(s: &mut App, shown: Shown) {
     let (root, name) = s.project_for_session(&info).map(|p| (p.directory.clone(), p.name.clone())).unwrap_or_default();
     let directory = format!("{}/.worktrees/removed-worktree", root.trim_end_matches('/'));
     if let Some(x) = s.sessions.iter_mut().find(|x| x.id == id) {
-        x.directory = directory.clone();
+        x.directory = opencode_kit::model::intern_directory(&directory);
     }
     // The project is a Git checkout, so Choose worktree shows.
     let _ = opencode_kit::model::parse_project(&json!({ "id": info.project, "canonical": root, "name": name, "vcs": "git" }));
     let made: Vec<String> = (1..=3).map(|n| format!("{}/.worktrees/feature-{n:02}", root.trim_end_matches('/'))).collect();
-    s.worktrees_listed(info.project.clone(), made.clone(), made);
+    s.worktrees_listed(info.project.as_str().to_owned(), made.clone(), made);
     let st = s.kernel.slots.get_mut(&LOCATION_MISSING);
     st.connected = false;
     st.running = Vec::new();

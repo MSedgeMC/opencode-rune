@@ -54,23 +54,52 @@ pub fn normalize_codemode_tool_name<'a>(raw_tool: &'a str, bun_method: Option<&s
     }
 }
 
-pub(super) fn inner_status(s: &str) -> Option<ToolStatus> {
+/// Execution status of one inner tool call inside Code Mode `metadata.toolCalls`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollapsedCallStatus {
+    Running,
+    Completed,
+    Error,
+    Interrupted,
+}
+
+impl CollapsedCallStatus {
+    /// Maps an inner Code Mode call status onto [`ToolStatus`], representing `"interrupted"`
+    /// as [`ToolStatus::Error`] with an aborted error payload (`syntheticTool`, `opencode#68000`).
+    pub fn tool_status(self) -> ToolStatus {
+        match self {
+            Self::Running => ToolStatus::Running,
+            Self::Completed => ToolStatus::Completed,
+            Self::Error | Self::Interrupted => ToolStatus::Error,
+        }
+    }
+}
+
+pub(super) fn inner_status(s: &str) -> Option<CollapsedCallStatus> {
     match s {
-        "running" => Some(ToolStatus::Running),
-        "completed" => Some(ToolStatus::Completed),
-        "error" => Some(ToolStatus::Error),
+        "running" => Some(CollapsedCallStatus::Running),
+        "completed" => Some(CollapsedCallStatus::Completed),
+        "error" => Some(CollapsedCallStatus::Error),
+        "interrupted" => Some(CollapsedCallStatus::Interrupted),
         _ => None,
     }
 }
 
+static EMPTY_OBJ_JSON: OnceLock<Arc<str>> = OnceLock::new();
+static NULL_JSON: OnceLock<Arc<str>> = OnceLock::new();
+
 pub(crate) fn shared_raw_json(s: &str) -> Arc<str> {
-    static EMPTY_OBJ: OnceLock<Arc<str>> = OnceLock::new();
-    static NULL_STR: OnceLock<Arc<str>> = OnceLock::new();
     match s {
-        "{}" => Arc::clone(EMPTY_OBJ.get_or_init(|| Arc::from("{}"))),
-        "null" => Arc::clone(NULL_STR.get_or_init(|| Arc::from("null"))),
+        "{}" => Arc::clone(EMPTY_OBJ_JSON.get_or_init(|| Arc::from("{}"))),
+        "null" => Arc::clone(NULL_JSON.get_or_init(|| Arc::from("null"))),
         _ => Arc::from(s),
     }
+}
+
+#[inline]
+pub(crate) fn is_shared_raw_json(arc: &Arc<str>) -> bool {
+    EMPTY_OBJ_JSON.get().is_some_and(|s| Arc::ptr_eq(arc, s))
+        || NULL_JSON.get().is_some_and(|s| Arc::ptr_eq(arc, s))
 }
 
 /// One collapsed inner call (`1..=FLATTEN_THRESHOLD` distinct calls) retained as normalized compact
@@ -79,7 +108,7 @@ pub(crate) fn shared_raw_json(s: &str) -> Arc<str> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollapsedCallSummary {
     pub tool: Box<str>,
-    pub status: ToolStatus,
+    pub status: CollapsedCallStatus,
     pub count: u64,
     pub norm_input: Arc<str>,
     pub input_summary: InputScanResult,
@@ -249,13 +278,13 @@ impl ExecuteSummaryBuilder {
         };
         let quick = quick.unwrap_or_else(|| InnerQuickInput::from_value(parsed.as_ref()));
         if tool_str == "shell"
-            && status == ToolStatus::Running
+            && status == CollapsedCallStatus::Running
             && let Some(cmd) = quick.command.as_deref()
         {
             self.sum.running_shell_commands.push(cmd.into());
         }
         let norm_tool = normalize_codemode_tool_name(tool_str, quick.method.as_deref());
-        if norm_tool == "shell" && status == ToolStatus::Running {
+        if norm_tool == "shell" && status == CollapsedCallStatus::Running {
             self.sum.has_running_shell = true;
         }
         let sc = &mut self.sum.script;
@@ -291,8 +320,10 @@ impl ExecuteSummaryBuilder {
             && *prev.norm_input == norm_raw
         {
             prev.count += 1;
-            prev.status = if prev.status == ToolStatus::Running || status == ToolStatus::Running {
-                ToolStatus::Running
+            prev.status = if prev.status == CollapsedCallStatus::Running || status == CollapsedCallStatus::Running {
+                CollapsedCallStatus::Running
+            } else if status == CollapsedCallStatus::Interrupted {
+                prev.status
             } else {
                 status
             };

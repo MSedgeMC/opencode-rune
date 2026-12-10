@@ -11,9 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod host;
-mod interface_mode;
 mod mode_card;
-mod navigation_mode;
 pub mod new_navigation;
 pub mod row_layout;
 pub mod jobs;
@@ -122,6 +120,13 @@ pub struct Settings {
     pub snooze_tabs: Option<bool>,
     /// Flatten Code Mode scripts into native rows (`newCodeModeTimeline`, `opencode#67515`).
     pub new_code_mode_timeline: Option<bool>,
+    /// Experimental › Media in the timeline (`general.transcriptMedia`, `opencode#68464`).
+    pub transcript_media: Option<bool>,
+    /// Experimental › Model favorites preset menu (`general.modelPresets`, `opencode#69456`).
+    pub model_presets: Option<bool>,
+    /// Experimental › Model roles (`general.modelRoles`, `opencode#69420`): dedicated Settings ›
+    /// Roles page for assigning models to subagents and background tasks.
+    pub model_roles: Option<bool>,
     /// Experimental › Timeline icon tiles (`timelineTiles`, default false): unified 22 pt outline
     /// tiles and corner status pips for standalone subagent, script, shell, and notice rows.
     pub timeline_tiles: Option<bool>,
@@ -221,6 +226,9 @@ impl Default for Settings {
             styled_menus: None,
             snooze_tabs: None,
             new_code_mode_timeline: None,
+            transcript_media: None,
+            model_presets: None,
+            model_roles: None,
             timeline_tiles: None,
             terminal_option_meta: false,
             terminal_marks: Vec::new(),
@@ -262,13 +270,16 @@ impl Settings {
             m.insert("keepServiceRunning".into(), json!(self.keep_service_running));
             m.insert("backgroundNoticeShown".into(), json!(self.background_notice_shown));
             if let Some(on) = self.tab_groups { m.insert("tabGroups".into(), json!(on)); }
-        if let Some(on) = self.question_composer { m.insert("questionComposer".into(), json!(on)); }
+            if let Some(on) = self.question_composer { m.insert("questionComposer".into(), json!(on)); }
             if let Some(on) = self.sidebar_sections { m.insert("sidebarSections".into(), json!(on)); }
             if let Some(on) = self.smooth_timeline { m.insert("smoothTimelineV2".into(), json!(on)); }
             if let Some(on) = self.readability { m.insert("readability".into(), json!(on)); }
             if let Some(on) = self.styled_menus { m.insert("styledMenus".into(), json!(on)); }
             if let Some(on) = self.snooze_tabs { m.insert("snoozeTabs".into(), json!(on)); }
             if let Some(on) = self.new_code_mode_timeline { m.insert("newCodeModeTimeline".into(), json!(on)); }
+            if let Some(on) = self.transcript_media { m.insert("transcriptMedia".into(), json!(on)); }
+            if let Some(on) = self.model_presets { m.insert("modelPresets".into(), json!(if on { "group" } else { "off" })); }
+            if let Some(on) = self.model_roles { m.insert("modelRoles".into(), json!(on)); }
             if let Some(on) = self.timeline_tiles { m.insert("timelineTiles".into(), json!(on)); }
         }
         v
@@ -375,6 +386,9 @@ impl Settings {
             styled_menus: v["styledMenus"].as_bool(),
             snooze_tabs: v["snoozeTabs"].as_bool(),
             new_code_mode_timeline: v["newCodeModeTimeline"].as_bool(),
+            transcript_media: v["transcriptMedia"].as_bool(),
+            model_presets: v["modelPresets"].as_str().map(|s| s != "off").or_else(|| v["modelPresets"].as_bool()),
+            model_roles: v["modelRoles"].as_bool(),
             timeline_tiles: v["timelineTiles"].as_bool(),
             terminal_option_meta: v["terminal"]["optionAsMeta"].as_bool().unwrap_or(false),
             terminal_marks: v["terminal"]["marks"]
@@ -639,7 +653,12 @@ fn open_settings_inner(host: &mut dyn SettingsHost, page: pages::Page, return_fo
     if !was_open {
         host.on_overlay_opened(OVERLAY_ID, return_focus);
     }
+    let about = page == pages::Page::About;
     pages::show_page(host, page);
+    if about {
+        let now = host.clock();
+        host.settings_pages_mut().wordmark.activate(true, now);
+    }
 }
 
 /// Closes Settings, clears search / capture / focus, and notifies `OverlayStack` (no-op in a Settings window).
@@ -648,10 +667,18 @@ pub fn close_settings(host: &mut dyn SettingsHost) {
     let was_open = host.settings_open();
     host.set_settings_open(false);
     search::clear(host);
+    let now = host.clock();
+    host.settings_pages_mut().wordmark.activate(false, now);
     host.settings_pages_mut().shortcuts.capture = pages::shortcuts::Capture::Idle;
     host.settings_pages_mut().models_reveal = pages::models::Reveal::Idle;
     host.settings_pages_mut().console_expanded = false;
     pages::go_usage::close(host);
+    if was_open && host.settings_pages().page == pages::Page::Appearance {
+        pages::appearance::commit_terminal_font_on_leave(host);
+    }
+    if was_open && host.settings_pages().page == pages::Page::General {
+        pages::sidebar_nav::commit_show_days_on_leave(host);
+    }
     pages::theme_picker::dispose(host);
     host.settings_pages_mut().blur_fields();
     if was_open { host.on_overlay_closed(OVERLAY_ID); }

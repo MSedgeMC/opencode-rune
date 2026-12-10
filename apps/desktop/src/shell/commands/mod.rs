@@ -300,6 +300,18 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
             .when(is_live),
     );
     b.add_command(
+        CommandEntry::<App>::from_key(
+            "secret.set",
+            opencode_i18n::key!("command.secret.set"),
+            order::SECRET_SET,
+            |s, tx| crate::session::composer::secrets::open_add(s, "", tx),
+        )
+        .describe(opencode_i18n::key!("command.secret.set.description"))
+        .slash("secret")
+        .slash_words(|s, args, tx| crate::session::composer::secrets::open_from_command(s, args, tx))
+        .when(|s| s.has_composer() && crate::session::meta::flags::env_secrets_for_composer(s)),
+    );
+    b.add_command(
         CommandEntry::<App>::from_key("session.compact", opencode_i18n::key!("command.session.compact"), order::COMPACT, compact)
             .describe(opencode_i18n::key!("command.session.compact.description"))
             .slash("compact")
@@ -339,7 +351,7 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
     b.add_command(
         CommandEntry::<App>::from_key("close-tab", opencode_i18n::key!("command.tab.close"), order::CLOSE_TAB, |s, tx| {
             if let Some(id) = s.current_tab() {
-                s.close_tab(&id, tx);
+                s.close_tab_animated(&id, tx);
             }
         })
         .bind_id(Bind::TabClose.id())
@@ -356,7 +368,7 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
             order::CLOSE_SESSION_TAB,
             |s, tx| {
                 if let Some(id) = s.current_tab() {
-                    s.close_tab(&id, tx);
+                    s.close_tab_animated(&id, tx);
                 }
             },
         )
@@ -398,4 +410,26 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
         order::LOGS_EXPORT,
         |s, _| s.export_logs(),
     ));
+    // Privacy-safe `.runecap` v1 diagnostic capture (`docs/diagnostic-capture.md`).
+    #[cfg(not(target_arch = "wasm32"))]
+    b.add_command(
+        CommandEntry::<App>::from_key(
+            "diag.save_capture",
+            opencode_i18n::key!("rune.command.diag.saveCapture"),
+            order::DIAG_SAVE_CAPTURE,
+            |s, _| s.save_diagnostic_capture(),
+        )
+        .describe(opencode_i18n::key!("rune.command.diag.saveCapture.description")),
+    );
+    b.add_command(
+        CommandEntry::<App>::new(
+            "perf.toggle",
+            "Toggle Performance",
+            order::PERF_TOGGLE,
+            crate::shell::perf::toggle,
+        )
+        .describe("Show or hide the live Performance monitor")
+        .section("general")
+        .keybind("mod+shift+f3"),
+    );
 }

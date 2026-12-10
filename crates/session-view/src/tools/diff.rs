@@ -161,13 +161,13 @@ fn virtual_view<S: 'static>(look: Look, lang: Option<String>, fd: Rc<FileDiff>, 
 /// The theme a file's code colours by: Desktop's `syntax-*` tokens in every theme, as Pierre's
 /// `OpenCodeTheme` paints them.
 pub(super) fn syntax(p: &Pal) -> SyntaxTheme {
-    p.syntax.syntax(SyntaxTheme::from_kit(crate::palette::kit(p)), p.diff_add, p.diff_del)
+    p.syntax.syntax(SyntaxTheme::from_kit(&crate::palette::kit(p)), p.diff_add, p.diff_del)
 }
 
 
 /// The highlighter's name for `fd`'s language, from its file name as Desktop's diffs pick it.
 fn language(fd: &FileDiff) -> Option<String> {
-    fd.language().map(str::to_owned)
+    rune_kit::syntax::lang_for_path(fd.path()).map(str::to_owned)
 }
 
 /// One side of a hunk coloured as a whole: its highlights over the side's lines joined by `\n`.
@@ -176,7 +176,7 @@ pub(super) struct Side(pub(super) Rc<[Highlight]>);
 
 impl Side {
     /// The highlights inside `range` of the joined side, moved to start at 0.
-    /// Built-in `rune_kit::syntax::highlight` emits strictly forward, non-overlapping ranges
+    /// Built-in `rune_kit::syntax::Highlighter::builtin` emits strictly forward, non-overlapping ranges
     /// ordered by `start`/`end`, so binary search locates the slice in `O(log H + k)`.
     pub(super) fn within(&self, range: Range<usize>) -> Vec<Highlight> {
         if range.is_empty() {
@@ -212,7 +212,7 @@ impl HunkPaint {
                 old.push('\n');
             }
         }
-        let paint = |code: &str| Side(rune_kit::syntax::highlight(lang, code));
+        let paint = |code: &str| Side(rune_kit::syntax::Highlighter::builtin().highlight(lang, code));
         HunkPaint { old: paint(&old), new: paint(&new), at }
     }
 

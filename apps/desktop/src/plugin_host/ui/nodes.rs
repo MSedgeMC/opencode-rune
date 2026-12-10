@@ -99,7 +99,7 @@ fn select(a: &mut NodeArgs) -> Result<El, String> {
         .current((!shown.is_empty()).then_some(shown.as_str()))
         .label(label.clone())
         .open(open)
-        .trigger(kit(&pal));
+        .trigger(&kit(&pal));
     if disabled {
         return Ok(opencode_ui::widgets::not_allowed(trigger.disabled(true).layer_opacity(0.5), true));
     }
@@ -220,7 +220,13 @@ fn field(a: &mut NodeArgs) -> Result<El, String> {
             input = input.secure();
         }
         if let Some(name) = a.string("icon") {
-            input = input.leading_icon(named_icon(name));
+            match named_icon(name) {
+                rune::IconSource::Static(ic) => input = input.leading_icon(ic),
+                rune::IconSource::Dynamic(ic) => {
+                    let k = kit(&p(a));
+                    input = input.leading(rune::icon(ic, k.text_size(16.0)).color(k.c.icon_muted).a11y_hidden());
+                }
+            }
         }
         // Desktop's `showClearButton`: the button empties the field, and the editor's watch
         // reports the change to the plugin.
@@ -278,7 +284,7 @@ fn field(a: &mut NodeArgs) -> Result<El, String> {
                 fire_submit(app, &plugin, index, on_submit_cb.as_ref(), tx);
             });
         }
-        Ok(input.build(kit(&p(a))))
+        Ok(input.build(&kit(&p(a))))
     })
     .ok_or_else(|| "ui.field draws only in a render".to_owned())?
 }
@@ -398,7 +404,7 @@ fn filter_field(a: &NodeArgs, edit: &rune::TextEdit, plugin: String, index: usiz
             .placeholder(placeholder)
             .width(None)
             .height(28.0)
-            .build(kit(&pal))
+            .build(&kit(&pal))
             .key(key);
     }
     let (key_sub, key_clear, key_k) = (key.clone(), key.clone(), key.clone());
@@ -708,11 +714,11 @@ fn flyout_row(a: &mut NodeArgs) -> Result<El, String> {
             let now = *app.clock;
             moved(app, tx, &move |row: flyout::Row| FlyoutEvent::Moved { row, aiming, now });
         })
-        .on_press_tx(move |app: &mut App, tx: &mut Tx| press(app, tx, &FlyoutEvent::Activated)))
+        .on_press(move |app: &mut App, tx: &mut Tx| press(app, tx, &FlyoutEvent::Activated)))
 }
 
 fn dialog_header(a: &mut NodeArgs) -> Result<El, String> {
-    ui_nodes::dialog_header(a, |close| close.on_press_tx(|s: &mut App, tx: &mut Tx| requests::dismiss_dialog(s, tx)))
+    ui_nodes::dialog_header(a, |close| close.on_press(|s: &mut App, tx: &mut Tx| requests::dismiss_dialog(s, tx)))
 }
 
 fn markdown(a: &mut NodeArgs) -> Result<El, String> {

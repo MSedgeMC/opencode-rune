@@ -241,7 +241,7 @@ pub fn collect_turns(app: &App, sid: &str) -> Vec<TurnSummary> {
     let Some(t) = app.transcripts.get(sid) else {
         return Vec::new();
     };
-    let revert = app.session(sid).and_then(|i| i.revert.as_deref());
+    let revert = app.session(sid).and_then(opencode_kit::model::SessionInfo::revert);
     let busy = app.busy(sid);
     let mut out = Vec::new();
     struct PendingAssistant {
@@ -266,12 +266,9 @@ pub fn collect_turns(app: &App, sid: &str) -> Vec<TurnSummary> {
         }
     };
 
-    for msg in &t.messages {
+    for msg in &t.messages[..t.visible_len(revert)] {
         match msg {
             Message::User { id, text } => {
-                if revert.is_some_and(|r| id.as_str() >= r) {
-                    break;
-                }
                 flush(&mut cur, &mut out, false);
                 let ts = opencode_kit::model::user_created(id).unwrap_or(0) as f64;
                 out.push(TurnSummary {
@@ -285,9 +282,6 @@ pub fn collect_turns(app: &App, sid: &str) -> Vec<TurnSummary> {
                 });
             }
             Message::Assistant(a) => {
-                if revert.is_some_and(|r| a.id.as_str() >= r) {
-                    break;
-                }
                 let entry = cur.get_or_insert_with(|| {
                     let ts = if a.created > 0 { a.created } else { a.completed.unwrap_or(0) };
                     PendingAssistant {
@@ -299,7 +293,7 @@ pub fn collect_turns(app: &App, sid: &str) -> Vec<TurnSummary> {
                     }
                 });
                 entry.steps += 1;
-                entry.all_settled &= a.completed.is_some() || a.error.is_some();
+                entry.all_settled &= a.completed.is_some() || a.has_error();
                 if entry.timestamp == 0.0 {
                     let ts = if a.created > 0 { a.created } else { a.completed.unwrap_or(0) };
                     if ts > 0 {
@@ -315,10 +309,7 @@ pub fn collect_turns(app: &App, sid: &str) -> Vec<TurnSummary> {
                     }
                 }
             }
-            Message::Note { id, .. } => {
-                if revert.is_some_and(|r| id.as_str() >= r) {
-                    break;
-                }
+            Message::Note { .. } => {
                 flush(&mut cur, &mut out, false);
             }
             Message::Notice(_) | Message::Compaction(_) => {}
@@ -334,7 +325,7 @@ pub fn turns_version_for(app: &App, sid: &str) -> u64 {
     sid.hash(&mut h);
     if !sid.is_empty() {
         (rune::Tracked::id(&app.transcripts), app.own_transcript_version(sid)).hash(&mut h);
-        app.session(sid).and_then(|i| i.revert.as_deref()).hash(&mut h);
+        app.session(sid).and_then(opencode_kit::model::SessionInfo::revert).hash(&mut h);
         app.busy(sid).hash(&mut h);
     }
     h.finish()
@@ -433,20 +424,19 @@ fn row_message_id(
             RowContent::TurnText { message, .. } | RowContent::Error { message, .. } => {
                 message_id_at(t, *message)
             }
-            RowContent::Turn { start, end, .. } | RowContent::ToolImages { start, end, .. } => {
+            RowContent::Turn { start, end, .. } => {
                 let (end, _) = rows.turn_bounds(*start, *end, false);
-                t.messages.get(*start..end).and_then(|slice| {
-                    slice.iter().find_map(|m| match m {
-                        Message::Assistant(a) => Some(a.id.clone()),
-                        _ => None,
-                    })
-                })
+                t.messages.get(*start..end).and_then(|s| s.iter().find_map(|m| match m { Message::Assistant(a) => Some(a.id.clone()), _ => None }))
+            }
+            RowContent::ToolImages { start, end, .. } => {
+                let (start, end) = (*start as usize, rows.turn_bounds(*start as usize, *end as usize, false).0);
+                t.messages.get(start..end).and_then(|s| s.iter().find_map(|m| match m { Message::Assistant(a) => Some(a.id.clone()), _ => None }))
             }
             RowContent::TurnTail { reply, anchor, .. }
             | RowContent::TurnFooter { reply, anchor, .. } => {
-                reply.and_then(|m| message_id_at(t, m)).or_else(|| message_id_at(t, *anchor))
+                reply.and_then(|m| message_id_at(t, m as usize)).or_else(|| message_id_at(t, *anchor as usize))
             }
-            RowContent::TurnDiff { from, .. } => Some(from.clone()),
+            RowContent::TurnDiff { from, .. } => Some((&**from).to_owned()),
             _ => None,
         };
         if id.is_some() {
@@ -493,8 +483,8 @@ fn find_row_for_message(app: &App, sid: &str, message_id: &str) -> Option<(Strin
             RowContent::TurnTail { reply, anchor, .. }
             | RowContent::TurnFooter { reply, anchor, .. } => {
                 let hit = reply.is_some_and(|m| {
-                    matches!(t.messages.get(m), Some(Message::Assistant(a)) if a.id == message_id)
-                }) || matches!(t.messages.get(*anchor), Some(Message::Assistant(a)) if a.id == message_id);
+                    matches!(t.messages.get(m as usize), Some(Message::Assistant(a)) if a.id == message_id)
+                }) || matches!(t.messages.get(*anchor as usize), Some(Message::Assistant(a)) if a.id == message_id);
                 if hit {
                     return Some((r.key.clone(), false));
                 }

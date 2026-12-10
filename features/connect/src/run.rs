@@ -278,10 +278,16 @@ pub fn apply_reply(host: &mut dyn ConnectHost, reply: ConnectReply, tx: &mut Tx)
             match after {
                 SyncAfter::None => {}
                 SyncAfter::AccountSettled { session, attempt } => {
+                    if dir.is_none() && ok {
+                        picker_reads::invalidate_non_default(host);
+                    }
                     crate::connect_event(host, Event::AccountSettled { session, attempt }, tx);
                 }
                 SyncAfter::ClaudeConfirm { session, check } => {
                     let problem = crate::accounts_of(host, CLAUDE).problem;
+                    if dir.is_none() && ok && !problem {
+                        picker_reads::invalidate_non_default(host);
+                    }
                     let has_models = crate::has_models(host, CLAUDE);
                     crate::connect_event(host, Event::ClaudeConfirmed { session, check, problem, has_models }, tx);
                 }
@@ -399,7 +405,7 @@ pub(crate) fn run_effect(host: &mut dyn ConnectHost, effect: Effect, scope: Opti
             catalog::sync_catalogs_with(host, dir, SyncAfter::ClaudeConfirm { session, check });
         }
         Effect::Reveal(provider) => {
-            let keys: Vec<String> = crate::connection_models(host, &provider).into_iter().map(|m| m.key).collect();
+            let keys: Vec<String> = crate::connection_models(host, &provider).into_iter().map(|m| m.key.into_string()).collect();
             host.reveal_models(&keys);
         }
         Effect::Connected(_) => {}
@@ -433,12 +439,10 @@ pub(crate) fn activate_account(host: &mut dyn ConnectHost, provider_name: &str, 
 }
 
 fn settle_account(host: &mut dyn ConnectHost, session: u32, attempt: u32) {
-    let dir = crate::connect_dir(host)
-        .map(str::to_owned)
-        .or_else(|| {
-            let d = host.active_directory();
-            (!d.is_empty()).then_some(d)
-        });
+    let dir = match crate::connect_target_dir(host) {
+        Some(dir) => dir.map(str::to_owned),
+        None => host.agent_directory().filter(|d| !d.is_empty()),
+    };
     let after = if session == 0 {
         SyncAfter::None
     } else {
@@ -591,6 +595,9 @@ fn finish_refresh_connection(
         });
         return;
     }
+    if dir.is_none() && ok {
+        picker_reads::invalidate_non_default(host);
+    }
     let catalog = Snapshot {
         pending: tries == Some(0) && !console_loaded(host, dir.as_deref()),
         has_models: crate::has_models(host, &provider),
@@ -614,7 +621,7 @@ fn sign_in_model(host: &dyn ConnectHost, provider: &str) -> Option<crate::dialog
         .flat_map(|(_, models)| models)
         .find(|m| m.provider == provider && m.id == model_id)?;
     let variant = model.variants.iter().any(|v| v == preset_variant).then(|| preset_variant.to_owned());
-    Some(crate::dialog::ModelChoice { key: model.key, variant })
+    Some(crate::dialog::ModelChoice { key: model.key.into_string(), variant })
 }
 
 /// Whether the catalog sync that just landed (integrations, providers and models read together

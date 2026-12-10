@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use super::{Assistant, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice, NoticeKind, Outcome, Part, Retry, StepError, Tokens, ToolPayload, ToolStatus};
+use super::{Assistant, AssistantCold, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice, NoticeKind, OptTimestamp, Outcome, PackedTokens, Part, Retry, StepError, Tokens, ToolPart, ToolPayload, ToolStatus, intern_agent, intern_model, intern_tool_name};
 use crate::mention::{MentionKind, UserMention};
 use crate::prompt::PathAttachment;
 use crate::quote::PromptComment;
@@ -458,7 +458,7 @@ fn tokens(w: &mut W, t: Option<&Tokens>) {
     w.b(t.is_some());
     if let Some(t) = t {
         for v in [t.input, t.output, t.cache_read, t.cache_write, t.reasoning] {
-            w.n(v as usize);
+            w.u64(v);
         }
     }
 }
@@ -467,8 +467,7 @@ fn read_tokens(r: &mut R<'_>) -> Option<Option<Tokens>> {
     if !r.b()? {
         return Some(None);
     }
-    let mut n = || r.n().map(|v| v as u64);
-    Some(Some(Tokens { input: n()?, output: n()?, cache_read: n()?, cache_write: n()?, reasoning: n()? }))
+    Some(Some(Tokens { input: r.u64()?, output: r.u64()?, cache_read: r.u64()?, cache_write: r.u64()?, reasoning: r.u64()? }))
 }
 
 fn model(w: &mut W, m: Option<&ModelRef>) {
@@ -480,54 +479,56 @@ fn model(w: &mut W, m: Option<&ModelRef>) {
     }
 }
 
-fn read_model(r: &mut R<'_>) -> Option<Option<ModelRef>> {
+fn read_model(r: &mut R<'_>) -> Option<Option<Arc<ModelRef>>> {
     if !r.b()? {
         return Some(None);
     }
-    Some(Some(ModelRef { id: r.s()?, provider: r.s()?, variant: r.s()? }))
+    Some(Some(intern_model(ModelRef { id: r.s()?, provider: r.s()?, variant: r.s()? })))
 }
 
 fn assistant(w: &mut W, a: &Assistant) {
     w.s(&a.id);
-    w.oi(a.completed);
+    w.oi(a.completed.get());
     w.n(a.parts.len());
     for p in &a.parts {
         part(w, p);
     }
     w.f(a.cost);
-    tokens(w, a.tokens.as_ref());
-    w.os(a.error.as_deref());
-    w.b(a.failure.is_some());
-    if let Some(e) = &a.failure {
+    let full_tokens = a.tokens();
+    tokens(w, full_tokens.as_ref());
+    w.os(a.error());
+    w.b(a.failure().is_some());
+    if let Some(e) = a.failure() {
         w.s(&e.kind);
         w.s(&e.message);
         w.oi(e.status.map(i64::from));
         w.oi(e.retry_after_ms);
         w.os(e.body.as_deref());
     }
-    w.b(a.retry.is_some());
-    if let Some(t) = &a.retry {
+    w.b(a.retry().is_some());
+    if let Some(t) = a.retry() {
         w.n(t.attempt as usize);
         w.i(t.at);
         w.s(&t.message);
     }
     w.i(a.created);
-    w.oi(a.first_token);
-    w.oi(a.streamed);
-    model(w, a.model.as_ref());
+    w.oi(a.first_token.get());
+    w.oi(a.streamed.get());
+    model(w, a.model.as_deref());
     w.os(a.agent.as_deref());
-    w.n(a.changed.len());
-    for c in &a.changed {
+    let changed = a.changed();
+    w.n(changed.len());
+    for c in changed {
         w.s(c);
     }
 }
 
 fn read_assistant(r: &mut R<'_>, version: u8) -> Option<Assistant> {
     let id = r.s()?;
-    let completed = r.oi()?;
+    let completed = OptTimestamp::from_option(r.oi()?);
     let parts = (0..r.n()?).map(|_| read_part(r, version)).collect::<Option<Vec<_>>>()?;
     let cost = r.f()?;
-    let tokens = read_tokens(r)?;
+    let raw_tokens = read_tokens(r)?;
     if version == 3 {
         r.oi()?;
     }
@@ -538,7 +539,17 @@ fn read_assistant(r: &mut R<'_>, version: u8) -> Option<Assistant> {
         None
     };
     let retry = if r.b()? { Some(Retry { attempt: u32::try_from(r.n()?).ok()?, at: r.i()?, message: r.s()? }) } else { None };
-    Some(Assistant { id, completed, parts: parts.into(), text_phases: Vec::new(), cost, tokens, error, failure, retry, created: r.i()?, first_token: r.oi()?, streamed: r.oi()?, model: read_model(r)?, agent: r.os()?, changed: (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()? })
+    let (created, first_token, streamed, model, agent) = (
+        r.i()?,
+        OptTimestamp::from_option(r.oi()?),
+        OptTimestamp::from_option(r.oi()?),
+        read_model(r)?,
+        r.os()?.map(|s| intern_agent(&s)),
+    );
+    let changed = (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()?;
+    let mut cold = AssistantCold { text_phases: Vec::new(), error, failure, retry, changed, tokens_overflow: None };
+    let tokens = PackedTokens::pack_with_cold(raw_tokens, &mut cold);
+    Some(Assistant { id, completed, parts: parts.into(), cost, tokens, created, first_token, streamed, model, agent, cold: Assistant::box_cold(cold) })
 }
 
 fn part(w: &mut W, p: &Part) {
@@ -551,21 +562,22 @@ fn part(w: &mut W, p: &Part) {
             w.0.push(1);
             w.s(text);
             w.i(*started);
-            w.oi(*completed);
+            w.oi(completed.get());
         }
-        Part::Tool { id, name, status, title, files: f, payload } => {
+        Part::Tool(tool) => {
             w.0.push(2);
-            w.s(id);
-            w.s(name);
-            w.0.push(match status {
+            w.s(&tool.id);
+            w.s(&tool.name);
+            w.0.push(match tool.status {
                 ToolStatus::Pending => 0,
                 ToolStatus::Running => 1,
                 ToolStatus::Completed => 2,
                 ToolStatus::Error => 3,
             });
-            w.s(title);
-            files(w, f);
-            payload.write_preview(w);
+            // Retain derived title in v7 wire format so older preview readers decode cleanly.
+            w.s(&tool.title());
+            files(w, tool.files());
+            tool.payload.write_preview(w);
         }
     }
 }
@@ -573,20 +585,21 @@ fn part(w: &mut W, p: &Part) {
 fn read_part(r: &mut R<'_>, version: u8) -> Option<Part> {
     Some(match r.u8()? {
         0 => Part::Text { text: r.s()? },
-        1 => Part::Reasoning { text: r.s()?, started: r.i()?, completed: r.oi()? },
+        1 => Part::Reasoning { text: r.s()?, started: r.i()?, completed: OptTimestamp::from_option(r.oi()?) },
         2 => {
-            let id = r.s()?;
-            let name = r.s()?;
+            let id: Box<str> = r.str_slice()?.into();
+            let name = intern_tool_name(r.str_slice()?);
             let status = match r.u8()? {
                 0 => ToolStatus::Pending,
                 1 => ToolStatus::Running,
                 2 => ToolStatus::Completed,
                 _ => ToolStatus::Error,
             };
-            let title = r.s()?;
+            let _title = r.str_slice()?;
             if version < 6 {
                 let (files, payload) = read_legacy_tool_payload(r, &name)?;
-                return Some(Part::Tool { id, name, status, title, files, payload });
+                let files = (!files.is_empty()).then(|| files.into_boxed_slice());
+                return Some(Part::Tool(Box::new(ToolPart { id, name, payload, files, status })));
             }
             let files = read_files(r)?;
             let in_raw = r.str_slice()?;
@@ -595,8 +608,9 @@ fn read_part(r: &mut R<'_>, version: u8) -> Option<Part> {
             let meta_out = r.os()?.map(String::into_boxed_str);
             let err = r.os()?.map(String::into_boxed_str);
             let ran = r.oi()?;
-            let (_, payload) = ToolPayload::from_preview(&name, in_raw, meta_raw, content_out, meta_out, err, ran);
-            Part::Tool { id, name, status, title, files, payload }
+            let payload = ToolPayload::from_preview(&name, in_raw, meta_raw, content_out, meta_out, err, ran);
+            let files = (!files.is_empty()).then(|| files.into_boxed_slice());
+            Part::Tool(Box::new(ToolPart { id, name, payload, files, status }))
         }
         _ => return None,
     })
@@ -611,7 +625,7 @@ fn read_legacy_tool_payload(r: &mut R<'_>, name: &str) -> Option<(Vec<Attachment
     read_legacy_json(r, &mut buf, 0)?;
     let in_raw = std::str::from_utf8(&buf[..split]).ok()?;
     let meta_raw = std::str::from_utf8(&buf[split..]).ok()?;
-    let (_, payload) = ToolPayload::from_preview(name, in_raw, meta_raw, None, None, None, None);
+    let payload = ToolPayload::from_preview(name, in_raw, meta_raw, None, None, None, None);
     r.scratch = buf;
     Some((files, payload))
 }
@@ -670,7 +684,7 @@ fn notice(w: &mut W, n: &Notice) {
         NoticeKind::Model { model: m, previous } => {
             w.0.push(1);
             model(w, Some(m));
-            model(w, previous.as_ref());
+            model(w, previous.as_deref());
         }
         NoticeKind::Moved { directory, previous: None } => {
             w.0.push(2);
@@ -693,11 +707,7 @@ fn notice(w: &mut W, n: &Notice) {
             w.0.push(5);
             w.os(f.agent.as_deref());
             w.b(f.subagent);
-            w.0.push(match f.outcome {
-                Outcome::Completed => 0,
-                Outcome::Error => 1,
-                Outcome::Cancelled => 2,
-            });
+            w.0.push(outcome_byte(f.outcome));
             w.os(f.data.as_deref());
             w.b(f.required);
             w.os(f.shell.as_deref());
@@ -708,27 +718,35 @@ fn notice(w: &mut W, n: &Notice) {
             w.s(t);
         }
         NoticeKind::Idle => w.0.push(7),
-        NoticeKind::Job { id, description, script: None, required: false } => {
+        NoticeKind::Job { id, description, script: None, required: false, .. } => {
             w.0.push(8);
             w.s(id);
             w.s(description);
         }
-        NoticeKind::Job { id, description, script: Some(outcome), .. } => {
-            w.0.push(9);
+        NoticeKind::Job { id, description, script: Some(outcome), body, .. } => {
+            w.0.push(if body.is_some() { 12 } else { 9 });
             w.s(id);
             w.s(description);
-            w.0.push(match outcome {
-                Outcome::Completed => 0,
-                Outcome::Error => 1,
-                Outcome::Cancelled => 2,
-            });
+            w.0.push(outcome_byte(*outcome));
+            if let Some(body) = body {
+                let cap = body.len().min(INLINE_MAX);
+                w.s(&body[..body.floor_char_boundary(cap)]);
+            }
         }
-        NoticeKind::Job { id, description, script: None, required: true } => {
+        NoticeKind::Job { id, description, script: None, required: true, .. } => {
             w.0.push(10);
             w.s(id);
             w.s(description);
         }
     }
+}
+
+fn outcome_byte(o: Outcome) -> u8 {
+    match o { Outcome::Completed => 0, Outcome::Error => 1, Outcome::Cancelled => 2 }
+}
+
+fn byte_outcome(b: u8) -> Outcome {
+    match b { 0 => Outcome::Completed, 1 => Outcome::Error, _ => Outcome::Cancelled }
 }
 
 fn read_notice(r: &mut R<'_>) -> Option<Notice> {
@@ -743,11 +761,7 @@ fn read_notice(r: &mut R<'_>) -> Option<Notice> {
         5 => NoticeKind::Finished(Finished {
             agent: r.os()?,
             subagent: r.b()?,
-            outcome: match r.u8()? {
-                0 => Outcome::Completed,
-                1 => Outcome::Error,
-                _ => Outcome::Cancelled,
-            },
+            outcome: byte_outcome(r.u8()?),
             data: r.os()?,
             required: r.b()?,
             shell: r.os()?,
@@ -755,18 +769,13 @@ fn read_notice(r: &mut R<'_>) -> Option<Notice> {
         }),
         6 => NoticeKind::Text(r.s()?),
         7 => NoticeKind::Idle,
-        8 => NoticeKind::Job { id: r.s()?, description: r.s()?, script: None, required: false },
-        9 => {
-            let id = r.s()?;
-            let description = r.s()?;
-            let outcome = match r.u8()? {
-                0 => Outcome::Completed,
-                1 => Outcome::Error,
-                _ => Outcome::Cancelled,
-            };
-            NoticeKind::Job { id, description, script: Some(outcome), required: outcome == Outcome::Error }
+        8 => NoticeKind::Job { id: r.s()?, description: r.s()?, script: None, required: false, body: None },
+        tag @ (9 | 12) => {
+            let (id, description, outcome) = (r.s()?, r.s()?, byte_outcome(r.u8()?));
+            let body = if tag == 12 { super::notice::cap_job_body(r.str_slice()?) } else { None };
+            NoticeKind::Job { id, description, script: Some(outcome), required: outcome == Outcome::Error, body }
         }
-        10 => NoticeKind::Job { id: r.s()?, description: r.s()?, script: None, required: true },
+        10 => NoticeKind::Job { id: r.s()?, description: r.s()?, script: None, required: true, body: None },
         _ => return None,
     };
     Some(Notice { id, kind })

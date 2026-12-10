@@ -38,7 +38,7 @@ fn group_button(p: &Pal, h: f32) -> El {
         .hover(p.hover)
         .press(p.pressed)
         .hover_motion(INSTANT, INSTANT)
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             let uids = sec::state(s).selection.uids().to_vec();
             sec::create(s, &uids, tx);
         })
@@ -60,7 +60,7 @@ fn clear_button(p: &Pal) -> El {
         .hover(p.hover)
         .press(p.pressed)
         .hover_motion(INSTANT, INSTANT)
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             tx.instant();
             sec::clear_selection(s);
         })
@@ -70,11 +70,11 @@ fn clear_button(p: &Pal) -> El {
 /// The bar's raised surface: lit from above in dark, where a shadow alone is lost on the
 /// sidebar; a plain hairline in light.
 fn lift(p: &Pal, b: El) -> El {
-    let mut b = if p.dark { b.border_gradient(0.5, Color::WHITE.alpha(0.16), Color::WHITE.alpha(0.06)) } else { b.box_shadow(Pal::ring_in(p.border)) };
-    for shadow in p.floating {
-        b = b.box_shadow(shadow);
-    }
-    b
+    // Only apply `p.floating`'s drop shadows (`[0..2]`); `[2]` and `[3]` paint an outer 0.5 pt
+    // ring + top lit edge that otherwise double up against the custom inner rim above.
+    let [far, near, _, _] = p.floating;
+    let b = if p.dark { b.border_gradient(0.5, Color::WHITE.alpha(0.16), Color::WHITE.alpha(0.06)) } else { b.box_shadow(Pal::ring_in(p.border)) };
+    b.box_shadow(near).box_shadow(far)
 }
 
 /// `Compact chip` / `Inline`: the count, Group and Clear in a small pill, placed by the caller.

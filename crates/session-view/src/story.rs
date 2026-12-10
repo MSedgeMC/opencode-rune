@@ -226,7 +226,7 @@ pub fn view(s: &Host, cx: &mut Cx<Host>) -> El {
     cx.zoom(s.zoom);
     crate::scroller::set_device_scale(cx.env().scale);
     crate::themes::set_active(&s.theme);
-    let p: &Pal = pal(is_dark(cx));
+    let p: &Pal = &pal(is_dark(cx));
     let body = if s.show_composer {
         s.with_transcript(SESSION_ID, |t| crate::timeline_area(s, p, SESSION_ID, Some(t), Vec::new(), None))
             .unwrap_or_else(|| crate::timeline_area(s, p, SESSION_ID, None, Vec::new(), None))
@@ -329,7 +329,7 @@ pub fn arrive(s: &mut Host) {
     if let Some(t) = s.talk.borrow_mut().as_mut() {
         let seen = Seen::of(t);
         if let Some(Message::Assistant(a)) = t.messages.last_mut() {
-            a.completed = Some(at);
+            a.completed = opencode_kit::model::OptTimestamp::some(at);
         }
         t.messages.extend(opencode_kit::model::parse_messages(&serde_json::json!({"data": [
             {"id": "msg_m3", "type": "user", "time": {"created": at}, "text": "Nice. Does any embedder get it too?"},

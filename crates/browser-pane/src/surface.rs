@@ -477,6 +477,15 @@ impl BrowserHost {
         })
     }
 
+    /// Whether a surface other than `key` (for example a plugin `ui.embed`) currently owns
+    /// Rune keyboard focus on this host.
+    pub(crate) fn has_focused_other_surface(&self, key: &str) -> bool {
+        with_host_ime(self.ime_host_key(), |st| {
+            st.and_then(|s| s.focused.as_ref())
+                .is_some_and(|(k, tid)| k != key && !self.is_tab_replaced(*tid))
+        })
+    }
+
     /// Snapshot of IME focus, click anchor, and live CEF caret rect for hashing inside plugin
     /// surface version stamps so updates rebuild the cached `El::ime_cursor`.
     pub fn surface_ime_stamp(&self, key: &str, tab_id: u64) -> SurfaceImeStamp {
@@ -671,13 +680,41 @@ impl BrowserHost {
         }
     }
 
+    fn ime_target(&self, tab_id: u64) -> Option<u64> {
+        if let Some(popup_id) = self.popup_tab_id().filter(|_| self.popup_focused()) {
+            Some(popup_id)
+        } else if self.tab(tab_id).is_some() {
+            Some(tab_id)
+        } else {
+            None
+        }
+    }
+
+    /// Whether forwarding `ime` to `tab_id` sends or clears composition state.
+    pub fn tab_ime_needs_dispatch(&self, tab_id: u64, ime: &rune::Ime) -> bool {
+        if !self.tab_alive_for_ime(tab_id) {
+            return false;
+        }
+        let composing = || {
+            with_host_ime(self.ime_host_key(), |st| {
+                st.is_some_and(|s| s.composing.contains(&tab_id))
+            })
+        };
+        match ime {
+            rune::Ime::Commit(s) | rune::Ime::Preedit(s, ..) => !s.is_empty() || composing(),
+            rune::Ime::Disabled => composing(),
+            _ => false,
+        }
+    }
+
+    /// Whether `send_tab_ime(tab_id, ime)` has work to forward (avoids bumping `Tracked` on no-ops).
+    pub fn send_tab_ime_needs_dispatch(&self, tab_id: u64, ime: &rune::Ime) -> bool {
+        self.ime_target(tab_id).is_some_and(|target| self.tab_ime_needs_dispatch(target, ime))
+    }
+
     /// Forwards IME composition/commit to the open focused extension popup, or else to `tab_id`.
     pub fn send_tab_ime(&mut self, tab_id: u64, ime: &rune::Ime) -> bool {
-        let target = if let Some(popup_id) = self.popup_tab_id().filter(|_| self.popup_focused()) {
-            popup_id
-        } else if self.tab(tab_id).is_some() {
-            tab_id
-        } else {
+        let Some(target) = self.ime_target(tab_id) else {
             return false;
         };
         self.dispatch_tab_ime(target, ime)

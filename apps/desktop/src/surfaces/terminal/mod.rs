@@ -18,8 +18,6 @@ use crate::jobs::Apply;
 use crate::panels::{DockPlacement, SessionPane};
 use crate::{App, Source};
 
-rune_register::register!(crate::knobs::GROUP_LIST: rune_knobs::Group = [TERMINAL_GROUP]);
-
 fn to_session_pane(pane: PaneTarget) -> SessionPane {
     match pane {
         PaneTarget::Side => SessionPane::Side,
@@ -39,7 +37,7 @@ fn from_session_pane(pane: SessionPane) -> PaneTarget {
 fn write_terminal_storage_batch(
     namespace: &'static str,
     prefix: String,
-    rows: Vec<(String, Option<String>)>,
+    rows: Vec<(String, persist::BatchRow)>,
 ) {
     crate::storage::with_storage(move |s| {
         // Evicted workspaces (past the 20 kept) leave with the save that dropped them.
@@ -50,9 +48,14 @@ fn write_terminal_storage_batch(
         }
         for (key, value) in rows {
             match value {
-                Some(v) => s.state().set(namespace, &key, v),
-                None => s.state().delete(namespace, &key),
-            };
+                persist::BatchRow::Keep => {}
+                persist::BatchRow::Set(v) => {
+                    let _ = s.state().set(namespace, &key, v);
+                }
+                persist::BatchRow::Delete => {
+                    let _ = s.state().delete(namespace, &key);
+                }
+            }
         }
     });
 }
@@ -69,8 +72,44 @@ impl TerminalSurfaceHost for App {
         self.kernel.slots.get(&TERMINAL)
     }
 
+    fn terminal_untracked(&self) -> &TerminalPane {
+        self.kernel.slots.untracked(&TERMINAL)
+    }
+
     fn terminal_mut(&mut self) -> &mut TerminalPane {
         self.kernel.slots.get_mut(&TERMINAL)
+    }
+
+    fn terminal_palette(
+        &self,
+        system_dark: bool,
+        system_contrast: Option<rune::SystemContrast>,
+        increased_contrast: bool,
+    ) -> std::sync::Arc<opencode_ui::palette::Pal> {
+        let settings = rune::Tracked::untracked(&self.settings);
+        let settings_open = self
+            .kernel
+            .slots
+            .try_untracked(&crate::settings::SETTINGS_SCREEN)
+            .is_some_and(|screen| screen.is_open());
+        let theme_id = if settings_open
+            && let Some(preview) = self
+                .kernel
+                .slots
+                .try_untracked(&crate::settings::SETTINGS_PAGES)
+                .and_then(|pages| pages.theme_picker.preview_id())
+        {
+            preview
+        } else {
+            settings.theme.as_str()
+        };
+        match system_contrast {
+            Some(c) => crate::themes::set_active(crate::themes::contrast(&c)),
+            None => crate::themes::set_active(theme_id),
+        }
+        crate::themes::set_raised_contrast(increased_contrast);
+        let dark = settings.is_dark(system_contrast.map(|c| c.window), system_dark);
+        crate::palette::pal(dark)
     }
 
     fn session_directory(&self, sid: &str) -> Option<&str> {
@@ -134,7 +173,7 @@ impl TerminalSurfaceHost for App {
     }
 
     fn terminal_theme(&self, dark: bool) -> TerminalTheme {
-        theme_from_pal(crate::palette::pal(dark))
+        theme_from_pal(&crate::palette::pal(dark))
     }
 
     fn terminal_option_meta(&self) -> bool {
@@ -176,6 +215,10 @@ impl TerminalSurfaceHost for App {
 
     fn terminal_storage_writer(&self) -> Option<persist::StorageBatchWriter> {
         Some(write_terminal_storage_batch)
+    }
+
+    fn terminal_storage_reader(&self) -> Option<persist::StorageRowReader> {
+        Some(|ns, key| crate::storage::json(ns, key))
     }
 
     fn open_link(&mut self, sid: &str, href: &str, tx: &mut Tx) {
@@ -461,7 +504,7 @@ impl Feature<App> for TerminalSurfaceFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(paste::PASTE_OVERLAY_ID)
                 .with_render(crate::overlays::layer::ACTION_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     paste::dialog(s, p, cx)
                 })
                 .above(crate::session_menu::RENAME_OVERLAY_ID)
@@ -470,7 +513,7 @@ impl Feature<App> for TerminalSurfaceFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(opencode_feature_terminal_surface::osc8::OSC8_OVERLAY_ID)
                 .with_render(crate::overlays::layer::ACTION_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     opencode_feature_terminal_surface::osc8::dialog(s, p, cx)
                 })
                 .above(paste::PASTE_OVERLAY_ID)

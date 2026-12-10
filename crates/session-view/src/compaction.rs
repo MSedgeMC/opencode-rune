@@ -23,6 +23,8 @@ use crate::style::{BUBBLE, UI, readable};
 
 /// One pass of the light along the lines and of the glint on the label, in seconds.
 const CYCLE: f32 = 3.2;
+/// Nominal sample rate for the compaction beam and glint (matches Soft Radar and text shimmer).
+const COMPACTION_FPS: f32 = rune::AnimRate::DEFAULT_ICON_FPS;
 
 /// One row of a compaction in the timeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -310,7 +312,7 @@ fn quiet_view<S: TimelineHost>(s: &S, p: &Pal, c: &Compaction, run: Run) -> El {
         .transition(Transition::none());
     if expandable {
         let id = c.id.clone();
-        divider = divider.role("button").expanded(open).radius(4.0).focus_default(p).hover_group_focus().cursor(Cursor::Pointer).on_press_tx(move |s: &mut S, tx: &mut Tx| press(s, tx, &id));
+        divider = divider.role("button").expanded(open).radius(4.0).focus_default(p).hover_group_focus().cursor(Cursor::Pointer).on_press(move |s: &mut S, tx: &mut Tx| press(s, tx, &id));
     }
     let summary_gap = if open || shutting {
         (crate::timeline::rhythm::M - under - crate::timeline::rhythm::prose_top_inset(body)).max(0.0).round()
@@ -416,7 +418,10 @@ fn light<S: TimelineHost>(s: &S, p: &Pal, start: f64, end: bool) -> El {
     let peak = Color { a: p.muted.a * 0.55, ..p.muted };
     let clear = Color { a: 0.0, ..p.muted };
     let (from, to) = if end { (-SLIDE.0, -SLIDE.1) } else { SLIDE };
-    let slide = LoopSpec { delay: loop_delay(s.working_state().poll_clock(), start), ..LoopSpec::slide(f64::from(CYCLE), [from, 0.0], [to, 0.0]).easing(travel()) };
+    let slide = LoopSpec {
+        delay: loop_delay(s.working_state().poll_clock(), start),
+        ..LoopSpec::slide(f64::from(CYCLE), [from, 0.0], [to, 0.0]).easing(travel()).fps(COMPACTION_FPS)
+    };
     let beam = el()
         .key("beam")
         .pin((!end).then_some(0.0), Some(0.0), end.then_some(0.0), None)
@@ -495,7 +500,7 @@ fn loop_delay(now: f64, start: f64) -> f64 {
 
 /// An opacity cycle with `stops` that starts at `start` on the app clock.
 fn cycle(start: f64, stops: &'static [(f32, f32)]) -> Cycle {
-    Cycle { period: CYCLE, phase: (start / f64::from(CYCLE)).rem_euclid(1.0) as f32, stops, still: 0.0, fps: Cycle::DISPLAY_RATE }
+    Cycle { period: CYCLE, phase: (start / f64::from(CYCLE)).rem_euclid(1.0) as f32, stops, still: 0.0, fps: COMPACTION_FPS }
 }
 
 /// Points along `curve` from (`x0`, `y0`) to (`x1`, `y1`), the first left out.

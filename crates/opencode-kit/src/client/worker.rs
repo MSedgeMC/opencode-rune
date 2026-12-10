@@ -7,8 +7,8 @@ use std::sync::PoisonError;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
-use rune::Waker;
-use rune::machine::Effects;
+use rune_core::Waker;
+use rune_core::machine::Effects;
 
 use super::{Incoming, Request, Server, Write, encode_component, list};
 use crate::model;
@@ -58,7 +58,7 @@ pub(super) enum StreamState {
         last_error: Option<WireError>,
     },
     /// `server.connected` received at `connected_at`; forwarding events to the inbox.
-    Open { connected_at: rune::time::Instant, attempt: u32 },
+    Open { connected_at: rune_core::time::Instant, attempt: u32 },
     /// Waiting `RECONNECT_DELAY_MS` before opening the next connection.
     Waiting {
         attempt: u32,
@@ -71,10 +71,10 @@ pub(super) enum StreamState {
 pub(super) enum StreamEvent {
     /// A non-heartbeat SSE `data:` frame parsed from the stream; `connected` is true iff its
     /// `type` is `"server.connected"`.
-    Frame { connected: bool, now: rune::time::Instant },
+    Frame { connected: bool, now: rune_core::time::Instant },
     /// The connection attempt failed, timed out, returned an unexpected response, rejected
     /// handshake, or ended (EOF).
-    Failed { error: WireError, loopback: bool, now: rune::time::Instant },
+    Failed { error: WireError, loopback: bool, now: rune_core::time::Instant },
     /// The retry sleep elapsed or was interrupted early by `wake_reconnects()`.
     WaitElapsed,
     /// The inbox closed or a newer `streams::verify` epoch took over.
@@ -260,7 +260,7 @@ pub(super) fn run_stream(stream: &super::streams::Stream, epoch: u64, resumed: b
             return;
         };
         let loopback = super::http::loopback(&server.base);
-        for effect in stream_step(&mut state, StreamEvent::Failed { error: e, loopback, now: rune::time::Instant::now() }) {
+        for effect in stream_step(&mut state, StreamEvent::Failed { error: e, loopback, now: rune_core::time::Instant::now() }) {
             match effect {
                 StreamEffect::ReportDown { error, wake: _ } => {
                     // Sent and woken on every retry: `EventHub` drains `inbox` inside `wake`, so
@@ -296,7 +296,7 @@ fn wait_after_create(inbox_tx: &Sender<Incoming>, wake: &Waker, info: &crate::mo
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     if inbox_tx
         .send(Incoming::PromptGate {
-            session: info.id.clone(),
+            session: info.id.to_string(),
             directory: info.directory.clone(),
             release: tx,
         })
@@ -359,7 +359,7 @@ fn handoff_exec(
     let task_wake = wake.clone();
     #[cfg(not(target_arch = "wasm32"))]
     let (done_tx, done_rx) = channel::<()>();
-    let spawned = rune::task::spawn("opencode-write-exec", move || {
+    let spawned = rune_core::task::spawn("opencode-write-exec", move || {
         let Some(run) = task_slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         let res = run();
         deliver_exec_result(res, task_pid, &task_inbox, &task_wake);
@@ -417,6 +417,10 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
                         Write::Form { form, .. } | Write::CancelForm { form, .. } => Some(form.clone()),
                         _ => None,
                     };
+                    let secret_form = match &w {
+                        Write::SaveSecretForm { form, name, .. } => Some((form.clone(), name.clone())),
+                        _ => None,
+                    };
                     // A rename, delete, archive or restore: its answer goes back to the machine that
                     // sent it (`client.session.write`), failures included.
                     let session_write = match &w {
@@ -431,6 +435,18 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
                         Write::Permission { session, request, decision } => server.reply_permission(&session, &request, &decision),
                         Write::Form { session, form, answer, directory } => server.reply_form_in(&session, &form, answer, directory.as_deref()),
                         Write::CancelForm { session, form, directory } => server.cancel_form_in(&session, &form, directory.as_deref()),
+                        Write::SaveSecretForm { name, value, scope, project_id, session, form, directory } => {
+                            server
+                                .set_secret(&name, &value, scope, project_id.as_deref())
+                                .and_then(|_| {
+                                    server.reply_form_in(
+                                        &session,
+                                        &form,
+                                        serde_json::json!({ "status": "saved", "scope": scope.as_str() }),
+                                        directory.as_deref(),
+                                    )
+                                })
+                        }
                         Write::Interrupt(session) => server.stop(&session).map(|interrupted| {
                             if let Some(interrupted) = interrupted {
                                 inbox_tx.send(Incoming::InterruptAcknowledged { session, interrupted }).ok();
@@ -473,10 +489,10 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
                                 wait_after_create(&inbox_tx, &wake, &info);
                                 // The reply to the create came before the switches.
                                 if let Some(agent) = &prompt.agent {
-                                    info.agent.clone_from(agent);
+                                    info.agent = crate::model::intern_agent_opt(agent);
                                 }
                                 if let Some(m) = &prompt.model {
-                                    info.model = m.clone();
+                                    info.model = crate::model::intern_model_opt(m.clone());
                                 }
                                 // Promote the draft tab before posting so a long-running `/command`
                                 // never leaves the tab stuck on "Starting..." or stalls the lane.
@@ -595,6 +611,13 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
                         wake();
                         return ControlFlow::Continue(());
                     }
+                    if let Some((form, name)) = secret_form {
+                        if inbox_tx.send(Incoming::SecretFormSettled { form, name, error: result.err() }).is_err() {
+                            return ControlFlow::Break(());
+                        }
+                        wake();
+                        return ControlFlow::Continue(());
+                    }
                     if result.is_ok() && let Some(id) = &request_id {
                         inbox_tx.send(Incoming::RequestReplied(id.clone())).ok();
                     }
@@ -628,11 +651,11 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
         // `Arc::get_mut` succeeds with Acquire/Release synchronization) are pruned instead of
         // accumulating for every visited session.
         struct WriteLaneEntry {
-            queue: rune::task::Queue<(Write, std::sync::Arc<()>)>,
+            queue: rune_core::task::Queue<(Write, std::sync::Arc<()>)>,
             active: std::sync::Arc<()>,
         }
         let mut lanes: std::collections::HashMap<_, WriteLaneEntry> = std::collections::HashMap::new();
-        if let Err(e) = rune::task::serve("opencode-write", write_rx, move |w| {
+        if let Err(e) = rune_core::task::serve("opencode-write", write_rx, move |w| {
             let key = w.lane();
             if lanes.len() > 1 || (lanes.len() == 1 && !lanes.contains_key(&key)) {
                 lanes.retain(|k, entry| *k == key || std::sync::Arc::get_mut(&mut entry.active).is_none());
@@ -644,7 +667,7 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
                 let lane = lanes.entry(key.clone()).or_insert_with(|| {
                     let h = handle.clone();
                     WriteLaneEntry {
-                        queue: rune::task::queue("opencode-write-session", move |(item, active)| {
+                        queue: rune_core::task::queue("opencode-write-session", move |(item, active)| {
                             let flow = h(item);
                             drop(active);
                             flow
@@ -679,7 +702,7 @@ pub(super) fn spawn_workers(server: &Server, inbox_tx: &Sender<Incoming>, wake: 
             ok
         };
         let sessions = |server: &Server| server.get(SESSION_INDEX_PATH).map(|v| model::parse_sessions(&v));
-        if let Err(e) = rune::task::serve("opencode-fetch", req_rx, move |r| {
+        if let Err(e) = rune_core::task::serve("opencode-fetch", req_rx, move |r| {
                     let ok = match r {
                         Request::Session(id) => match server.read_message_page(&format!("/api/session/{id}/message?limit=80&order=desc"), true, false) {
                             Ok((page, _)) => send(Incoming::Messages { session: id, messages: page.messages }),

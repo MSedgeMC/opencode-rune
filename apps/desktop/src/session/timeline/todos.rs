@@ -33,7 +33,7 @@ impl TodosHost for App {
     }
 
     fn session_revert(&self, id: &str) -> Option<&str> {
-        self.session(id).and_then(|i| i.revert.as_deref())
+        self.session_untracked(id).and_then(opencode_kit::model::SessionInfo::revert)
     }
 
     fn knobs(&self) -> &Knobs {
@@ -83,8 +83,6 @@ pub fn panel(s: &App, p: &Pal, id: &str) -> Option<El> {
     opencode_feature_timeline_extras::todos::panel::<App>(s, p, id)
 }
 
-rune_register::register!(crate::knobs::GROUP_LIST: rune_knobs::Group = [GROUP]);
-
 /// Kernel feature registration for session timeline extras (`todos` and `agent_rows`).
 pub struct TimelineExtrasFeature;
 
@@ -127,7 +125,7 @@ impl Feature<App> for TimelineExtrasFeature {
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("overlay.todos")
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     if let crate::Route::Session { id, .. } = &*s.route
                         && let Some(panel) = panel(s, p, id)
                     {
@@ -184,7 +182,18 @@ impl Feature<App> for TimelineExtrasFeature {
         builder.schedule(
             crate::tick::stage::DERIVE_TIMELINE,
             "timeline_extras.agent_rows",
-            |s, _, tx| crate::agent_rows::poll(s, tx),
+            |s, _, tx| {
+                let ticked = crate::agent_rows::poll(s, tx);
+                if ticked
+                    && s.settings.timeline_tiles()
+                    && !*s.appearance_state.reduced_motion
+                    && session_view::activity::tiles::timer_of(&s.diag.knobs)
+                        == session_view::activity::tiles::SubagentTimer::Rolling
+                {
+                    tx.animated();
+                }
+                ticked
+            },
         );
     }
 }

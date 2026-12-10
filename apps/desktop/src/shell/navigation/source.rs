@@ -13,7 +13,7 @@ use super::view_model::{NavDraft, NavProject, NavServer, NavSession, Status, Vie
 use crate::tabs::pins::{self, PinItem};
 use crate::{App, Route, TabStatus};
 
-type ProjectStamp = ((u32, u64), (u32, u64), u64);
+type ProjectStamp = ((u64, u64), (u64, u64), u64);
 
 struct CachedSession {
     projects_stamp: ProjectStamp,
@@ -43,7 +43,7 @@ fn resolve_project<'a>(
     {
         return Some(p);
     }
-    let key = (info.project.clone(), info.directory.clone());
+    let key = (info.project.as_str().to_owned(), info.directory.clone());
     if let Some(&cached) = dir_cache.get(&key) {
         return cached;
     }
@@ -68,7 +68,7 @@ pub fn collect_input(s: &App) -> ViewInput {
     for rid in &s.running {
         busy_ids.insert(rid.as_str());
         busy_ids.insert(s.root_of(rid));
-        if let Some(p) = s.session(rid).and_then(|i| i.parent.as_deref()) {
+        if let Some(p) = s.session_untracked(rid).and_then(|i| i.parent.as_deref()) {
             *running_by_parent.entry(p).or_default() += 1;
         }
     }
@@ -100,7 +100,7 @@ pub fn collect_input(s: &App) -> ViewInput {
                 continue;
             }
             let target = if show_subagents
-                && s.session(session).is_some_and(|i| !crate::view::is_automation(&i.title))
+                && s.session_untracked(session).is_some_and(|i| !crate::view::is_automation(&i.title))
             {
                 session.as_str()
             } else {
@@ -155,8 +155,9 @@ pub fn collect_input(s: &App) -> ViewInput {
 
     // Chain the separately loaded archived roots (`inbox_archived()`) so New Navigation's
     // "Show archived" section stays populated with `archived=false` on `SESSION_INDEX_PATH`.
-    let archived_extra = s.inbox_archived().iter().filter(|a| s.session(&a.id).is_none());
-    let mut sessions: Vec<Rc<NavSession>> = Vec::with_capacity(s.sessions.len() + s.inbox_archived().len());
+    let raw_sessions = rune::Tracked::untracked(&s.sessions);
+    let archived_extra = s.inbox_archived().iter().filter(|a| s.session_untracked(&a.id).is_none());
+    let mut sessions: Vec<Rc<NavSession>> = Vec::with_capacity(raw_sessions.len() + s.inbox_archived().len());
     let mut tabs_by_id: HashMap<&str, _> = HashMap::with_capacity(s.tabs.len());
     for tab in s.tabs.iter() {
         if !tab.is_draft() && tab.server == here {
@@ -164,7 +165,7 @@ pub fn collect_input(s: &App) -> ViewInput {
         }
     }
 
-    for (info, in_sessions) in s.sessions.iter().map(|i| (i, true)).chain(archived_extra.map(|a| (a, false))) {
+    for (info, in_sessions) in raw_sessions.iter().map(|i| (i, true)).chain(archived_extra.map(|a| (a, false))) {
         if crate::view::is_automation(&info.title) {
             continue;
         }
@@ -186,10 +187,14 @@ pub fn collect_input(s: &App) -> ViewInput {
             Status::Working
         } else if open_here_id == Some(info.id.as_str()) && !crate::session_menu::unread::manual(s, &here, &info.id) {
             Status::Idle
-        } else if in_sessions && (info.unread() || crate::session_menu::unread::manual(s, &here, &info.id)) {
+        } else if in_sessions
+            && info.archived.is_none()
+            && info.parent.is_none()
+            && (info.unread() || crate::session_menu::unread::manual(s, &here, &info.id))
+        {
             if crate::session_menu::preferences::muted(&here, &info.id) {
                 Status::Idle
-            } else if info.outcome.as_deref() == Some("failed") {
+            } else if info.outcome_str() == Some("failed") {
                 Status::Failed
             } else {
                 Status::Unread
@@ -206,6 +211,7 @@ pub fn collect_input(s: &App) -> ViewInput {
         let hidden_at = crate::session_menu::preferences::hidden_at(&here, &info.id);
         let running_children = running_by_parent.get(info.id.as_str()).copied().unwrap_or(0);
         let branch = s.sidebar_inbox.branches.get(&here, &info.directory).map(str::to_owned);
+        let detached = branch.is_none() && s.sidebar_inbox.branches.is_detached(&here, &info.directory);
 
         if let Some(c) = cache.by_id.get_mut(info.id.as_str())
             && c.projects_stamp == projects_stamp
@@ -218,9 +224,10 @@ pub fn collect_input(s: &App) -> ViewInput {
             {
                 continue;
             }
-            if c.nav.title == info.title
-                && c.nav.parent_id == info.parent
+            if c.nav.title.as_str() == &*info.title
+                && c.nav.parent_id.as_deref() == info.parent.as_deref()
                 && c.nav.branch == branch
+                && c.nav.detached == detached
                 && c.nav.running_children == running_children
                 && c.nav.status == st
                 && c.nav.request_since == request_since
@@ -239,12 +246,13 @@ pub fn collect_input(s: &App) -> ViewInput {
                 vkey: c.nav.vkey.clone(),
                 server: here.clone(),
                 id: c.nav.id.clone(),
-                parent_id: info.parent.clone(),
-                title: info.title.clone(),
+                parent_id: info.parent.as_deref().map(str::to_owned),
+                title: info.title.to_string(),
                 directory: info.directory.clone(),
                 project_id: c.nav.project_id.clone(),
                 project_name: c.nav.project_name.clone(),
                 branch,
+                detached,
                 worktree: c.nav.worktree.clone(),
                 running_children,
                 status: st,
@@ -264,7 +272,7 @@ pub fn collect_input(s: &App) -> ViewInput {
         let project = resolve_project(s, info, by_id, &mut dir_cache);
         let project_id = project
             .map(|p| p.id.clone())
-            .or_else(|| (!info.project.is_empty() && info.project != "global").then(|| info.project.clone()));
+            .or_else(|| (!info.project.is_empty() && info.project != "global").then(|| info.project.as_str().to_owned()));
         if project_id.as_deref().is_some_and(|pid| s.is_project_closed(pid))
             && current_root_id != Some(info.id.as_str())
         {
@@ -274,8 +282,8 @@ pub fn collect_input(s: &App) -> ViewInput {
             .map(|p| p.name.clone())
             .unwrap_or_else(|| path::basename(&info.directory).to_owned());
         let worktree = project
-            .filter(|p| p.directory != info.directory)
-            .map(|_| path::basename(&info.directory).to_owned());
+            .filter(|p| !path::same(path::trim(&p.directory), path::trim(&info.directory)))
+            .map(|_| info.directory.clone());
         let key = nav_key(&here, &info.id);
         let uid = crate::tabs::session_uid(&here, &info.id);
         let vkey = format!("nav-vrow-{uid}");
@@ -284,13 +292,14 @@ pub fn collect_input(s: &App) -> ViewInput {
             uid,
             vkey,
             server: here.clone(),
-            id: info.id.clone(),
-            parent_id: info.parent.clone(),
-            title: info.title.clone(),
+            id: info.id.to_string(),
+            parent_id: info.parent.as_deref().map(str::to_owned),
+            title: info.title.to_string(),
             directory: info.directory.clone(),
             project_id,
             project_name,
             branch,
+            detached,
             worktree,
             running_children,
             status: st,
@@ -302,10 +311,10 @@ pub fn collect_input(s: &App) -> ViewInput {
             hidden_at,
         });
         cache.by_id.insert(
-            info.id.clone(),
+            info.id.to_string(),
             CachedSession {
                 projects_stamp,
-                raw_project: info.project.clone(),
+                raw_project: info.project.as_str().to_owned(),
                 raw_dir: info.directory.clone(),
                 nav: Rc::clone(&nav),
             },
@@ -356,7 +365,7 @@ pub fn collect_input(s: &App) -> ViewInput {
         match &*s.route {
             Route::Session { server, id } => {
                 let target = if show_subagents
-                    && !s.session(id).is_some_and(|i| crate::view::is_automation(&i.title))
+                    && !s.session_untracked(id).is_some_and(|i| crate::view::is_automation(&i.title))
                 {
                     id.as_str()
                 } else {
@@ -380,6 +389,7 @@ pub fn collect_input(s: &App) -> ViewInput {
         projects,
         collapsed: nav_state.collapsed.clone(),
         expanded: nav_state.expanded.clone(),
+        expanded_subagents: nav_state.expanded_subagents.clone(),
     }
 }
 

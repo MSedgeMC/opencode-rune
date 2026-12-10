@@ -92,7 +92,7 @@ fn latest_plan(messages: &[Message], from: usize) -> Option<(usize, Value)> {
         })
         .flat_map(|(i, a)| a.parts.iter().rev().map(move |p| (i, p)))
         .find_map(|(i, p)| match p {
-            Part::Tool { name, status: ToolStatus::Completed, payload, .. } if name == "todowrite" => Some((i, payload.input())),
+            Part::Tool(t) if t.status == ToolStatus::Completed && t.name == "todowrite" => Some((i, t.payload.input())),
             _ => None,
         })
 }
@@ -373,7 +373,7 @@ pub fn toggle_pill(host: &mut dyn TodosHost, id: &str, tx: &mut Tx) {
 pub fn pill<H: TodosHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<El> {
     let chip = pill_shell(host, p, id)?;
     let sid = id.to_owned();
-    Some(chip.on_press_tx(move |s: &mut H, tx: &mut Tx| toggle_pill(s, &sid, tx)))
+    Some(chip.on_press(move |s: &mut H, tx: &mut Tx| toggle_pill(s, &sid, tx)))
 }
 
 fn pill_shell(host: &dyn TodosHost, p: &Pal, id: &str) -> Option<El> {

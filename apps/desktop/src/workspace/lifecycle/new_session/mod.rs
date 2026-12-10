@@ -300,12 +300,12 @@ impl App {
             created: *self.now_ms,
             updated: *self.now_ms,
             id: id.into(),
-            directory: directory.to_owned(),
-            agent: selection.agent,
-            model: selection.model,
+            directory: opencode_kit::model::intern_directory(directory),
+            agent: opencode_kit::model::intern_agent_opt(&selection.agent),
+            model: opencode_kit::model::intern_model_opt(selection.model),
             ..Default::default()
         };
-        info.project = self.project_for_session(&info).map(|p| p.id.clone()).unwrap_or_default();
+        info.project = self.project_for_session(&info).map(|p| opencode_kit::model::intern_project(&p.id)).unwrap_or_default();
         self.sessions.insert(0, info);
         // The draft's tab becomes the session's, where it stands.
         self.promote_draft(id, directory)
@@ -322,7 +322,7 @@ impl App {
             self.queue.starts.cancelled.remove(id);
             self.queue.starts.starts.insert(id.to_owned(), Start::Creating { directory, draft, created: false, held, reconcile: Reconcile::Idle, due });
         }
-        self.open_now(id, tx);
+        self.open_with(id, crate::session::meta::open::OpenCommit::KeepMotion, tx);
     }
 
     /// Send on the new-session page, live: the session shows and its start runs its phases,
@@ -349,7 +349,7 @@ impl App {
             let due = *self.clock + SESSION_SECS;
             self.queue.starts.cancelled.remove(id);
             self.queue.starts.starts.insert(id.to_owned(), Start::Creating { directory, draft, created: false, held: Some(held), reconcile: Reconcile::Idle, due });
-            self.open_now(id, tx);
+            self.open_with(id, crate::session::meta::open::OpenCommit::KeepMotion, tx);
             return true;
         }
         // Its row first: a start that has to wait keeps its words in the outbox from now on.
@@ -362,10 +362,10 @@ impl App {
         }
         let draft = self.prepare_start(id, &directory);
         let now = *self.clock;
-        // Register in `queue.starts` before `open_now` so `open_now`'s pending-start guard skips
+        // Register in `queue.starts` before `open_with` so its pending-start guard skips
         // server reads while the worktree or MCP setup is still running.
         let effects = self.queue.starts.step(id, Event::Begin { place, draft, held, toggling, now });
-        self.open_now(id, tx);
+        self.open_with(id, crate::session::meta::open::OpenCommit::KeepMotion, tx);
         self.start_effects(id, effects, tx);
         true
     }
@@ -520,7 +520,7 @@ impl App {
         if !self.queue.starts.take_cancelled(&info.id) {
             return false;
         }
-        let id = info.id.clone();
+        let id = info.id.to_string();
         if self.session(&id).is_none() {
             self.sessions.insert(0, info);
         }
@@ -589,8 +589,7 @@ impl App {
 
     fn set_start_directory(&mut self, id: &str, directory: &str) {
         if let Some(info) = self.sessions.iter_mut().find(|s| s.id == id) {
-            info.directory.clear();
-            info.directory.push_str(directory);
+            info.directory = opencode_kit::model::intern_directory(directory);
         }
         let server = crate::servers::runtime::active(self).clone();
         let mut updated = false;

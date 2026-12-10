@@ -121,7 +121,7 @@ impl<'a> Sections<'a> {
 /// When the session's current run started (`workingSince`): none while the run it holds ended
 /// (`time.idle` after `time.busy`) or the server never recorded one.
 pub fn working_since(s: &SessionInfo) -> Option<i64> {
-    let busy = s.busy?;
+    let busy = s.busy.get()?;
     if s.idle.is_some_and(|idle| idle > busy) {
         return None;
     }
@@ -137,8 +137,7 @@ impl App {
             Vec::new()
         } else {
             let mut resolver = super::snap::ProjectResolver::new(self);
-            let mut l: Vec<_> = self
-                .sessions
+            let mut l: Vec<_> = rune::Tracked::untracked(&self.sessions)
                 .iter()
                 .filter(|s| s.parent.is_none())
                 .map(|s| self.inbox_entry_with(here, s, resolver.resolve(self, s)))
@@ -146,7 +145,7 @@ impl App {
             l.extend(
                 self.inbox_archived()
                     .iter()
-                    .filter(|a| self.session(&a.id).is_none())
+                    .filter(|a| self.session_untracked(&a.id).is_none())
                     .map(|a| self.inbox_entry_with(here, a, resolver.resolve(self, a))),
             );
             l
@@ -162,14 +161,15 @@ impl App {
         list
     }
 
-    /// The row `shown` names as it stands now (`inbox_order`): one lookup, not the whole list.
-    pub fn inbox_entry_of<'a>(&'a self, shown: &crate::inbox_order::Shown) -> Option<Entry<'a>> {
+    /// The row of root session `id` on `server` as it stands now (a row of `inbox_order`): one
+    /// lookup, not the whole list.
+    pub fn inbox_entry_of<'a>(&'a self, server: &ServerKey, id: &str) -> Option<Entry<'a>> {
         let here = crate::servers::runtime::active(self);
-        if shown.server == *here {
-            return self.session(&shown.id).or_else(|| self.inbox_archived().iter().find(|a| a.id == shown.id)).map(|s| self.inbox_entry(here, s));
+        if server == here {
+            return self.session_untracked(id).or_else(|| self.inbox_archived().iter().find(|a| a.id == id)).map(|s| self.inbox_entry(here, s));
         }
-        let (server, rows) = self.sidebar_inbox.servers.iter().find(|(key, _)| *key == shown.server)?;
-        let r = rows.iter().find(|r| r.session.id == shown.id)?;
+        let (server, rows) = self.sidebar_inbox.servers.iter().find(|(key, _)| key == server)?;
+        let r = rows.iter().find(|r| r.session.id == id)?;
         Some(Entry { server, session: &r.session, active_ms: r.session.updated, status: r.status, since: r.since, project: r.project.as_ref(), worktree: r.worktree, branch: r.branch.as_deref() })
     }
 
@@ -206,7 +206,7 @@ impl App {
             InboxStatus::Working
         } else if !session.unread() && !crate::session_menu::unread::manual(self, crate::servers::runtime::active(self), root) {
             InboxStatus::Ready
-        } else if session.outcome.as_deref() == Some("failed") {
+        } else if session.outcome_str() == Some("failed") {
             InboxStatus::Failed
         } else {
             InboxStatus::Done
@@ -300,15 +300,19 @@ impl App {
     pub fn inbox_target(&self, key: &str) -> (ServerKey, String) {
         let here = crate::servers::runtime::active(self);
         if let Some(info) = self.sessions.iter().chain(self.inbox_archived()).find(|s| crate::tabs::session_uid(here, &s.id) == key) {
-            return (here.clone(), info.id.clone());
+            return (here.clone(), info.id.to_string());
         }
-        let found = self.sidebar_inbox.servers.iter().find_map(|(server, rows)| rows.iter().find(|r| crate::tabs::session_uid(server, &r.session.id) == key).map(|r| (server.clone(), r.session.id.clone())));
+        let found = self.sidebar_inbox.servers.iter().find_map(|(server, rows)| rows.iter().find(|r| crate::tabs::session_uid(server, &r.session.id) == key).map(|r| (server.clone(), r.session.id.to_string())));
         found.unwrap_or_else(|| (here.clone(), key.to_owned()))
     }
 
     /// An inbox row opens its session on its server; outside the Inbox layout it also adds a tab
     /// (`packages/app/src/shell/titlebar/inbox-model.ts:407-409`, `opencode#66496`).
     pub fn open_inbox_session(&mut self, key: &str, tx: &mut Tx) {
+        self.open_inbox_session_mode(key, crate::session::meta::open::OpenMode::Immediate, tx);
+    }
+
+    pub(crate) fn open_inbox_session_mode(&mut self, key: &str, mode: crate::session::meta::open::OpenMode, tx: &mut Tx) {
         let (server, id) = self.inbox_target(key);
         let (title, dir) = self.sidebar_inbox.servers.iter().find(|(k, _)| *k == server).and_then(|(_, rows)| rows.iter().find(|r| r.session.id == id)).map(|r| (r.session.title.clone(), r.session.directory.clone())).unwrap_or_default();
         crate::servers::runtime::switch(self, &server);
@@ -317,7 +321,7 @@ impl App {
             self.tabs.push(crate::tabs::Tab::session(id.clone(), title, dir).on(server));
             self.save_tabs();
         }
-        self.open(&id, tx);
+        self.open_mode(&id, mode, tx);
         self.record_inbox_shown();
     }
 
@@ -777,11 +781,11 @@ fn scene(s: &mut App) {
     s.requests.insert(("ses_fx0003aaaaaaaaaaaaaaaaaa".into(), "que_fx0001".into()));
     for (id, busy) in [("ses_fx0006aaaaaaaaaaaaaaaaaa", 95_000), ("ses_fx0018aaaaaaaaaaaaaaaaaa", 12_000)] {
         if let Some(info) = s.sessions.iter_mut().find(|i| i.id == id) {
-            info.busy = Some(now - busy);
+            info.busy = opencode_kit::model::OptTimestamp::some(now - busy);
         }
     }
     if let Some(info) = s.sessions.iter_mut().find(|i| i.id == "ses_fx0007aaaaaaaaaaaaaaaaaa") {
-        info.outcome = Some("failed".into());
+        info.set_outcome(Some("failed"));
     }
 }
 

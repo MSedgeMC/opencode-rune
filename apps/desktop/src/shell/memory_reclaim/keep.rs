@@ -85,7 +85,7 @@ impl<'a> ServerKeep<'a> {
         let mut seen_raw_dirs: HashSet<&str> = HashSet::new();
         for sess in self.sessions {
             if !self.is_session_kept(sess) { continue; }
-            if !kept_ids.contains(sess.id.as_str()) { kept_ids.insert(sess.id.clone()); }
+            if !kept_ids.contains(sess.id.as_str()) { kept_ids.insert(sess.id.to_string()); }
             if let Some(dirs) = keep_dirs.as_deref_mut() && seen_raw_dirs.insert(sess.directory.as_str()) {
                 let d = crate::review::dir_key(&sess.directory);
                 if !d.is_empty() { dirs.insert(d); }
@@ -168,9 +168,12 @@ fn with_live_user_messages<R>(s: &App, f: impl FnOnce(&HashSet<&str>) -> R) -> R
 /// mentions, comments, inbox payloads) to IDs still held across transcripts, pages, peers, and
 /// active inboxes (`App::on_rest` and `on_tab_closed`).
 pub(super) fn retain_global_user_messages(s: &App) {
-    with_live_user_messages(s, |messages| {
-        opencode_kit::model::retain_user_messages(&|id| messages.contains(id));
+    let evicted = with_live_user_messages(s, |messages| {
+        opencode_kit::model::retain_user_messages_detached(&|id| messages.contains(id))
     });
+    if !evicted.is_empty() {
+        opencode_ui::drop_off_ui(evicted);
+    }
 }
 
 /// Two-sweep grace retention for `USER_FILES` during active 30 s sweeps (single-window only):
@@ -180,9 +183,13 @@ fn retain_global_user_files_grace(s: &App) -> bool {
     if !opencode_kit::model::has_user_files() {
         return false;
     }
-    with_live_user_messages(s, |messages| {
-        opencode_kit::model::retain_user_files_grace(&|id| messages.contains(id))
-    })
+    let (has_graced, evicted) = with_live_user_messages(s, |messages| {
+        opencode_kit::model::retain_user_files_grace_detached(&|id| messages.contains(id))
+    });
+    if !evicted.is_empty() {
+        opencode_ui::drop_off_ui(evicted);
+    }
+    has_graced
 }
 
 /// Pushes FNV-1a fingerprints of every transcript key on `srv` not present in `gone` in O(N + M).

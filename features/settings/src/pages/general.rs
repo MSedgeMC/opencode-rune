@@ -257,11 +257,11 @@ fn interface_rows<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> Vec<
         return super::sidebar_nav::rows(s, p);
     }
     if !st.navigation_prototype() {
-        let control = crate::interface_mode::control(s, p);
+        let control = crate::mode_card::interface_control(s, p);
         let row = setting_at(p, "settings-tab-layout", t!("settings.general.row.interfaceMode.title"), t!("settings.general.row.interfaceMode.description"), control, false);
         return vec![("settings-tab-layout", row)];
     }
-    let control = crate::navigation_mode::control(s, p);
+    let control = crate::mode_card::navigation_control(s, p);
     let mut rows = vec![(
         "settings-navigation",
         setting_at(p, "settings-navigation", t!("settings.general.row.navigation.title"), t!("settings.general.row.navigation.description"), control, false),
@@ -328,7 +328,7 @@ fn help_feedback_link<H: SettingsHost + 'static>(p: &Pal) -> El {
         .radius(4.0)
         .focus_default(p)
         .hover_group_focus()
-        .on_press_tx(|s: &mut H, tx: &mut Tx| crate::open_external(s, URL, tx))
+        .on_press(|s: &mut H, tx: &mut Tx| crate::open_external(s, URL, tx))
         .child(
             col()
                 .key("help-label")
@@ -373,7 +373,7 @@ fn placement<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
                 .radius(4.0)
                 .fill(if on { p.bg_base } else { Color::TRANSPARENT })
                 .hover(if on { p.bg_base } else { p.hover })
-                .on_press_tx(move |s: &mut H, tx: &mut Tx| set_terminal_placement(s, pl, tx))
+                .on_press(move |s: &mut H, tx: &mut Tx| set_terminal_placement(s, pl, tx))
                 .child(text(label).font(UI).color(if on { p.text } else { p.muted })),
         );
     }

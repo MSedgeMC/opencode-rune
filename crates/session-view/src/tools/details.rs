@@ -354,7 +354,7 @@ fn build_header<S: TimelineHost>(p: &Pal, sp: &SheetPal, d: &Details, close: imp
                 .key("close").role("button").label_static(opencode_i18n::t!("ui.common.close"))
                 .help(opencode_i18n::t!("ui.common.close")).size(20.0, 20.0).center().radius(4.0)
                 .focus_default(p).hover_group_focus().hover(p.hover).press(p.pressed).hover_motion(INSTANT, INSTANT)
-                .on_press_tx(move |s: &mut S, _: &mut Tx| {
+                .on_press(move |s: &mut S, _: &mut Tx| {
                     close(s);
                 })
                 .child(icon(&rune_theme_opencode::icons::CLOSE, 16.0).color(p.icon_muted).group_color(p.icon)),
@@ -397,7 +397,6 @@ fn zone<S: TimelineHost>(s: &S, p: &Pal, sp: &SheetPal, spec: ZoneSpec<'_>, cont
 
     let copy_key = format!("copy-execute-{}-{}", spec.id, spec.part);
     let done = crate::copied::is_copied(s, &copy_key);
-    let tip = if done { opencode_i18n::t!("ui.message.copied") } else { spec.copy_label };
 
     let rail_underlay = el()
         .key("rail-bg").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(spec.gutter_w).fill(rail_bg).inert()
@@ -442,19 +441,11 @@ fn zone<S: TimelineHost>(s: &S, p: &Pal, sp: &SheetPal, spec: ZoneSpec<'_>, cont
         .bar(Bar::Styled(native_bar(p)))
         .build::<S>(p, viewport, scroll_body);
 
-    let copied = spec.copy_text.to_owned();
-    let button = row()
-        .key("copy").role("button").label(tip).help(tip).help_above().help_open(done)
-        .size(24.0, 24.0).center().radius(6.0)
-        .focus_default(p).hover_group_focus().hover(p.hover).press(p.pressed).hover_motion(INSTANT, INSTANT)
-        .on_press_tx({
-            let copy_key = copy_key.clone();
-            move |s: &mut S, tx: &mut Tx| {
-                tx.copy(copied.clone());
-                crate::copied::mark_copied(s, copy_key.clone(), tx);
-            }
-        })
-        .child(crate::copied::glyph(s, &copy_key, 14.0, if done { p.success } else { p.icon_muted }));
+    let glyph = crate::copied::glyph(s, &copy_key, 14.0, if done { p.success } else { p.icon_muted });
+    let button = crate::copied::icon_button::<S>(
+        p, "copy", copy_key, done, spec.copy_label, true, glyph, spec.copy_text.to_owned(),
+    )
+    .hover_group_focus();
 
     let backdrop = el()
         .key("copy-bg").pin(Some(-28.0), Some(-6.0), Some(bg_right), Some(-6.0))
@@ -581,7 +572,7 @@ fn build_lines<S: TimelineHost>(
     let theme = syntax(p);
     let paint = lang.map(|(l, limit)| {
         let prefix = &raw[..raw.floor_char_boundary(limit.min(raw.len()))];
-        (Side(rune_kit::syntax::highlight(Some(l), prefix)), limit)
+        (Side(rune_kit::syntax::Highlighter::builtin().highlight(Some(l), prefix)), limit)
     });
 
     let (vrows, max_cols) = expand_visual_rows(raw, layout.lead_glyph);
@@ -625,7 +616,7 @@ fn oversized_banner<S: TimelineHost>(p: &Pal, session: &str, call_id: &str, byte
             row()
                 .key("save-raw").role("button").focusable(true).focus_default(p).label_static(save)
                 .px(8.0).min_h(22.0).center().radius(5.0).fill(p.layer2).hover(p.hover)
-                .on_press_tx(move |s: &mut S, tx| s.save_tool_output(&session, &call_id, tx))
+                .on_press(move |s: &mut S, tx: &mut Tx| s.save_tool_output(&session, &call_id, tx))
                 .child(text(save).font(UI_MED).color(p.text)),
         )
 }
@@ -666,7 +657,7 @@ fn build_oversized_preview(p: &Pal, first: &str, last: &str, layout: LineLayout)
 /// Pretty-prints compact JSON results from Code Mode `execute` output while preserving any
 /// trailing `Warnings:` / `Logs:` section (`packages/util/src/execute-output.ts`), returning
 /// the byte length of the JSON prefix when valid JSON was formatted.
-fn format_execute_output(output: &str) -> (String, Option<usize>) {
+pub(super) fn format_execute_output(output: &str) -> (String, Option<usize>) {
     let split_at = output.find("\n\nWarnings:\n").into_iter().chain(output.find("\n\nLogs:\n")).min();
     let (result, rest) = match split_at {
         Some(at) => (&output[..at], Some(output[at..].trim())),
@@ -685,63 +676,7 @@ fn format_execute_output(output: &str) -> (String, Option<usize>) {
     (text, json_len)
 }
 
-fn is_viewable_execute(part: &Part) -> Option<&str> {
-    match part {
-        Part::Tool { id, name, status, payload, .. }
-            if name == "execute" && *status != ToolStatus::Pending && payload.summary().input.has_code =>
-        {
-            Some(id.as_str())
-        }
-        _ => None,
-    }
-}
-
-/// Whether parent `execute` call `id` has finished streaming non-empty code (`canViewExecuteCode`,
-/// `packages/session-ui/src/timeline-next/tools/script.tsx:52-56`, `opencode#67515`).
-/// Indexed once per `(source_id, session, transcript_version)` so groups with dozens of flattened
-/// Code Mode calls pay `O(1)` per lookup instead of `O(calls × messages)`.
-pub(super) fn can_view_code<S: TimelineHost>(s: &S, session: &str, id: &str) -> bool {
-    type Entry = ((u64, String), u64, std::collections::HashSet<String>);
-    const KEPT: usize = 4;
-    thread_local! {
-        static VIEWABLE: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    let source = s.transcript_source_id();
-    let Some(ver) = s.transcript_version(session).filter(|_| source != 0) else {
-        return s.with_transcript(session, |t| assistant_parts(t).any(|p| is_viewable_execute(p) == Some(id))).unwrap_or(false);
-    };
-    if let Some(hit) = VIEWABLE.with_borrow_mut(|cache| {
-        let pos = cache.iter().position(|((src, sid), _, _)| *src == source && sid == session)?;
-        if cache[pos].1 == ver {
-            let hit = cache[pos].2.contains(id);
-            if pos + 1 < cache.len() {
-                let entry = cache.remove(pos);
-                cache.push(entry);
-            }
-            return Some(hit);
-        }
-        cache.remove(pos);
-        None
-    }) {
-        return hit;
-    }
-    let Some(ids) = s.with_transcript(session, |t| {
-        assistant_parts(t).filter_map(is_viewable_execute).map(str::to_owned).collect::<std::collections::HashSet<_>>()
-    }) else {
-        return false;
-    };
-    let hit = ids.contains(id);
-    VIEWABLE.with_borrow_mut(|cache| {
-        cache.retain(|((src, sid), _, _)| !(*src == source && sid == session));
-        if cache.len() >= KEPT {
-            cache.remove(0);
-        }
-        cache.push(((source, session.to_owned()), ver, ids));
-    });
-    hit
-}
-
-fn assistant_parts(t: &opencode_kit::model::Transcript) -> impl Iterator<Item = &Part> {
+pub(super) fn assistant_parts(t: &opencode_kit::model::Transcript) -> impl Iterator<Item = &Part> {
     t.messages
         .iter()
         .filter_map(|m| match m {
@@ -753,15 +688,16 @@ fn assistant_parts(t: &opencode_kit::model::Transcript) -> impl Iterator<Item = 
 }
 
 fn has_call(t: &opencode_kit::model::Transcript, id: &str) -> bool {
-    assistant_parts(t).any(|part| matches!(part, Part::Tool { id: i, .. } if i == id))
+    assistant_parts(t).any(|part| matches!(part, Part::Tool(tool) if &*tool.id == id))
 }
 
 /// Call `id` of the transcript, as the dialog shows it.
 fn find(t: &opencode_kit::model::Transcript, id: &str) -> Option<Details> {
     let norm = |s: &str| s.replace("\r\n", "\n").replace('\r', "\n");
     assistant_parts(t).find_map(|part| match part {
-        Part::Tool { id: i, name, status, payload, .. } if i == id => {
-            let c = Call::from_payload(id, name, status, payload);
+        Part::Tool(tool) if &*tool.id == id => {
+            let (status, payload) = (&tool.status, &tool.payload);
+            let c = Call::from_payload(id, &tool.name, status, payload);
             let error = super::execute::error(&c).map(|e| norm(&e));
             let output = if *status != ToolStatus::Completed || error.is_some() {
                 String::new()

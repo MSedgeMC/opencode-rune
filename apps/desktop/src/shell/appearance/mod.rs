@@ -10,6 +10,7 @@ pub mod language;
 pub mod text_rendering;
 
 use std::cell::Cell;
+use std::sync::{Mutex, PoisonError};
 
 use rune::Tx;
 
@@ -58,6 +59,29 @@ pub const FACE_WEIGHTS: &[rune::text::FaceWeights] = &[
     rune::text::FaceWeights { family: "CommitMono", weight: 700.0, range: (600.0, 900.0) },
 ];
 
+/// Maximum distinct custom font-family lists interned for `AppSpec::families` over a process's
+/// life; beyond this cap, new custom names fall back to the default family list.
+const MAX_INTERNED_FAMILIES: usize = 32;
+
+/// Returns a `'static` slice for `family` without leaking on every new window: built-in presets
+/// borrow directly from `builtins`, and custom family lists are deduplicated in a bounded cache.
+fn intern_family(family: String, builtins: &[opencode_feature_settings::types::Font]) -> &'static str {
+    static CACHE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    if let Some(found) = builtins.iter().find(|f| f.family == family.as_str()) {
+        return found.family;
+    }
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = cache.iter().copied().find(|&s| s == family.as_str()) {
+        return existing;
+    }
+    if cache.len() >= MAX_INTERNED_FAMILIES {
+        return builtins[0].family;
+    }
+    let interned: &'static str = Box::leak(family.into_boxed_str());
+    cache.push(interned);
+    interned
+}
+
 /// The families a window opens with: the saved settings (a fixture run's are the defaults),
 /// with `--ui-font` and `--code-font` applied as `apply_args` applies them.
 pub fn launch_families() -> (&'static str, &'static str) {
@@ -65,8 +89,7 @@ pub fn launch_families() -> (&'static str, &'static str) {
     let mut settings = if crate::arg("--fixture").is_some() { Default::default() } else { crate::settings::load() };
     apply_font_args(&mut settings);
     let (sans, mono) = families(&settings);
-    // Once per launch: the window's spec keeps them for the app's life.
-    (Box::leak(sans.into_boxed_str()), Box::leak(mono.into_boxed_str()))
+    (intern_family(sans, &UI_FONTS), intern_family(mono, &CODE_FONTS))
 }
 
 /// The native window color scheme a window opens with: saved settings (or the default `System`
@@ -142,9 +165,8 @@ impl App {
         rune::spell::set_languages(&self.settings.spellcheck_languages);
     }
 
-    /// The terminal's font: choice `i`, or `name`, an installed family, before the default.
-    pub fn set_terminal_font(&mut self, i: usize, name: &str, tx: &mut Tx) {
-        tx.instant();
+    /// Applies the terminal's font: choice `i`, or `name`, an installed family, before the default.
+    pub fn apply_terminal_font(&mut self, i: usize, name: &str) {
         let name = name.to_owned();
         crate::terminal::set_custom_font(&name);
         self.change_settings(|s| {
@@ -152,6 +174,12 @@ impl App {
             s.terminal_font_name = name;
         });
         self.diag.knobs.set(&crate::terminal::TERM_FONT, i as f32);
+    }
+
+    /// The terminal's font: choice `i`, or `name`, an installed family, before the default.
+    pub fn set_terminal_font(&mut self, i: usize, name: &str, tx: &mut Tx) {
+        tx.instant();
+        self.apply_terminal_font(i, name);
     }
 
     /// Switches the UI font in this frame: every window lays its text out again in it.

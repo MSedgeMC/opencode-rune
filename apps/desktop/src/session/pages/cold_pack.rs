@@ -227,11 +227,11 @@ impl App {
             > 0
     }
 
-    /// Unpacks cold chunks for `id` if a staged/committed revert `boundary` falls at or before
-    /// the oldest hot message in `Transcript::messages`.
+    /// Unpacks cold chunks for `id` if a staged/committed revert `boundary` is not in the hot
+    /// tail of `Transcript::messages` (IDs do not sort in transcript order, `opencode#68219`).
     pub(crate) fn unpack_cold_for_revert(&mut self, id: &str, boundary: &str) -> bool {
         let needs = Tracked::untracked(&self.transcripts).get(id).is_some_and(|t| {
-            t.has_cold() && t.messages.first().is_none_or(|f| boundary <= f.id())
+            t.has_cold() && !t.messages.iter().any(|m| m.id() == boundary)
         });
         needs && self.unpack_all_cold(id)
     }
@@ -403,7 +403,7 @@ impl App {
                     self.pages.histories.get(server, sid),
                     Some(History::Expanding { .. } | History::Filling { .. } | History::Loading { .. })
                 )
-                || sessions.iter().any(|s| s.id == *sid && s.revert.is_some())
+                || sessions.iter().any(|s| s.id == *sid && s.has_revert())
                 || self.composer_ext.attach.echoes.iter().any(|(s, _, _)| s == sid)
                 || rewind.is_some_and(|r| r.busy(sid) || r.taking_back(sid))
                 || forking == Some(sid.as_str())
@@ -509,10 +509,10 @@ fn unfinished_todo_keep_tail(messages: &[Message], base_keep_tail: usize) -> Opt
         .rev()
         .find_map(|(i, m)| match m {
             Message::Assistant(a) => a.parts.iter().rev().find_map(|p| match p {
-                Part::Tool { name, status: ToolStatus::Completed, payload, .. }
-                    if name == "todowrite" =>
+                Part::Tool(t)
+                    if t.status == ToolStatus::Completed && t.name == "todowrite" =>
                 {
-                    Some((i, payload))
+                    Some((i, &t.payload))
                 }
                 _ => None,
             }),
@@ -537,11 +537,11 @@ fn has_unsettled_work(messages: &[Message]) -> bool {
         Message::Note { step, .. } => step
             .parts
             .iter()
-            .any(|p| matches!(p, Part::Tool { status: ToolStatus::Pending | ToolStatus::Running, .. })),
+            .any(|p| matches!(p, Part::Tool(t) if matches!(t.status, ToolStatus::Pending | ToolStatus::Running))),
         Message::Assistant(a) => {
-            (a.completed.is_none() && a.error.is_none())
+            (a.completed.is_none() && !a.has_error())
                 || a.parts.iter().any(|p| {
-                    matches!(p, Part::Tool { status: ToolStatus::Pending | ToolStatus::Running, .. })
+                    matches!(p, Part::Tool(t) if matches!(t.status, ToolStatus::Pending | ToolStatus::Running))
                 })
         }
         Message::User { .. } | Message::Notice(_) => false,

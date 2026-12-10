@@ -120,7 +120,7 @@ pub fn scrim<S: 'static>(k: &Knobs, key: impl Into<String>, close: impl Fn(&mut 
         .w_full()
         .h_full()
         .focusable(false)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             if closes {
                 tx.color_motion(rune::Spring::NONE);
             } else {
@@ -141,7 +141,7 @@ pub fn scrim_with<S: 'static>(
         .w_full()
         .h_full()
         .focusable(false)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             motion::closing(knobs(s), tx);
             close(s, tx);
         })
@@ -187,13 +187,13 @@ pub fn search_row(p: &Pal, key: &str, field: El, trailing: Vec<El>) -> El {
 pub fn search_button<S: 'static>(p: &Pal, key: &str, glyph: &'static rune::Icon, label: &str, press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
     row().key(key.to_owned()).role("button").label(label.to_owned()).help(label.to_owned())
         .size(24.0, 24.0).center().radius(6.0).hover(p.hover).press(p.pressed)
-        .on_press_tx(press)
+        .on_press(press)
         .child(icon(glyph, SLOT).color(p.icon_muted))
 }
 
-/// A full-width hairline.
+/// A full-width single-device-pixel hairline.
 pub fn divider(p: &Pal, key: &str) -> El {
-    el().key(key.to_owned()).h(0.5).w_full().fill(p.border_muted)
+    rune::hairline(p.border_muted).key(key.to_owned()).w_full()
 }
 
 /// A small label after a row's name (Desktop's `Badge`: "Free", "Latest").
@@ -303,7 +303,7 @@ pub(crate) fn option_hover_tx<S: 'static>(p: &Pal, look: Look, o: Opt, hover: im
                 }
                 hover(s, inside, tx);
             })
-            .on_press_tx(pick)
+            .on_press(pick)
     };
     let ink = if o.danger { p.danger } else { p.text };
     let font = if o.medium { UI_MED } else { UI };
@@ -316,14 +316,13 @@ pub(crate) fn option_hover_tx<S: 'static>(p: &Pal, look: Look, o: Opt, hover: im
         let split = row()
             .key("label")
             .dir(rune::Direction::Ltr)
-            .h_full()
             .shrink()
             .min_w(0.0)
-            .clip_soft(0.0)
+            .clip_x()
             .center_y()
             .child(text(head.to_owned()).key("head").font(font).color(ink).shrink().min_w(0.0).truncate())
             .child(text(tail.to_owned()).key("tail").font(font).color(ink));
-        row().key("words").grow(1.0).shrink().min_w(0.0).h_full().gap(look.gap).center_y().child(split).children(o.after)
+        row().key("words").grow(1.0).shrink().min_w(0.0).gap(look.gap).center_y().child(split).children(o.after)
     } else {
         let label = match o.mark.filter(|r| r.end <= o.label.len() && o.label.is_char_boundary(r.start) && o.label.is_char_boundary(r.end)) {
             Some(r) => rich(o.label, vec![Span::new(r.start, r.end).color(p.accent)]),
@@ -363,6 +362,7 @@ pub struct List {
     /// Above the first row or header: the look's inset, or none under the model dialog's
     /// search, whose first header starts right under the hairline.
     top: f32,
+    scroll_watch: Option<std::rc::Rc<dyn Fn(rune::ScrollPos)>>,
 }
 
 /// What [`List::stuck_headers`] paints with.
@@ -374,7 +374,22 @@ struct Stuck {
 
 impl List {
     pub fn new(key: &str, look: Look) -> List {
-        List { look, key: key.to_owned(), rows: Vec::new(), h: 2.0 * look.inset, lit: None, under: None, stuck: None, top: look.inset }
+        List {
+            look,
+            key: key.to_owned(),
+            rows: Vec::new(),
+            h: 2.0 * look.inset,
+            lit: None,
+            under: None,
+            stuck: None,
+            top: look.inset,
+            scroll_watch: None,
+        }
+    }
+
+    /// Observes scroll-offset changes on the list's scroll viewport.
+    pub fn on_scroll_offset(&mut self, f: impl Fn(rune::ScrollPos) + 'static) {
+        self.scroll_watch = Some(std::rc::Rc::new(f));
     }
 
     fn push(&mut self, e: El, h: f32) {
@@ -474,7 +489,10 @@ impl List {
         } else {
             rune::ScrollFade::strength(8.0)
         };
-        let viewport = col().w_full().h(self.h.min(max_h)).shrink().min_h(0.0).scroll_fade(fade);
+        let mut viewport = col().w_full().h(self.h.min(max_h)).shrink().min_h(0.0).scroll_fade(fade);
+        if let Some(watch) = self.scroll_watch {
+            viewport = viewport.chain_scroll_offset(move |at| watch(at));
+        }
         match self.stuck {
             // The arrow keys keep the lit row clear of the stuck header (`scroll-padding-top: 36px`).
             // The model list's thumb (its own style), else no bar as the menus' lists here have none.

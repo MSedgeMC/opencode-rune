@@ -142,14 +142,14 @@ pub(super) fn find_slots(app: &App, name: &str) -> Vec<SlotHit> {
     found
 }
 
-fn render_ordered(
+fn render_ordered_pairs(
     app: &App,
     p: &Pal,
     found: Vec<SlotHit>,
     surface_key: impl Fn(&str) -> String,
     props_hash: u64,
     build_props: impl Fn() -> Data,
-) -> Vec<El> {
+) -> Vec<(i64, El)> {
     let mut all = found
         .into_iter()
         .filter_map(|(i, order, id, f)| {
@@ -161,7 +161,21 @@ fn render_ordered(
     if all.len() > 1 {
         all.sort_by_key(|(order, _)| *order);
     }
-    all.into_iter().map(|(_, built)| built).collect()
+    all
+}
+
+fn render_ordered(
+    app: &App,
+    p: &Pal,
+    found: Vec<SlotHit>,
+    surface_key: impl Fn(&str) -> String,
+    props_hash: u64,
+    build_props: impl Fn() -> Data,
+) -> Vec<El> {
+    render_ordered_pairs(app, p, found, surface_key, props_hash, build_props)
+        .into_iter()
+        .map(|(_, built)| built)
+        .collect()
 }
 
 pub(super) fn opt_str(v: Option<&str>) -> Data {
@@ -194,15 +208,23 @@ pub(super) fn active_context(app: &App) -> (&str, Option<Cow<'_, str>>) {
 }
 
 /// What plugins put in session shell slot `name` (e.g. `session.header`): `active` for the
-/// routed session, `compact` in a narrow header. In `order`.
-pub fn slot_with(app: &App, p: &Pal, name: &str, session: &str, active: bool, compact: bool) -> Vec<El> {
+/// routed session, `compact` in a narrow header. Returns each rendered slot paired with its
+/// declared `order` so native host triggers can interleave cleanly around third-party slots.
+pub fn slot_with_orders(
+    app: &App,
+    p: &Pal,
+    name: &str,
+    session: &str,
+    active: bool,
+    compact: bool,
+) -> Vec<(i64, El)> {
     let found = find_slots(app, name);
     if found.is_empty() {
         return Vec::new();
     }
     let directory = app.session(session).map_or("", |s| s.directory.as_str());
     let ph = hash_of(&(session, directory, active, compact, true));
-    render_ordered(app, p, found, |id| format!("slot:{name}:{id}:{session}"), ph, || {
+    render_ordered_pairs(app, p, found, |id| format!("slot:{name}:{id}:{session}"), ph, || {
         map([
             ("sessionId", Data::String(session.to_owned())),
             ("directory", Data::String(directory.to_owned())),
@@ -365,6 +387,21 @@ fn view_stamp(app: &App, half: &Half, script: &Script, extra: u64, deps: &[cx::D
     hash_of(&(half.surface_version(Some(script)), epoch(), extra, stamp_surface_deps(app, plugins, deps)))
 }
 
+/// Whether `entry` in `pill_answers` is still fresh for `pl`'s adopted VM on `directory`,
+/// matching [`cached_composer_pill`]'s exact cache key.
+pub(crate) fn composer_pill_fresh(
+    app: &App,
+    pl: &Plugin,
+    directory: &str,
+    entry: &CachedView<opencode_plugin_spec::ComposerPillView>,
+) -> bool {
+    let Some(script) = pl.adopted_script() else {
+        return false;
+    };
+    entry.vm == script.vm_id()
+        && entry.version == view_stamp(app, &pl.half, script, hash_of(&directory), &entry.deps)
+}
+
 /// Titlebar items: each plugin's dependency-memoized `show()` answer as a
 /// [`titlebar_pill`](super::titlebar_pill), in the titlebar or, `vertical`, the sidebar's footer.
 fn titlebar_pills(app: &App, p: &Pal, vertical: bool) -> Vec<El> {
@@ -402,7 +439,9 @@ fn titlebar_pills(app: &App, p: &Pal, vertical: bool) -> Vec<El> {
         }
         if !pl.running() {
             drop(c);
-            dormant::want(app, &pl.manifest.id);
+            if pl.manifest.id != "updater" || crate::updater::pending_version_untracked(app).is_some() {
+                dormant::want(app, &pl.manifest.id);
+            }
             continue;
         }
         let Some(script) = pl.adopted_script() else { continue };
@@ -440,7 +479,7 @@ fn titlebar_pills(app: &App, p: &Pal, vertical: bool) -> Vec<El> {
             let icon = view
                 .icon
                 .as_deref()
-                .map_or(&super::titlebar_pill::DOWNLOAD, |name| crate::plugin_host::icons::resolve(&pl.manifest.id, name));
+                .map_or_else(|| (&super::titlebar_pill::DOWNLOAD).into(), |name| crate::plugin_host::icons::resolve(&pl.manifest.id, name));
             let pressed = view.pressed == Some(true);
             let popover_backed = open_pill == Some(key) || reads_popover || plugins.titlebar_popovers.contains(key);
             let popover_open = open_pill == Some(key) || (popover_backed && pressed);
@@ -563,7 +602,12 @@ pub fn pill_views(app: &App, p: &Pal, session: &str) -> Vec<El> {
         // (`first_screen`), so the pill comes as soon as its plugin can answer.
         if !pl.running() {
             drop(c);
-            dormant::want_now(app, &pl.manifest.id);
+            if pl.tier != crate::plugin_host::Tier::Bundled
+                || pl.manifest.id != "goal"
+                || dormant::goal_needs_wake(app, session)
+            {
+                dormant::want_now(app, &pl.manifest.id);
+            }
             continue;
         }
         let Some(script) = pl.adopted_script() else { continue };
@@ -604,7 +648,7 @@ pub fn pill_views(app: &App, p: &Pal, session: &str) -> Vec<El> {
                 }
                 let sid = session.to_owned();
                 pill.child(text(view.label).font(crate::view::UI).color(p.text).truncate().max_w(260.0).shrink().min_w(0.0))
-                    .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
                         tx.instant();
                         let dir = s.session(&sid).map_or("", |info| info.directory.as_str()).to_owned();
                         let props = map([("sessionId", Data::String(sid.clone())), ("directory", Data::String(dir))]);

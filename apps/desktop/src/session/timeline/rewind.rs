@@ -30,7 +30,7 @@ impl RewindHost for App {
             self.unpack_cold_for_revert(session, boundary);
         }
         if let Some(info) = self.sessions.iter_mut().find(|i| i.id == session) {
-            info.revert = revert;
+            info.set_revert(revert);
         }
     }
 
@@ -285,10 +285,14 @@ impl App {
     }
 
     pub(crate) fn commit_staged_revert(&mut self, session: &str) -> bool {
-        if let Some(boundary) = self.session(session).and_then(|i| i.revert.clone()) {
+        if let Some(boundary) = self.session(session).and_then(|i| i.revert().map(str::to_owned)) {
             self.unpack_cold_for_revert(session, &boundary);
         }
-        commit_staged_revert(self, session)
+        let committed = commit_staged_revert(self, session);
+        if committed {
+            self.pages.invalidate_cursors(session);
+        }
+        committed
     }
 
     pub fn toggle_message_menu(&mut self, session: &str, message_id: &str, tx: &mut Tx) {

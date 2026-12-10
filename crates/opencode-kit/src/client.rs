@@ -9,10 +9,10 @@
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
-use rune::time::Instant;
+use rune_core::time::Instant;
 
 #[cfg(target_arch = "wasm32")]
-use rune::Waker;
+use rune_core::Waker;
 use serde_json::Value;
 
 use crate::model::{self, Delivery, Pending, SessionInfo};
@@ -42,6 +42,7 @@ pub use preview::{PreviewAbort, PreviewHttpHead};
 #[cfg(not(target_arch = "wasm32"))]
 mod reach;
 pub mod rewrite;
+mod secrets;
 mod sse;
 #[cfg(not(target_arch = "wasm32"))]
 mod streams;
@@ -277,12 +278,7 @@ impl Server {
 
     /// The server shares this machine's filesystem, so a local path means the same file there.
     pub fn is_local(&self) -> bool {
-        if self.remote_files {
-            return false;
-        }
-        let host = self.base.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
-        let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
-        matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+        !self.remote_files && crate::servers::loopback_origin(&self.base).is_some()
     }
 
     pub fn get(&self, path: &str) -> Result<Value, WireError> {
@@ -301,7 +297,7 @@ impl Server {
         let mut wait = Duration::from_millis(250);
         for _ in 0..5 {
             match f() {
-                Err(e) if e.status() == Some(503) => rune::task::sleep(wait),
+                Err(e) if e.status() == Some(503) => rune_core::task::sleep(wait),
                 done => return done,
             }
             wait *= 2;
@@ -310,18 +306,13 @@ impl Server {
     }
 
     fn get_with(&self, path: &str, capabilities: Option<&str>) -> Result<Value, WireError> {
-        self.get_timed(path, capabilities).map(|(v, _)| v)
+        self.get_json(path, capabilities, Duration::from_secs(15)).map(|(v, _)| v)
     }
 
-    /// `get_text`, waiting out a server that answers 503 while it starts, as [`Self::get_ready`]
-    /// does: off the app's thread only.
+    /// `GET path`'s unparsed JSON (its keys in the server's order), waiting out a server that
+    /// answers 503 while it starts, as [`Self::get_ready`] does: off the app's thread only.
     pub fn get_text_ready(&self, path: &str) -> Result<String, WireError> {
         self.ready(|| self.json_text(path))
-    }
-
-    /// `GET path`'s JSON as the server wrote it, unparsed (its keys in the server's order).
-    pub fn get_text(&self, path: &str) -> Result<String, WireError> {
-        self.json_text(path)
     }
 
     fn json_text(&self, path: &str) -> Result<String, WireError> {
@@ -329,15 +320,6 @@ impl Server {
         // Checked as JSON for whom it came from; handed back as the text it was.
         let text = String::from_utf8_lossy(&answer.body).into_owned();
         answer.json("GET", path).map(|_| text)
-    }
-
-    /// `read`, with when its response started, its body size and when parsing started.
-    pub fn read_timed(&self, path: &str) -> Result<(Value, ReadTiming), WireError> {
-        self.get_timed(path, self.media_refs.then_some(MEDIA_CAPABILITY))
-    }
-
-    fn get_timed(&self, path: &str, capabilities: Option<&str>) -> Result<(Value, ReadTiming), WireError> {
-        self.get_json(path, capabilities, Duration::from_secs(15))
     }
 
     /// A GET of OpenCode's JSON within `timeout`.
@@ -376,7 +358,7 @@ impl Server {
     /// answer that proves OpenCode took it: OpenCode's JSON (`http::Answer::json`) of the shape
     /// `expect` names. Anything else is an error, so the prompt's outbox row stays.
     pub(crate) fn write_bytes(&self, path: &str, body: Vec<u8>, expect: Expect) -> Result<Value, WireError> {
-        rune::marks::mark("net.sending");
+        rune_core::marks::mark("net.sending");
         // `POST /api/session/:id/command` runs until completion (`packages/app/src/composer/submit.ts`);
         // only prompt admission carries a cap.
         let timeout = matches!(expect, Expect::Prompt(_)).then(|| admission_timeout(body.len()));
@@ -419,12 +401,12 @@ impl Server {
     /// What [`Server::send`] posts, made before anything is sent: a command's body, or the
     /// prompt's with the files its comments mention (reads only, no change on the server).
     pub fn prepare(&self, session: &str, prompt: &Prompt) -> Prepared {
-        rune::marks::mark("net.prompt");
+        rune_core::marks::mark("net.prompt");
         let request = match prompt.command {
             Some(_) => Prepared::Command(prompt.command_body().to_string().into_bytes()),
             None => Prepared::Prompt(self.with_mentions(None, session, prompt).body_bytes()),
         };
-        rune::marks::mark("net.body");
+        rune_core::marks::mark("net.body");
         request
     }
 
@@ -440,7 +422,7 @@ impl Server {
             Prepared::Command(body) => self.write_bytes(&format!("/api/session/{session}/command"), body, Expect::Command).map(|_| None),
             Prepared::Prompt(body) => {
                 let v = self.write_bytes(&format!("/api/session/{session}/prompt"), body, Expect::Prompt(prompt.id.as_deref()))?;
-                rune::marks::mark("net.answered");
+                rune_core::marks::mark("net.answered");
                 Ok(v["data"]["id"].as_str().map(str::to_owned))
             }
         }
@@ -483,28 +465,12 @@ impl Server {
         self.write("POST", &path, Some(serde_json::json!({ "decision": decision }))).map(|_| ())
     }
 
-    /// `answer` maps each field key to a string, number, bool or list of strings.
-    pub fn reply_form(&self, session: &str, form: &str, answer: Value) -> Result<(), WireError> {
-        let path = format!("/api/session/{session}/form/{form}/reply");
-        self.write("POST", &path, Some(serde_json::json!({ "answer": answer }))).map(|_| ())
-    }
-
-    pub fn cancel_form(&self, session: &str, form: &str) -> Result<(), WireError> {
-        self.write("DELETE", &format!("/api/session/{session}/form/{form}"), None).map(|_| ())
-    }
-
     /// Stops the session's current run.
     pub fn interrupt(&self, session: &str) -> Result<(), WireError> {
         self.write("POST", &format!("/api/session/{session}/interrupt"), None).map(|_| ())
     }
 
-    /// Like `interrupt`, preserving whether a run was interrupted. `false` means idle or
-    /// already stopping; `None` is an older server that doesn't return an acknowledgement.
-    pub fn interrupt_ack(&self, session: &str) -> Result<Option<bool>, WireError> {
-        self.write("POST", &format!("/api/session/{session}/interrupt"), None).map(|v| v["interrupted"].as_bool())
-    }
-
-    /// Stop, as Desktop's composer asks it (`session/composer/adapter.ts:56-60`): `interrupt_ack`
+    /// Stop, as Desktop's composer asks it (`session/composer/adapter.ts:56-60`): `interrupt`
     /// with `resume=true`, so the server goes on with the steers already waiting (and manual
     /// compactions and moves) while queued prompts stay parked.
     pub fn stop(&self, session: &str) -> Result<Option<bool>, WireError> {

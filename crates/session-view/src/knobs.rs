@@ -4,14 +4,50 @@ use rune::{Curve, Easing, Spring};
 use rune_knobs::{Group, Knob, Knobs};
 
 
+/// The subagent capsule's fill: 1 is Desktop's (the composer's surface), 0 a bare hairline.
+pub const CAPSULE_FILL: Knob = Knob::new("Capsule fill", 0.0, 1.0, 1.0).about("How solid the subagent capsule fill is");
 /// Its corner radius in points: 12 is Desktop's; 14 makes a full pill.
 pub const CAPSULE_RADIUS: Knob = Knob::new("Capsule radius", 0.0, 14.0, 8.0).step(1.0).about("Corner radius of the subagent capsule");
+/// Its hairline: 1 is Desktop's raised ring (the composer's), 0 the faint muted border.
+pub const CAPSULE_RING: Knob = Knob::new("Capsule ring", 0.0, 1.0, 1.0).about("Strength of the subagent capsule hairline");
+
+/// Visual surface and placement style for "Jump to latest" (`0`..=`8`), defaulting to today's look.
+pub const JUMP_STYLE: Knob = Knob::choice(
+    "Jump style",
+    &[
+        "Today",
+        "Subagents pill",
+        "Opaque circle",
+        "Soft dome",
+        "Slim squircle",
+        "Wide capsule",
+        "Latest pill",
+        "Composer tab",
+        "Frosted circle",
+    ],
+    0,
+)
+.label("Style")
+.about("Surface and shape of Jump to latest")
+.hints(&[
+    "Semi-transparent 32×28 squircle, matching today's default",
+    "28 pt composer-matched pill with muted arrow and Latest",
+    "32×32 solid floating disc with crisp down arrow",
+    "30×30 top-lit monochrome dome with subtle glaze",
+    "28×28 solid continuous squircle with soft arrow",
+    "44×26 low horizontal capsule over the composer",
+    "28 pt rounded pill with Latest and live stream dot",
+    "48×20 tab docked on the composer's top trailing rim",
+    "32×32 backdrop-blur glass circle (opt-in GPU blur)",
+]);
 
 /// Where "Jump to latest" sits: centred above the composer as on Desktop (`virtualizer.tsx:1128`,
-/// the default), or at the composer's right end.
+/// the default), or at the composer's trailing end. Key stays `"Jump to latest"` so saved overrides
+/// persist seamlessly.
 pub const JUMP_PLACE: Knob = Knob::choice("Jump to latest", &["Right", "Centre"], 1)
+    .label("Position")
     .about("Where Jump to latest sits over composer")
-    .hints(&["At the composer's right end", "Centred above the composer"]);
+    .hints(&["At the composer's trailing end", "Centred above the composer"]);
 /// How far above the composer, and above the pills over it, the timeline fades out into the
 /// composer's top edge (p248).
 pub const COMPOSER_FADE: Knob = Knob::new("Composer fade", 0.0, 48.0, 16.0).step(1.0).about("Timeline fade reach above composer and pills");
@@ -39,6 +75,57 @@ pub const TILE_STYLE: Knob = Knob::choice("Tile style", &["Whisper outline", "Bo
     .about("Frame style for 22 pt timeline icon tiles")
     .hints(&["Quiet whisper surface fill without a ring", "Hairline 1 pt border ring without a fill"]);
 
+/// Monochrome running indicator for 22 pt timeline icon tiles.
+pub const TILE_RUNNING: Knob = Knob::choice(
+    "Tile running",
+    &["Corner spinner", "Sheen sweep", "Border breath", "Soft dot", "Micro grid", "Calm"],
+    0,
+)
+.about("How running timeline icon tiles show activity")
+.hints(&[
+    "Spinning monochrome arc on the bottom-right corner",
+    "Soft light sweep across the tile face",
+    "Hairline 1 pt outline breathes in brightness",
+    "Quiet 5 pt corner dot gently breathes",
+    "Tiny 2x2 corner grid steps one dot",
+    "No tile badge; elapsed timer carries liveness",
+]);
+
+/// How running subagent elapsed times update in the trailing metadata column.
+pub const SUBAGENT_TIMER: Knob = Knob::choice(
+    "Subagent timer",
+    &["Snap", "Rolling", "Coarse", "Hidden"],
+    0,
+)
+.about("How running subagent elapsed times update")
+.hints(&[
+    "Jump directly on every whole second",
+    "Roll only changing digits with tabular odometer",
+    "Update every 10 s under a minute",
+    "Hide while running; show on hover",
+]);
+
+/// How settled and updated subagent tile lifecycle states read (monochrome; amber/red stay semantic).
+pub const TILE_STATUS: Knob = Knob::choice(
+    "Tile status",
+    &["Today", "Right label", "Inline verb", "Check pip"],
+    0,
+)
+.about("How settled subagent tile states read")
+.hints(&[
+    "Bare tile and title without extra words",
+    "Muted state label in the right column",
+    "Muted verb before the row title",
+    "Monochrome corner check or update pip",
+]);
+
+pub const TILES: Group = Group::new(
+    "Tiles",
+    "timeline",
+    &[TILE_STYLE, TILE_RUNNING, SUBAGENT_TIMER, TILE_STATUS],
+)
+.under("Timeline");
+
 /// Desktop's Sources experiment (`sources/experiment.ts`, Knobs › Experiments › Sources): a
 /// "N sources" chip under a reply that searched the web, opening the turn's searches in a tab.
 pub const SOURCES_ENABLED: Knob = Knob::choice("Sources", &["Off", "On"], 0).about("Pages a turn searched and read")
@@ -49,9 +136,17 @@ pub const SOURCES_ICONS: Knob = Knob::choice("Site icons", &["Letters", "Site ic
     .hints(&["Show initials without contacting the site", "Fetch the icon from the site"]);
 pub const EXPERIMENTS: Group = Group::new("Experiments", "sources-chip", &[SOURCES_ENABLED, SOURCES_ICONS]);
 
+/// Render Markdown syntax in user message bubbles while leaving plain human prompts unchanged.
+pub const USER_MARKDOWN: Knob = Knob::choice("User message Markdown", &["Off", "On"], 1)
+    .about("Render Markdown in user message bubbles")
+    .hints(&[
+        "Plain text user bubbles as typed",
+        "Render Markdown syntax in user bubbles",
+    ]);
+
 pub const TIMELINE: &[Knob] = &[
-    GLOW_LENGTH, GLOW_RISE, GLOW_DECAY, GLOW_TAIL, GLOW_FADE, ROW_GROWTH,
-    ACTIONS_TAIL, JUMP_IN, JUMP_OUT, JUMP_RISE, IMAGE_FLIGHT, TILE_STYLE,
+    USER_MARKDOWN, GLOW_LENGTH, GLOW_RISE, GLOW_DECAY, GLOW_TAIL, GLOW_FADE, ROW_GROWTH,
+    ACTIONS_TAIL, IMAGE_FLIGHT,
 ];
 
 pub const TIMELINE_GROUP: Group = Group::new("Timeline", "timeline", TIMELINE);
@@ -70,6 +165,14 @@ pub const TABLE_SURFACE: Knob = Knob::choice(
     "Pure tonal bezel with zero strokes",
     "Floating horizontal rules with no card",
 ]);
+
+/// How a squeezed Markdown table's columns share its width.
+pub const TABLE_COLUMNS: Knob = Knob::choice("Columns", &["Proportional", "Widest first"], 0)
+    .about("How wide columns share table width")
+    .hints(&[
+        "Share space proportionally so long text breathes",
+        "Shrink the widest column first, keeping short headers flat",
+    ]);
 
 /// Horizontal breakout width for top-level reply Markdown tables.
 pub const TABLE_WIDTH: Knob = Knob::choice(
@@ -104,19 +207,25 @@ pub const TABLE_FADE: Knob = Knob::choice("Edge fade", &["16 pt", "36 pt", "56 p
 pub const TABLES: Group = Group::new(
     "Tables",
     "timeline",
-    &[TABLE_SURFACE, TABLE_WIDTH, TABLE_HUG, TABLE_FADE],
+    &[TABLE_SURFACE, TABLE_COLUMNS, TABLE_WIDTH, TABLE_HUG, TABLE_FADE],
 )
 .under("Timeline");
 
-/// Pushes the 4 `Tables` knobs into [`opencode_ui::readability`] for this frame's Markdown builds
+/// Pushes the 5 `Tables` knobs into [`opencode_ui::readability`] for this frame's Markdown builds
 /// and row memo stamps.
 pub fn sync_tables(k: &Knobs) {
-    use opencode_ui::readability::{TableFade, TableLook, TableWidth, sync_table_knobs};
+    use opencode_ui::readability::{
+        TableColumns, TableFade, TableLook, TableWidth, sync_table_knobs,
+    };
     let look = match k.get(&TABLE_SURFACE).round() as usize {
         0 => TableLook::Flat,
         2 => TableLook::TonalTray,
         3 => TableLook::Hairline,
         _ => TableLook::ConsoleV2,
+    };
+    let columns = match k.get(&TABLE_COLUMNS).round() as usize {
+        1 => TableColumns::WidestFirst,
+        _ => TableColumns::Proportional,
     };
     let width = match k.get(&TABLE_WIDTH).round() as usize {
         1 => TableWidth::BleedRight,
@@ -129,7 +238,8 @@ pub fn sync_tables(k: &Knobs) {
         1 => TableFade::Pt36,
         _ => TableFade::Pt56,
     };
-    sync_table_knobs(look, width, hug, fade);
+    sync_table_knobs(look, width, hug, fade, columns);
+    opencode_ui::readability::set_user_markdown(k.get(&USER_MARKDOWN) > 0.5);
 }
 
 /// Composer chrome (`rune-chrome-live`): the model button's provider icon, path, caret and Go
@@ -177,9 +287,9 @@ pub const USAGE_SPACING: Knob = Knob::choice("Ring and cost", &["Dot", "Airy", "
         "12 pt of breathing room (X3)",
         "The cost in a faint pill (X4)",
     ]);
-/// How the down chevron after the composer's model and agent picker labels shows.
+/// How the down chevron after the composer's agent, model and effort picker labels shows.
 pub const CARET: Knob = Knob::choice("Caret", &["Always", "On hover", "Never"], 0)
-    .about("Down chevron on model and agent pickers")
+    .about("Down chevron on composer pickers")
     .hints(&[
         "Always shown after the label, as today",
         "Hidden at rest; appears on hover without shifting",
@@ -300,6 +410,20 @@ pub fn growth(k: &Knobs) -> Spring {
 
 pub fn actions_tail(k: &Knobs) -> Spring {
     Spring::new(k.get(&ACTIONS_TAIL), 0.0)
+}
+
+/// Bit-exact stamp of all knobs read by `jump::over_scroll` for `timeline-area` memo invalidation.
+pub fn jump_knobs_stamp(k: &Knobs) -> [u32; 8] {
+    [
+        k.get(&JUMP_STYLE).to_bits(),
+        k.get(&JUMP_PLACE).to_bits(),
+        k.get(&JUMP_IN).to_bits(),
+        k.get(&JUMP_OUT).to_bits(),
+        k.get(&JUMP_RISE).to_bits(),
+        k.get(&CAPSULE_RADIUS).to_bits(),
+        k.get(&CAPSULE_FILL).to_bits(),
+        k.get(&CAPSULE_RING).to_bits(),
+    ]
 }
 
 /// Jump to latest's fade and rise: a quick ease out as it shows, a quicker ease in as it hides.

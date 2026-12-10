@@ -314,6 +314,31 @@ impl App {
         Self::new_window(if harness_writes() { windows::first_saved() } else { windows::Window::unsaved() })
     }
 
+    /// Initializes an unsaved built-in fixture world on the live `streaming` scene for the
+    /// opt-in zero-backend browser playground (`opencode-web --features playground`).
+    #[cfg(all(target_arch = "wasm32", feature = "web-preview"))]
+    pub(crate) fn new_preview() -> App {
+        rune::marks::mark("state.load");
+        let mut app = Self::empty();
+        *app.window = windows::Window::unsaved();
+        app.load_fixture(FIXTURE);
+        crate::stories::scenes::streaming_scene(&mut app);
+        appearance::apply_args(&mut app);
+        if let Some(layout) = arg("--tab-layout") {
+            app.settings.tab_layout = layout_state::TabLayout::parse(Some(&layout));
+            *app.layout = layout_state::Shell::at_rest(app.settings.effective_tab_layout());
+        }
+        app.apply_appearance();
+        knobs::pull_settings(&mut app);
+        if let Some(name) = arg("--preset") {
+            knobs::apply_preset(&mut app, &name);
+        }
+        knobs::mark_synced(&app);
+        session_view::scroller::set_device_scale(windows::view_scale(&app));
+        rune::marks::mark("state.restored");
+        app
+    }
+
     /// `new`, for window `window`: its own tabs and page.
     pub(crate) fn new_window(window: windows::Window) -> App {
         rune::marks::mark("state.load");
@@ -327,6 +352,7 @@ impl App {
             *app.layout = layout_state::Shell::at_rest(app.settings.effective_tab_layout());
         }
         app.apply_appearance();
+        knobs::pull_settings(&mut app);
         if let Some(name) = arg("--preset") {
             knobs::apply_preset(&mut app, &name);
         }
@@ -445,6 +471,7 @@ impl App {
         }
         *self.kernel.slots.get_mut(&prompt_history::PROMPTS) = prompt_history::PromptHistory::load(attended());
         self.composer_ext.pickers.prefs = model_prefs::load();
+        self.composer_ext.pickers.presets_store = model_prefs::load_presets();
         crate::pickers::saved::restore(self);
         if !is_settings {
             telemetry::startup("launch.restore_ui", || self.restore_ui(&doc, &server.base));
@@ -570,27 +597,35 @@ impl App {
         crate::shell::memory_reclaim::rest_all(s, tx)
     }
 
+    /// `App::on_active_trim`: bounded periodic sweep on Rune's 30 s sustained active drawing
+    /// schedule (`RestEffect::TrimUnused`, zero idle wakeups). Returns `false` (no redraw).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn active_trim(s: &mut App, tx: &mut rune::Tx) -> bool {
+        crate::shell::memory_reclaim::active_trim(s, tx)
+    }
+
     /// `id` and its loaded parents, up to 32 steps.
     pub(crate) fn ancestors<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a str> {
-        std::iter::successors(Some(id), |cur| self.session(cur)?.parent.as_deref()).take(33)
+        std::iter::successors(Some(id), |cur| self.session_untracked(cur)?.parent.as_deref()).take(33)
     }
 
     /// The first session in `id`'s parent chain (itself included) that isn't loaded, so a
     /// running subagent can be traced to its tab.
     pub(crate) fn missing_ancestor(&self, id: &str) -> Option<String> {
-        self.ancestors(id).take(32).last().filter(|cur| self.session(cur).is_none()).map(str::to_owned)
+        self.ancestors(id).take(32).last().filter(|cur| self.session_untracked(cur).is_none()).map(str::to_owned)
     }
 
     pub fn session(&self, id: &str) -> Option<&SessionInfo> {
-        if self.sessions.len() >= session_catalog::THRESHOLD {
-            return self
-                .kernel
-                .slots
-                .untracked(&session_catalog::CATALOG)
-                .lookup_index(&self.sessions, id)
-                .map(|i| &self.sessions[i]);
+        let _ = &*self.sessions;
+        self.session_untracked(id)
+    }
+
+    pub fn session_untracked(&self, id: &str) -> Option<&SessionInfo> {
+        let sessions = Tracked::untracked(&self.sessions);
+        if sessions.len() >= session_catalog::THRESHOLD {
+            return self.kernel.slots.untracked(&session_catalog::CATALOG).lookup_index_untracked(&self.sessions, id).map(|i| &sessions[i]);
         }
-        self.sessions.iter().find(|s| s.id == id)
+        sessions.iter().find(|s| s.id == id)
     }
 
     pub fn project(&self, id: &str) -> Option<&Project> {
@@ -623,7 +658,7 @@ impl App {
                     matches!(
                         self.last_settled_message(t),
                         Some(opencode_kit::model::Message::Assistant(a))
-                            if (a.completed.is_none() && a.error.is_none()) || a.retry.is_some()
+                            if (a.completed.is_none() && !a.has_error()) || a.retry().is_some()
                     )
                 });
         }
@@ -644,7 +679,7 @@ impl App {
     /// completed nor errored.
     pub(crate) fn transcript_unsettled(&self, t: &Transcript) -> bool {
         matches!(self.last_settled_message(t), Some(opencode_kit::model::Message::User { .. }))
-            || matches!(self.last_settled_message(t), Some(opencode_kit::model::Message::Assistant(a)) if a.completed.is_none() && a.error.is_none())
+            || matches!(self.last_settled_message(t), Some(opencode_kit::model::Message::Assistant(a)) if a.completed.is_none() && !a.has_error())
     }
 
     /// Whether session `id` itself is busy: running on the server, waiting on queued/steered

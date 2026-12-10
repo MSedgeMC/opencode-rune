@@ -3,7 +3,7 @@
 //! over one tab store, so a tab is the same element in either place and flies between them
 //! when the layout changes (`El::matched`, `shell-tab-{id}`).
 
-use rune_kit::shell::{TabBreak, TabItem, TabItemStatus, TabOrientation, TabSlot, TabStrip, TearOutSpec};
+use rune_kit::shell::{TabBreak, TabDensity, TabItem, TabItemStatus, TabOrientation, TabSlot, TabStrip, TearOutSpec};
 
 use super::*;
 use crate::session_menu::{Spot, Target};
@@ -12,6 +12,20 @@ use crate::session_menu::{Spot, Target};
 pub(crate) const MATCHED: &str = "shell-tab";
 /// The active session's tab or Inbox card, the same element in every layout.
 pub(crate) const ACTIVE: &str = "shell-active";
+
+/// The routed session's shared-element id (`El::matched`): its tab and its Inbox card fly as one
+/// element across a layout switch. A card on the Working shelf has its own, so a prompt that moves
+/// the card between the list and the shelf doesn't fly it across the sidebar: it leaves one and
+/// enters the other in place, on [`place_change`]. The tab takes its card's.
+pub(crate) fn active_flight(id: &str, on_shelf: bool) -> String {
+    if on_shelf { format!("{ACTIVE}-shelf-{id}") } else { format!("{ACTIVE}-{id}") }
+}
+
+/// How an Inbox card enters and leaves the list or the Working shelf (`view::inbox`): it shrinks
+/// out of one and grows into the other, each where it stands, as its row closes and opens.
+pub(crate) fn place_change() -> rune::Transition {
+    rune::Transition::scale(0.9)
+}
 
 /// A draft tab's pencil, drawn inline in `DraftTabItem` (not the catalog's `edit`).
 pub(crate) static DRAFT_PENCIL: Icon = Icon {
@@ -109,13 +123,29 @@ fn strip(s: &App, p: &Pal, key: &str, orientation: TabOrientation, viewport: Opt
     let order: Vec<usize> = indices.to_vec();
     let bare = sections.bare;
     let labels = sections.labels;
+    let sel_on = vertical && super::sidebar::selection::enabled(s);
+    let sel_mod = vertical && super::sidebar::selection::mod_held(s);
+    let sel_active = vertical && super::sidebar::selection::is_active(s);
     let mut strip = TabStrip::new(key, orientation)
         .words(tab_words())
         .lazy_tabs(slots, move |index| {
             let label = vertical
                 .then(|| labels.get(index).and_then(Option::as_deref).filter(|l| !l.is_empty()).map(str::to_owned))
                 .flatten();
-            item(s, p, built_tabs[index], built_uids[index].clone(), index, nav_ids.clone(), hide_avatars || bare.get(index).copied().unwrap_or(false), label, shortcuts[index], show_hints)
+            item(
+                s,
+                p,
+                built_tabs[index],
+                built_uids[index].clone(),
+                index,
+                nav_ids.clone(),
+                hide_avatars || bare.get(index).copied().unwrap_or(false),
+                label,
+                shortcuts[index],
+                show_hints,
+                sel_on,
+                sel_mod,
+            )
         })
         .active(current.as_deref())
         .viewport_width(viewport)
@@ -127,15 +157,20 @@ fn strip(s: &App, p: &Pal, key: &str, orientation: TabOrientation, viewport: Opt
         .matched_prefix(Some(MATCHED))
         .label(if vertical { opencode_i18n::t!("settings.general.row.interfaceMode.side") } else { opencode_i18n::t!("titlebar.tabs") })
         .breaks(sections.breaks)
-        .drag_state(&s.gestures.tab_drag, |s: &mut App| &mut s.gestures.tab_drag)
         // A mouse selects a tab as its button goes down, top or side, as Desktop's do
         // (`tab-nav.tsx`'s `onMouseDown`); a finger only on a tap, so a long press opens the
-        // tab's menu and selects nothing.
-        .select_on_drag_start(!session_view::style::touch_controls())
+        // tab's menu and selects nothing. While a multi-selection is active, releasing the early
+        // press lets a plain click on the active tab clear the selection too.
+        .select_on_drag_start(!session_view::style::touch_controls() && !sel_active)
         // `tab-nav.css`'s `(hover: none)`: every tab shows its close button, its mark beside it.
         .hover_none(session_view::style::hover_none())
-        .on_select(|s: &mut App, id, tx| s.select_tab(id, tx))
-        .on_close(|s: &mut App, id, tx| s.close_tab(id, tx))
+        .on_select(move |s: &mut App, id, tx| {
+            if vertical && super::sidebar::selection::handle_press(s, &format!("tab:{id}"), tx) {
+                return;
+            }
+            s.select_tab(id, tx);
+        })
+        .on_close(|s: &mut App, id, tx| s.close_tab_animated(id, tx))
         .on_double_click(|s: &mut App, id, tx| {
             tx.instant();
             if let Some(target) = s.tab(id).map(|t| target(s, t)) {
@@ -143,19 +178,20 @@ fn strip(s: &App, p: &Pal, key: &str, orientation: TabOrientation, viewport: Opt
             }
         })
         .on_hover(|s: &mut App, id, inside, tx| {
-            if inside {
-                s.prefetch_session(id);
-            }
+            s.hover_prefetch(id, inside, tx);
             // The hover preview (`tab_preview`).
             s.preview_hover(id, inside, tx);
         })
         .on_reorder(move |s: &mut App, r, _| {
             s.reorder_visible_tabs(&order, r.from, r.to);
         });
+    if !sel_mod {
+        strip = strip.drag_state(&s.gestures.tab_drag, |s: &mut App| &mut s.gestures.tab_drag);
+    }
     // A tab pulled off the strip opens in a window of its own (`windows::tear`): 36 across a
     // horizontal strip, 48 out of a vertical one. The only tab goes too while another window can
     // take it.
-    if s.can_tear() {
+    if s.can_tear() && !sel_mod {
         let detach_distance = if vertical { 48.0 } else { 36.0 };
         strip = strip
             .tear_out(Some(TearOutSpec { detach_distance, lone: true, ..TearOutSpec::default() }))
@@ -165,7 +201,15 @@ fn strip(s: &App, p: &Pal, key: &str, orientation: TabOrientation, viewport: Opt
     if let Some(t) = trailing {
         strip = strip.trailing_action(t);
     }
-    strip.build(crate::palette::kit(p))
+    strip
+        .build(&crate::palette::kit(p))
+        .on_wheel(|s: &mut App, _, tx: &mut Tx| {
+            s.preview_scroll_wheel(tx);
+            false
+        })
+        .on_pointer_move_local(|s: &mut App, p: rune::PointerEvent, tx: &mut Tx| {
+            s.preview_pointer_moved([p.window_x, p.window_y], tx);
+        })
 }
 
 /// Faint trailing label overlay on a vertical tab, matching `tab-nav.tsx:585-594,858-867`
@@ -241,16 +285,20 @@ fn item<'a>(
     label: Option<String>,
     shortcut: Option<usize>,
     show_hints: bool,
+    sel_on: bool,
+    sel_mod: bool,
 ) -> TabItem<'a, App> {
     let draft = t.is_draft();
     let face = face(s, t);
     let target = target(s, t);
-    let marked = s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target);
+    let sel_key = format!("tab:{uid}");
+    let multi_selected = sel_on && super::sidebar::selection::is_selected(s, &sel_key);
+    let marked = s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target) || multi_selected;
     // Ordinary strips omit server badges (only previews name the server, `tab-nav.tsx:158-164`);
     // vertical strips like Customize supply an optional faint trailing `label` (`tab-nav.tsx:585`).
     let id = uid.clone();
     let mark = status(s, t);
-    let muted = !draft && s.project_navigation() && crate::session_menu::preferences::muted(&t.server, &t.id) && mark != Some(TabItemStatus::Busy);
+    let muted = !draft && crate::session_menu::preferences::muted(&t.server, &t.id) && mark != Some(TabItemStatus::Busy);
     let display_mark = if muted { None } else { mark };
     let mut item = TabItem::new(uid, face.title).status(display_mark).marked(marked);
     let active_tab = s.current_tab().as_deref() == Some(id.as_str()) && !s.settings_open();
@@ -284,9 +332,18 @@ fn item<'a>(
     let spring = s.switch_spring();
     // The routed session's, Settings open over it or not: Interface layout switches there.
     let active = !draft && matches!(&*s.route, Route::Session { id: r, server } if *server == t.server && s.root_of(r) == t.id);
+    let flight = active.then(|| active_flight(&id, s.inbox_on_shelf(&t.server, &t.id)));
     let bell = muted.then(|| super::sidebar::pins::muted_mark(p));
-    item.decorate(move |slot, _| {
-        let slot = if let Some(bell_el) = bell { super::sidebar::pins::marked_slot(slot, bell_el, mark) } else { slot };
+    item.decorate(move |slot, density| {
+        let slot = if let Some(bell_el) = bell {
+            if density == TabDensity::IconOnly {
+                slot.description(super::sidebar::pins::muted_description(mark))
+            } else {
+                super::sidebar::pins::marked_slot(slot, bell_el, mark)
+            }
+        } else {
+            slot
+        };
         let slot = if let Some((lbl, pal, active_pill, max_w)) = label_overlay {
             attach_tab_label(slot, &pal, lbl, muted, display_mark.is_some(), active_pill, marked, max_w)
         } else {
@@ -297,13 +354,23 @@ fn item<'a>(
         // A layout switch flies the tab between the titlebar and the sidebar on GLIDE.
         let slot = if switching { slot.motion(GLIDE) } else { slot };
         // The active tab is the session's place in every layout: it flies into its Inbox card,
-        // and back, as one element (`shell-active-{id}`), on SETTLE between the sidebar's two.
-        let slot = match (active, spring) {
-            (true, Some(spring)) => slot.matched(format!("{ACTIVE}-{id}")).motion(spring),
-            (true, None) => slot.matched(format!("{ACTIVE}-{id}")),
-            (false, _) => slot,
+        // and back, as one element (`active_flight`), on SETTLE between the sidebar's two.
+        let slot = match (flight, spring) {
+            (Some(flight), Some(spring)) => slot.matched(flight).motion(spring),
+            (Some(flight), None) => slot.matched(flight),
+            (None, _) => slot,
         };
-        crate::session_menu::on(slot, target)
+        let slot = if sel_mod { slot.press_on_down() } else { slot };
+        if sel_on {
+            slot.on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
+                if super::sidebar::selection::handle_context_menu(s, &sel_key, press, tx) {
+                    return;
+                }
+                crate::session_menu::open(s, target.clone(), press, tx);
+            })
+        } else {
+            crate::session_menu::on(slot, target)
+        }
     })
 }
 
@@ -341,10 +408,10 @@ pub(crate) fn face<'a>(s: &'a App, t: &'a crate::tabs::Tab) -> Face<'a> {
         let known = s.checkout.known(&t.server, &t.id);
         return Face { title: crate::tabs::tab_title(&t.title), session_title: known.then_some(t.title.as_str()), dir: &t.directory, project: s.checkout.project(&t.server, &t.id) };
     }
-    let info = s.session(&t.id);
+    let info = s.session_untracked(&t.id);
     let dir = info.map_or(t.directory.as_str(), |i| i.directory.as_str());
     let project = info.and_then(|i| s.project_for_session(i)).or_else(|| s.project_at(dir));
-    Face { title: crate::tabs::tab_title(info.map_or(t.title.as_str(), |i| i.title.as_str())), session_title: info.map(|i| i.title.as_str()), dir, project }
+    Face { title: crate::tabs::tab_title(info.map_or(t.title.as_str(), |i| &*i.title)), session_title: info.map(|i| &*i.title), dir, project }
 }
 
 /// What a reader hears of a tab beyond its title, in the app's language: its close button and

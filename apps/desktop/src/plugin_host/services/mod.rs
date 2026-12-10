@@ -75,7 +75,6 @@ pub fn reap(half: &Half, keep_vm: Option<u64>) {
     process::reap(half, keep_vm);
     websocket::reap(half, keep_vm);
     workspace::reap(half, keep_vm);
-    half.bytes_stash.reap(keep_vm);
     app_meta::reap_plugin_badge(Rc::as_ptr(&half.token) as usize, keep_vm);
     let gone: Vec<Held> = {
         let mut held = half.held.borrow_mut();
@@ -117,10 +116,9 @@ pub fn get_service(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str) -> JsResult
         "Sessions" | "Models" | "Server" | "Servers" | "Theme" => {
             session::build(ctx, vmx, name, obj)?
         }
-        "Http" => net::build(ctx, vmx, name, obj)?,
+        "Http" => net::build(ctx, vmx, obj)?,
         "Workspace" => {
             workspace::build(ctx, vmx, obj)?;
-            workspace_fs::build(ctx, vmx, obj)?;
             super::native::build(ctx, vmx, name, obj)?;
         }
         "Secrets" => secrets::build(ctx, vmx, obj)?,
@@ -455,7 +453,7 @@ pub fn dep_version(app: &App, dep: &Dep) -> u64 {
             use crate::pickers::PickerHost as _;
             let sel = app.selection();
             let sid = app.active_session_id();
-            let revert = sid.and_then(|id| app.session(id).and_then(|i| i.revert.as_deref()));
+            let revert = sid.and_then(|id| app.session(id).and_then(opencode_kit::model::SessionInfo::revert));
             let steering =
                 sid.is_some_and(|id| app.inbox_for(id).is_some_and(|i| i.steering().next().is_some()));
             (

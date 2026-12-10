@@ -149,13 +149,7 @@ pub fn files_sidebar<H: FilesHost + 'static>(
     );
 
     let list_area = if !ws.tree_load.is_ready() {
-        col()
-            .key("files-tree-loading")
-            .w_full()
-            .grow(1.0)
-            .px(10.0)
-            .pt(8.0)
-            .child(text(opencode_i18n::t!("ui.sessionReview.image.loading")).font(UI_SMALL).color(p.muted))
+        tree_status_view::<H>(p, session_id, ws.tree_load)
     } else if s.files().filter.text.trim().is_empty() {
         workspace_tree_view::<H>(p, session_id, ws, active_path, None)
     } else {
@@ -170,6 +164,39 @@ pub fn files_sidebar<H: FilesHost + 'static>(
         .child(header)
         .child(filter_box)
         .child(list_area.pt(4.0))
+}
+
+/// Loading placeholder or retryable error shown while a workspace tree root has not landed.
+pub fn tree_status_view<H: FilesHost + 'static>(p: &Pal, session_id: &str, load: crate::TreeLoad) -> El {
+    if load.is_failed() {
+        let sid = session_id.to_owned();
+        let retry = opencode_ui::widgets::button(opencode_i18n::t!("common.retry"), rune_kit::ButtonVariant::Neutral)
+            .size(rune_kit::ButtonSize::Small)
+            .on_press(move |s: &mut H, tx: &mut Tx| {
+                tx.instant();
+                ops::retry_workspace_files(s, &sid);
+            })
+            .build(&opencode_ui::palette::kit(p))
+            .key("files-tree-retry")
+            .self_start();
+        return col()
+            .key("files-tree-failed")
+            .role("status")
+            .w_full()
+            .grow(1.0)
+            .gap(8.0)
+            .px(10.0)
+            .pt(8.0)
+            .child(text(opencode_i18n::t!("dialog.directory.readError")).font(UI_SMALL).color(p.muted).wrap())
+            .child(retry);
+    }
+    col()
+        .key("files-tree-loading")
+        .w_full()
+        .grow(1.0)
+        .px(10.0)
+        .pt(8.0)
+        .child(text(opencode_i18n::t!("ui.sessionReview.image.loading")).font(UI_SMALL).color(p.muted))
 }
 
 /// The workspace's folders and files, its folders opening as they're pressed. A file's row opens
@@ -242,7 +269,7 @@ pub fn workspace_tree_view<H: FilesHost + 'static>(
                 let expanded = if is_dir { Some(tr.expanded.unwrap_or(false)) } else { None };
                 let mut r = chrome::tree_row_in(&pal, &node.name, tr.depth, expanded, glyph, active, chrome::PIERRE)
                     .position_in_set(i + 1, count)
-                    .on_press_tx(move |s: &mut H, tx: &mut Tx| on_tree_row_press(s, &id_click, is_dir, tx));
+                    .on_press(move |s: &mut H, tx: &mut Tx| on_tree_row_press(s, &id_click, is_dir, tx));
                 if !is_dir {
                     r = r.on_double_press(move |s: &mut H, tx: &mut Tx| {
                         ops::open_workspace_file_or_page(s, &id_dbl, false, tx);
@@ -396,7 +423,7 @@ pub fn filtered_files_view<H: FilesHost + 'static>(
                     .hover_motion(INSTANT, INSTANT)
                     .role("option")
                     .checked(highlighted)
-                    .on_press_tx(move |s: &mut H, tx: &mut Tx| ops::open_workspace_file_or_page(s, &click_p, true, tx))
+                    .on_press(move |s: &mut H, tx: &mut Tx| ops::open_workspace_file_or_page(s, &click_p, true, tx))
                     .on_double_press(move |s: &mut H, tx: &mut Tx| ops::open_workspace_file_or_page(s, &dbl_p, false, tx))
                     .child(icon(t.icon(), 16.0).color(if on { t.color(pal.dark) } else { pal.icon_muted }))
                     .child(label);

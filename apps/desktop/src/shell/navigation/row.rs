@@ -9,8 +9,8 @@ use opencode_ui::palette::Pal;
 use rune::{Color, El, TextStyle, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 
-use super::row_actions::{ACTION_CLEAR_GAP, ROW_END_PAD, actions_clear, inline_actions, open_session_menu, visible_action_count};
-use super::view_model::{DraftRow, NavServer, Row, Section, SectionHeading, SessionRow, Status, SubagentMore};
+use super::row_actions::{ACTION_CLEAR_GAP, ArchiveAction, ROW_END_PAD, actions_clear, inline_actions, open_session_menu, visible_action_count};
+use super::view_model::{DraftRow, NavServer, NavSession, Row, Section, SectionHeading, SessionRow, Status, SubagentMore};
 use crate::App;
 use crate::session_menu::{Spot, Target};
 use crate::view::{INSTANT, UI, UI_MED};
@@ -94,11 +94,11 @@ fn render_draft_row(p: &Pal, d: &DraftRow, pos: usize, size: usize) -> El {
         .gap(8.0)
         .center_y()
         .radius(6.0)
-        .clip_soft(0.0)
+        .clip_x()
         .fill(if d.selected { p.pressed } else { Color::TRANSPARENT })
         .hover(if d.selected { p.pressed } else { p.hover })
         .focus_inset(p)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| s.select_tab(&uid, tx))
+        .on_press(move |s: &mut App, tx: &mut Tx| s.select_tab(&uid, tx))
         .child(icon(&ic::EDIT, 14.0).color(p.icon_muted))
         .child(
             text(title)
@@ -131,7 +131,7 @@ fn session_project<'a>(s: &'a App, sr: &SessionRow) -> Option<&'a opencode_kit::
     {
         return Some(proj);
     }
-    if let Some(si) = s.session(&sr.session.id) {
+    if let Some(si) = s.session_untracked(&sr.session.id) {
         return s.project_for_session(si);
     }
     if let Some(si) = s.inbox_archived().iter().find(|a| a.id == sr.session.id) {
@@ -147,10 +147,19 @@ enum Nesting {
     Named,
 }
 
+/// The line whose first item is the project's avatar, counting only lines the layout fills
+/// (`avatarLine`, `row.tsx`, `opencode#69404`).
+fn avatar_line(layout: &RowLayout) -> Option<usize> {
+    if layout.form(FormItem::ProjectName) == ItemForm::Text {
+        return None;
+    }
+    layout.visible_lines().into_iter().position(|line| line.first() == Some(&RowItem::ProjectName))
+}
+
 fn nesting_of(layout: Option<&RowLayout>, under_project: bool) -> Nesting {
     match layout {
         Some(l) => {
-            if !under_project && l.line2.contains(&RowItem::ProjectName) {
+            if !under_project && avatar_line(l).is_some() {
                 Nesting::Named
             } else {
                 Nesting::Iconless
@@ -182,7 +191,6 @@ fn indent_at(nesting: Nesting, depth: usize) -> f32 {
 fn guide_for(nesting: Nesting, depth: usize) -> f32 {
     let base = match nesting {
         Nesting::Iconless => 8.0,
-        Nesting::Named if depth > 1 => 8.0,
         Nesting::Compact | Nesting::Named => 15.5,
     };
     (depth.saturating_sub(1)) as f32 * indent_step(nesting) + base
@@ -191,9 +199,15 @@ fn guide_for(nesting: Nesting, depth: usize) -> f32 {
 fn render_subagent_more(p: &Pal, nesting: Nesting, more: SubagentMore) -> El {
     let start = indent_at(nesting, more.depth) + if nesting == Nesting::Compact { 32.0 } else { 8.0 };
     let guide_x = guide_for(nesting, more.depth);
-    let label = t!("navigation.subagents.viewAll", count = more.count);
-    let (srv, id) = (more.parent_server, more.parent_id);
-    el().key(format!("nav-sub-more-{}-{}", id, more.depth))
+    let label = if more.expanded {
+        t!("ui.common.showLess").to_owned()
+    } else {
+        t!("navigation.subagents.viewAll", count = more.count)
+    };
+    let btn_key = more.element_key();
+    let wrap_key = format!("nav-sub-more-wrap-{}-{}", more.parent_uid, more.depth);
+    let parent_key = more.parent_key;
+    el().key(wrap_key)
         .w_full()
         .child(
             el().key("guide")
@@ -203,8 +217,10 @@ fn render_subagent_more(p: &Pal, nesting: Nesting, more: SubagentMore) -> El {
         )
         .child(
             row()
+                .key(btn_key)
                 .role("button")
                 .label(label.clone())
+                .expanded(more.expanded)
                 .w_full()
                 .h(28.0)
                 .pl(start)
@@ -213,9 +229,12 @@ fn render_subagent_more(p: &Pal, nesting: Nesting, more: SubagentMore) -> El {
                 .radius(6.0)
                 .hover(p.hover)
                 .focus_inset(p)
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
-                    use crate::session_menu::SessionMenuHost as _;
-                    s.open_session(&srv, &id, tx);
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    tx.instant();
+                    let expanded = &mut super::state_mut(s).expanded_subagents;
+                    if !expanded.remove(&parent_key) {
+                        expanded.insert(parent_key.clone());
+                    }
                 })
                 .child(text(label).font(UI_MED).color(p.faint).truncate()),
         )
@@ -244,28 +263,30 @@ fn server_name(s: &App, servers: &[NavServer], key: &opencode_kit::servers::Serv
         .unwrap_or_else(|| crate::servers::registry::label_of(s, key))
 }
 
+fn branch_label(info: &NavSession) -> Option<&str> {
+    info.branch.as_deref().or_else(|| info.detached.then(|| t!("navigation.detached")))
+}
+
 fn item_shows(sr: &SessionRow, ctx: &LayoutCtx<'_>, item: RowItem) -> bool {
     let info = &sr.session;
     match item {
-        // Detailed rows always flush titles with headings; ProjectIcon is omitted there
-        // (`headed = () => props.row.depth === 0`, `opencode#68891`).
-        RowItem::ProjectIcon => false,
         RowItem::Title | RowItem::Time => true,
         RowItem::ProjectName => !ctx.under_project && !info.project_name.is_empty(),
-        RowItem::Branch => info.branch.is_some(),
+        RowItem::Branch => branch_label(info).is_some(),
         RowItem::Worktree => info.worktree.is_some(),
         RowItem::Server => !ctx.under_server && ctx.servers.len() > 1,
         RowItem::Subagents => info.running_children > 0,
     }
 }
 
-/// Beside a project name, the branch name shows in full or not at all: only the project name
-/// truncates, and when the branch name can't fit too it wraps out of a clipped run from
-/// `ProjectName` to `Branch`, leaving its icon. Only `Worktree` may sit between them so items
-/// outside the run (status, time, subagents) keep their place (`branchRun`, `opencode#69106`,
-/// `opencode#69110`).
+/// Beside a project name, the project name truncates first down to ~56 pt (80 pt with its avatar),
+/// and only then the branch name. Only `Worktree` may sit between them so items outside the run
+/// (status, time, subagents) keep their place (`branchRun`, `opencode#69404`).
 fn branch_run(ctx: &LayoutCtx<'_>, line: &[RowItem]) -> Option<(usize, usize)> {
-    if line.contains(&RowItem::Title) || ctx.layout.form(FormItem::Branch) != ItemForm::Name {
+    if line.contains(&RowItem::Title)
+        || ctx.layout.form(FormItem::ProjectName) == ItemForm::Icon
+        || ctx.layout.form(FormItem::Branch) != ItemForm::Name
+    {
         return None;
     }
     let start = line.iter().position(|&x| x == RowItem::ProjectName)?;
@@ -291,7 +312,6 @@ fn push_layout_item(
 ) {
     let info = &sr.session;
     match item {
-        RowItem::ProjectIcon => {}
         RowItem::Title => out.push(
             text(title.to_owned())
                 .font(if sr.selected { UI_MED } else { UI })
@@ -320,11 +340,24 @@ fn push_layout_item(
             }
         }
         RowItem::ProjectName if !ctx.under_project && !info.project_name.is_empty() => {
+            if ctx.layout.form(FormItem::ProjectName) == ItemForm::Icon {
+                let project = session_project(s, sr);
+                out.push(
+                    el().key("project-avatar")
+                        .size(16.0, 16.0)
+                        .center()
+                        .help(info.project_name.clone())
+                        .help_above()
+                        .child(crate::icons::badge(s, p, project, &info.project_name)),
+                );
+                return;
+            }
             let label = text(info.project_name.clone()).font(SUB_META).color(p.faint).truncate();
+            let floor = if ctx.named_project { 80.0 } else { 56.0 };
             let min_w = if in_run {
                 let natural = rune::text::measure(&info.project_name, &[], SUB_META, None).0
                     + if ctx.named_project { 20.0 } else { 0.0 };
-                natural.min(56.0)
+                natural.min(floor)
             } else {
                 0.0
             };
@@ -345,37 +378,49 @@ fn push_layout_item(
         }
         RowItem::ProjectName => {}
         RowItem::Branch => {
-            let Some(br) = info.branch.as_ref() else { return };
+            let Some(br) = branch_label(info) else { return };
             if in_run {
                 out.push(
                     el().size(14.0, 16.0)
                         .center()
-                        .help(br.clone())
+                        .help(br.to_owned())
                         .help_above()
                         .child(icon(&ic::BRANCH, 12.0).color(p.icon_muted)),
                 );
-                out.push(text(br.clone()).font(SUB_META).color(p.faint).single_line().dir(rune::Direction::Auto).ml(-3.0));
+                out.push(
+                    text(br.to_owned())
+                        .font(SUB_META)
+                        .color(p.faint)
+                        .min_w(0.0)
+                        .shrink()
+                        .truncate()
+                        .dir(rune::Direction::Auto)
+                        .ml(-3.0),
+                );
                 return;
             }
-            // A branch set to icon form still names itself when no project name shares its line.
-            let show_name = ctx.layout.form(FormItem::Branch) == ItemForm::Name || !line.contains(&RowItem::ProjectName);
+            let show_name = ctx.layout.form(FormItem::Branch) == ItemForm::Name;
             let mut r = row().gap(3.0).center_y().shrink().min_w(0.0).child(icon(&ic::BRANCH, 12.0).color(p.icon_muted));
             if show_name {
-                r = r.child(text(br.clone()).font(SUB_META).color(p.faint).truncate());
+                r = r.child(text(br.to_owned()).font(SUB_META).color(p.faint).truncate());
             } else {
-                r = r.help(br.clone()).help_above();
+                r = r.help(br.to_owned()).help_above();
             }
             out.push(r);
         }
         RowItem::Worktree => {
             if let Some(wt) = info.worktree.as_ref() {
+                let short = opencode_kit::path::basename(wt);
                 let mut r = row().gap(3.0).center_y().shrink().min_w(0.0).child(icon(&ic::OUTLINE_WORKTREE, 12.0).color(p.icon_muted));
                 if ctx.layout.form(FormItem::Worktree) == ItemForm::Name {
                     if in_run {
-                        // In the branch run a long worktree name truncates instead of wrapping out (`opencode#69106`).
+                        // In the branch run a long worktree name truncates rather than squeezing project and branch (`opencode#69404`).
                         r = r.max_w(96.0);
                     }
-                    r = r.child(text(wt.clone()).font(SUB_META).color(p.faint).truncate());
+                    r = r.child(text(short.to_owned()).font(SUB_META).color(p.faint).truncate());
+                    if short != wt.as_str() {
+                        r = r.help(wt.clone()).help_above();
+                    }
                 } else {
                     r = r.help(wt.clone()).help_above();
                 }
@@ -420,11 +465,18 @@ fn render_session_row(
     let indent = indent_at(nesting, sr.depth);
     let (srv_open, id_open) = (info.server.clone(), info.id.clone());
     let (srv_hover, id_hover) = (info.server.clone(), info.id.clone());
-    let (srv_menu, id_menu, archived, pinned) = (info.server.clone(), info.id.clone(), sr.archived, sr.pinned);
+    let (srv_menu, id_menu, archived, pinned, archive_action) = (
+        info.server.clone(),
+        info.id.clone(),
+        sr.archived,
+        sr.pinned,
+        ArchiveAction::for_row(sr),
+    );
     let uid_menu = sr.uid().to_owned();
     let act_menu = info.activity;
     let target_mark = Target::on(&info.server, &info.id, Spot::Row);
     let marked = s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target_mark);
+    let muted = crate::session_menu::preferences::muted(&info.server, &info.id);
     let act_count = visible_action_count(sr, actions);
     let end_clear = actions_clear(act_count);
     let always_show_actions = act_count > 0 && (marked || session_view::style::hover_none());
@@ -444,30 +496,18 @@ fn render_session_row(
     };
 
     let body = if let Some(base_layout) = layout {
-        let effective = if sr.depth > 0 { base_layout.one_line() } else { base_layout.clone() };
         let ctx = LayoutCtx {
-            layout: &effective,
+            layout: base_layout,
             servers,
             under_project,
             under_server,
-            named_project: !under_project,
+            named_project: !under_project && base_layout.form(FormItem::ProjectName) != ItemForm::Text,
         };
-        let shown: Vec<Vec<RowItem>> = [&effective.line1, &effective.line2, &effective.line3]
+        let mut lines: Vec<Vec<RowItem>> = base_layout
+            .visible_lines()
             .into_iter()
             .map(|lane| lane.iter().copied().filter(|&item| item_shows(sr, &ctx, item)).collect())
             .collect();
-        // Split Server onto its own line rather than squeezing project + branch beside it (`row.tsx:545`).
-        let split = shown.iter().any(|l| l.contains(&RowItem::Server) && l.len() > 1);
-        let mut lines: Vec<Vec<RowItem>> = if split {
-            let mut v: Vec<Vec<RowItem>> = shown
-                .into_iter()
-                .map(|l| l.into_iter().filter(|&x| x != RowItem::Server).collect())
-                .collect();
-            v.push(vec![RowItem::Server]);
-            v
-        } else {
-            shown
-        };
         lines.retain(|l| !l.is_empty());
         visible_line_count = lines.len();
         let has_time = lines.iter().any(|l| l.contains(&RowItem::Time));
@@ -494,7 +534,6 @@ fn render_session_row(
                                 .shrink()
                                 .gap(6.0)
                                 .center_y()
-                                .wrap()
                                 .clip_soft(0.0)
                                 .children(run_cells),
                         );
@@ -517,6 +556,8 @@ fn render_session_row(
                         && let Some(m) = status_mark(p, sr.status)
                     {
                         cells.push(el().key("nav-row-status").size(16.0, 16.0).center().child(m));
+                    } else if muted && sr.status != Status::Working {
+                        cells.push(el().key("nav-row-muted").size(16.0, 16.0).center().child(crate::view::sidebar::pins::muted_mark(p)));
                     }
                 }
                 if !cells.is_empty() {
@@ -534,10 +575,18 @@ fn render_session_row(
             build_stack(true)
         }
     } else if under_project || sr.depth > 0 {
+        let show_muted = muted && sr.status != Status::Working;
+        let make_content = || {
+            if show_muted {
+                row().grow(1.0).shrink().min_w(0.0).gap(8.0).center_y().child(make_title()).child(crate::view::sidebar::pins::muted_mark(p))
+            } else {
+                make_title()
+            }
+        };
         let title_slot = if hover_actions {
-            hover_swap("title", make_title(), make_title(), end_clear)
+            hover_swap("title", make_content(), make_content(), end_clear)
         } else {
-            make_title()
+            make_content()
         };
         row()
             .grow(1.0)
@@ -558,9 +607,12 @@ fn render_session_row(
             _ => el().key("avatar").size(16.0, 16.0).center().child(crate::icons::badge(s, p, project, &info.project_name)),
         };
         let has_trailing = matches!(sr.status, Status::Approval | Status::Question | Status::Failed);
+        let show_muted = !has_trailing && muted && sr.status != Status::Working;
         let make_content = || {
             if has_trailing {
                 row().grow(1.0).shrink().min_w(0.0).gap(8.0).center_y().child(make_title()).children(status_mark(p, sr.status))
+            } else if show_muted {
+                row().grow(1.0).shrink().min_w(0.0).gap(8.0).center_y().child(make_title()).child(crate::view::sidebar::pins::muted_mark(p))
             } else {
                 make_title()
             }
@@ -576,23 +628,29 @@ fn render_session_row(
             .child(content)
     };
 
-    let h = if detailed && sr.depth == 0 { 44.0 } else { 28.0 };
+    let h = if detailed && visible_line_count > 1 { 44.0 } else { 28.0 };
     let has_child_next = next_depth.is_some_and(|d| d > sr.depth);
     let guide_continues = next_depth.is_some_and(|d| d >= sr.depth) || sr.more.iter().any(|m| m.depth == sr.depth);
     // Start the parent stem 2 pt below the parent's leading icon/avatar (or subagent title)
     // and pin to the row's bottom edge so it connects down to the first child at any row height.
     let stem_top = has_child_next.then(|| {
-        if !detailed || sr.depth > 0 {
-            // 28 pt row with 16 pt icon/title centered at y = 6..22.
+        if !detailed {
+            // 28 pt row with 16 pt icon centered at y = 6..22.
             Some(24.0)
-        } else if nesting == Nesting::Named && visible_line_count < 3 {
-            // Detailed root row: py 6 + line 1 (16) + gap 1 + line 2 project avatar (16) = 39.
-            Some(41.0)
+        } else if nesting == Nesting::Named {
+            // Detailed row: py 6 + preceding 16 pt lines (with 1 pt gap) + 16 pt avatar + 2 pt gap.
+            layout.and_then(avatar_line).map(|line| 24.0 + line as f32 * 17.0)
+        } else if sr.depth > 0 {
+            Some(24.0)
         } else {
             None
         }
     }).flatten();
 
+    let sel_key = format!("nav:{}", sr.session.key);
+    let multi_selected = crate::view::sidebar::selection::is_selected(s, &sel_key);
+    let highlighted = sr.selected || multi_selected;
+    let (sel_press, sel_ctx) = (sel_key.clone(), sel_key);
     let row_el = row()
         .key(format!("nav-row-{}", sr.uid()))
         .role("button")
@@ -610,24 +668,42 @@ fn render_session_row(
         .focus_inset(p)
         .hover_group_focus()
         .hover_motion(INSTANT, INSTANT)
-        .fill(if sr.selected || marked { p.pressed } else { Color::TRANSPARENT })
-        .hover(if sr.selected { p.pressed } else { p.hover })
+        .fill(if highlighted || marked { p.pressed } else { Color::TRANSPARENT })
+        .hover(if highlighted { p.pressed } else { p.hover })
         .press(p.pressed)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            if crate::view::sidebar::selection::handle_press(s, &sel_press, tx) {
+                return;
+            }
             use crate::session_menu::SessionMenuHost as _;
             s.open_session(&srv_open, &id_open, tx);
         })
         .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
             tx.live_only();
-            if inside && srv_hover == *crate::servers::runtime::active(s) {
-                s.prefetch_session(&id_hover);
+            if srv_hover == *crate::servers::runtime::active(s) {
+                s.hover_prefetch(&id_hover, inside, tx);
             }
         })
         .on_secondary_press(move |s: &mut App, press, tx| {
-            open_session_menu(s, &srv_menu, &id_menu, &uid_menu, act_menu, pinned, archived, press, tx);
+            if crate::view::sidebar::selection::handle_context_menu(s, &sel_ctx, press, tx) {
+                return;
+            }
+            open_session_menu(s, &srv_menu, &id_menu, &uid_menu, act_menu, pinned, archived, archive_action, press, tx);
         })
         .child(body)
         .children(inline);
+    let row_el = if muted {
+        let tab_status = match sr.status {
+            Status::Working => Some(rune_kit::shell::TabItemStatus::Busy),
+            Status::Approval | Status::Question => Some(rune_kit::shell::TabItemStatus::Attention),
+            Status::Failed => Some(rune_kit::shell::TabItemStatus::Failed),
+            Status::Unread => Some(rune_kit::shell::TabItemStatus::Unread),
+            Status::Idle => None,
+        };
+        row_el.description(crate::view::sidebar::pins::muted_description(tab_status))
+    } else {
+        row_el
+    };
 
     if sr.depth == 0 && stem_top.is_none() {
         return row_el;

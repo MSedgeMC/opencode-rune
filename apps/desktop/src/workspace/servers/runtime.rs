@@ -106,6 +106,11 @@ pub fn own_server() -> Option<Server> {
     RUNTIME.with_borrow(|r| r.sidecar.clone())
 }
 
+/// Whether `key` is the primary (`"sidecar"`) slot on this machine (loopback, or fixture).
+pub fn is_local_sidecar(key: &ServerKey) -> bool {
+    key.is_sidecar() && RUNTIME.with_borrow(|r| r.sidecar.as_ref().is_none_or(Server::is_local))
+}
+
 /// The listed servers, the app's own first.
 pub fn listed() -> Vec<Listed> {
     RUNTIME.with_borrow(|r| r.listed.clone())
@@ -199,6 +204,9 @@ pub fn label(key: &ServerKey) -> String {
         return name;
     }
     if key.is_sidecar() {
+        if let Some(own) = own_server().filter(|s| !s.is_local()) {
+            return own.base.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_owned();
+        }
         return super::health::hostname(key).unwrap_or_else(|| opencode_i18n::t!("server.thisComputer").to_owned());
     }
     key.as_str().trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_owned()
@@ -206,10 +214,10 @@ pub fn label(key: &ServerKey) -> String {
 
 /// What tells server `key` apart where tabs of several servers mix (`servers.tag`,
 /// `registry.tsx:357-359`): its name, while more than one server is listed and it isn't the
-/// app's own.
+/// app's own local server.
 pub fn tag(key: &ServerKey) -> Option<String> {
     let all = RUNTIME.with_borrow(|r| r.listed.len());
-    opencode_servers::registry::server_tag(all, key.is_sidecar(), || label(key))
+    opencode_servers::registry::server_tag(all, is_local_sidecar(key), || label(key))
 }
 
 /// Server `key`'s health (`global.servers.health[key]`).
@@ -412,6 +420,28 @@ pub(crate) fn with_parked_session_data<R>(
         .and_then(|(_, _, half)| Tracked::untracked(&half.store).with_server_data(f))
 }
 
+/// Reads a parked server's browser-RPC activity cells (`synced`, `running`, `inboxes`, `pending`,
+/// `requests`) without swapping checkouts or subscribing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_parked_browser_rpc_data<R>(
+    s: &App,
+    key: &ServerKey,
+    f: impl FnOnce(
+        bool,
+        &std::collections::HashSet<String>,
+        &std::collections::HashMap<String, opencode_kit::model::Inbox>,
+        &[opencode_kit::model::Pending],
+        &std::collections::HashSet<(String, String)>,
+    ) -> R,
+) -> Option<R> {
+    s.checkout
+        .slot
+        .parked
+        .iter()
+        .find(|(k, ..)| k == key)
+        .and_then(|(_, _, half)| Tracked::untracked(&half.store).with_browser_rpc_data(f))
+}
+
 /// True when any server half other than `except` still targets `base`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn other_server_uses_base(s: &App, except: &ServerKey, base: &str) -> bool {
@@ -469,6 +499,7 @@ pub fn switch(s: &mut App, key: &ServerKey) {
     if *key == s.checkout.slot.active || !s.live() {
         return;
     }
+    s.pages.set_active(None);
     snap::snap(s);
     peer::leave(s);
     swap_to(s, key, true);
@@ -624,21 +655,35 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     }
     let mut changed = false;
     let parked_len = s.checkout.slot.parked.len();
-    let poll_bg = parked_len > 0 && crate::tick::should_poll_bg_servers(s, *s.clock, tx);
-    for i in 0..parked_len {
-        let Some(key) = s.checkout.slot.parked.get(i).map(|(k, ..)| k.clone()) else { break };
-        let waiting = s.checkout.state_untracked().boot == Boot::Ready
-            && Tracked::untracked(&s.launch)
-                .phase(key.as_str())
-                .is_some_and(|p| matches!(p, crate::launch::Phase::Waiting { .. }));
-        if waiting {
-            with_server(s, &key, |s| {
-                s.open_outbox();
-                crate::launch::start(s, tx);
-            });
-        }
-        if (poll_bg || waiting) && key != s.checkout.slot.active {
-            changed |= with_server_inner(s, &key, false, |s| background(s, &key, tx)).unwrap_or(false);
+    if parked_len == 0 {
+        crate::tick::cancel_bg_servers_wake(s, tx);
+    } else {
+        let poll_bg = crate::tick::should_poll_bg_servers(s, *s.clock, tx);
+        let boot_ready = s.checkout.state_untracked().boot == Boot::Ready;
+        if poll_bg || boot_ready {
+            for i in 0..parked_len {
+                let (waiting, needs_bg) = {
+                    let Some((k, ..)) = s.checkout.slot.parked.get(i) else { break };
+                    let waiting = boot_ready
+                        && Tracked::untracked(&s.launch)
+                            .phase(k.as_str())
+                            .is_some_and(|p| matches!(p, crate::launch::Phase::Waiting { .. }));
+                    (waiting, (poll_bg || waiting) && *k != s.checkout.slot.active)
+                };
+                if !waiting && !needs_bg {
+                    continue;
+                }
+                let Some(key) = s.checkout.slot.parked.get(i).map(|(k, ..)| k.clone()) else { break };
+                if waiting {
+                    with_server(s, &key, |s| {
+                        s.open_outbox();
+                        crate::launch::start(s, tx);
+                    });
+                }
+                if needs_bg && key != s.checkout.slot.active {
+                    changed |= with_server_inner(s, &key, false, |s| background(s, &key, tx)).unwrap_or(false);
+                }
+            }
         }
     }
     // Another server's inbox rows, as `snap` took them.

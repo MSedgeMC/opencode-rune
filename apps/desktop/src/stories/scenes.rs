@@ -4,7 +4,7 @@ use crate::{App, Route};
 
 pub(crate) fn open_scene(s: &mut App) {
     opencode_ui::readability::reset_table_look();
-    let id = s.fixture_run.fixture["open"].as_str().map(str::to_owned).or_else(|| s.sessions.first().map(|x| x.id.clone()));
+    let id = s.fixture_run.fixture["open"].as_str().map(str::to_owned).or_else(|| s.sessions.first().map(|x| x.id.to_string()));
     if let Some(id) = id {
         *s.route = Route::here(id.clone());
     }
@@ -15,7 +15,7 @@ pub(crate) fn busy_scene(s: &mut App) {
     s.finish_stream();
     if let Route::Session { id, .. } = (*s.route).clone() {
         if let Some(Message::Assistant(a)) = s.transcripts.get_mut(&id).and_then(|t| t.messages.last_mut()) {
-            a.completed = None;
+            a.completed = None.into();
         }
         s.running.insert(id);
     }
@@ -32,6 +32,7 @@ pub(crate) type Scene = (&'static str, fn(&mut App));
 
 /// The app's scenes in the order `--list-scenes` shows them. One not named here goes after these, by
 /// module path.
+#[cfg(not(all(target_arch = "wasm32", feature = "web-preview")))]
 const ORDER: &[&str] = &[
     "home",
     "no-server",
@@ -62,8 +63,24 @@ const ORDER: &[&str] = &[
     "demo",
 ];
 
+/// Opens the built-in fixture session and queues its live streaming turn for playback.
+pub(crate) fn streaming_scene(s: &mut App) {
+    open_scene(s);
+    // Playback starts on the first poll.
+    if let Some(id) = s.fixture_run.fixture["open"].as_str().map(str::to_owned) {
+        s.start_stream_if_due(&id);
+    }
+}
+
 pub(crate) fn all() -> Vec<Scene> {
-    crate::stories::ordered(rune_register::collect(&SCENE_LIST), ORDER, |s| s.0)
+    #[cfg(all(target_arch = "wasm32", feature = "web-preview"))]
+    {
+        vec![("streaming", streaming_scene)]
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "web-preview")))]
+    {
+        crate::stories::ordered(rune_register::collect(&SCENE_LIST), ORDER, |s| s.0)
+    }
 }
 
 rune_register::slice!(pub(crate) SCENE_LIST: Scene);
@@ -74,13 +91,7 @@ rune_register::register!(SCENE_LIST: Scene = [
         open_scene(s);
         s.finish_stream();
     }),
-    ("streaming", |s| {
-        open_scene(s);
-        // Playback starts on the first poll.
-        if let Some(id) = s.fixture_run.fixture["open"].as_str().map(str::to_owned) {
-            s.start_stream_if_due(&id);
-        }
-    }),
+    ("streaming", streaming_scene),
     // The open session's turn still running, so Enter steers and ⌘⏎ queues.
     ("busy", busy_scene),
     // New Navigation with the open session's turn running: its row's radar and the Running shelf.
@@ -99,10 +110,10 @@ rune_register::register!(SCENE_LIST: Scene = [
         for (k, title) in [(1, "Audit timeline motion"), (2, "Check scroll anchoring")] {
             let id = format!("ses_busy_sub_{k}");
             s.sessions.push(opencode_kit::model::SessionInfo {
-                id: id.clone(),
+                id: id.as_str().into(),
                 title: title.into(),
-                directory: dir.clone(),
-                parent: Some(parent.clone()),
+                directory: opencode_kit::model::intern_directory(&dir),
+                parent: Some(Box::from(parent.as_str())),
                 updated: *s.now_ms - (k as i64) * 1000,
                 ..Default::default()
             });
@@ -118,7 +129,7 @@ rune_register::register!(SCENE_LIST: Scene = [
         let dir = (*s.default_dir).clone();
         for (k, title) in [(1, "Audit timeline motion"), (2, "Check scroll anchoring")] {
             let id = format!("ses_waiting_sub_{k}");
-            s.sessions.push(opencode_kit::model::SessionInfo { id: id.clone(), title: title.into(), directory: dir.clone(), parent: Some(parent.clone()), updated: *s.now_ms - (k as i64) * 1000, ..Default::default() });
+            s.sessions.push(opencode_kit::model::SessionInfo { id: id.as_str().into(), title: title.into(), directory: opencode_kit::model::intern_directory(&dir), parent: Some(Box::from(parent.as_str())), updated: *s.now_ms - (k as i64) * 1000, ..Default::default() });
             s.running.insert(id);
         }
     }),
@@ -212,7 +223,7 @@ rune_register::register!(SCENE_LIST: Scene = [
         side_tabs(s);
         s.settings.sidebar_organize = crate::settings::Organize::Recent;
         let server = crate::servers::runtime::active(s).as_str().to_owned();
-        let ids: Vec<String> = s.sessions.iter().filter(|i| i.parent.is_none()).skip(2).take(2).map(|i| i.id.clone()).collect();
+        let ids: Vec<String> = s.sessions.iter().filter(|i| i.parent.is_none()).skip(2).take(2).map(|i| i.id.to_string()).collect();
         for id in ids {
             s.project_state.recent.pin(crate::view::sidebar::state::key(&server, &id));
         }

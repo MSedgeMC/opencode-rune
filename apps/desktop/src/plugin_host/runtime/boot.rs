@@ -62,16 +62,10 @@ pub fn setup(app: &mut App, waker: Waker) {
     // (`first_screen`); a headless run (no first-frame hook) starts them all.
     let builtins = sources::builtins();
     app.plugins.dormant.ensure_read();
-    let first = (!crate::headless()).then(|| {
-        first_screen::plugins(app, |id| {
-            let found = builtins.iter().find(|f| f.manifest.id == id)?;
-            let hash = sources::files_hash(id, &found.origin, found.tier)?;
-            app.plugins.dormant.kept(id, &hash).cloned()
-        })
-    });
+    let first = (!crate::headless()).then(|| first_screen::plan(app, &builtins));
     let (now, later): (Vec<_>, Vec<_>) = builtins
         .into_iter()
-        .partition(|f| first.as_ref().is_none_or(|ids| ids.contains(&f.manifest.id.as_str())));
+        .partition(|f| first.as_ref().is_none_or(|p| p.full.contains(&f.manifest.id.as_str())));
     let start_now = known && stores::answers();
     // The ones with a record of this build go to sleep with it just after the first frame
     // (`doze_owed`): nothing they contribute draws in it (`first_screen`).
@@ -86,6 +80,9 @@ pub fn setup(app: &mut App, waker: Waker) {
     app.plugins.boot.step(BootEvent::Start { later, doze });
     if !adopt_now.is_empty() {
         adopt(app, adopt_now);
+    }
+    if start_now && let Some(plan) = first {
+        first_screen::boot_app_halves(app, plan.app_only);
     }
     // A side panel open on New tab lists the sleeping built-ins' entries from their records
     // (`first_screen`): those go to sleep before this frame, not after it.
@@ -180,6 +177,7 @@ fn start_later(app: &mut App) {
         // Stage B is in: what the record couldn't say about overrides and trust, it does now.
         refresh_records(app);
         settle_later(app);
+        first_screen::start_dormant_app_halves(app);
         if first_screen::debug_bar_shown() {
             adopt_later_id(app, "debug");
             dormant::wake(app, "debug", dormant::Why::Use);
@@ -351,15 +349,11 @@ pub(in crate::plugin_host) fn adopt_later_id(app: &mut App, id: &str) -> bool {
     true
 }
 
-/// Whether built-in `id` has work of its own to do from launch, without a use: the updater's check,
-/// pill and What's new, and Pairing while Keep screen active holds the display. Those start in idle
-/// time rather than waiting for a use.
+/// Whether built-in `id` has window-half work of its own to do from launch without a use (the
+/// updater's What's New check on a new version). Pairing's `Power.KeepAwake` lives in `app.js`
+/// and boots `app_half`-only via `first_screen`.
 pub(super) fn background(id: &str) -> bool {
-    match id {
-        "updater" => true,
-        "pairing" => stores::text("pairing", "plugin.pairing", "keepScreenActive").is_some_and(|v| &*v == "true"),
-        _ => false,
-    }
+    id == "updater" && crate::updater::needs_whats_new()
 }
 
 /// In a page, how long after the first frame its other built-ins start: a key typed in that time
@@ -391,6 +385,7 @@ pub fn doze_owed(app: &mut App) {
     }
     rune::marks::mark("plugins.doze");
     settle_later(app);
+    first_screen::start_dormant_app_halves(app);
     if app.settings_open() {
         dormant::wake_settings(app);
     }
@@ -451,6 +446,7 @@ fn start_one_later(app: &mut App, tx: &mut Tx) {
         && stores::answers_for(&first.manifest.id)
     {
         let (manifest, catalogs) = (first.manifest.clone(), first.origin.own_catalogs());
+        first_screen::migrate_pairing_keep_screen_active(app, &manifest.id);
         let folder = super::lifecycle::plugin_folder(&first.origin, &manifest.id);
         let sources = first.origin.own_scripts(&folder, &entry);
         app_half::ensure(app, first.tier, &manifest, catalogs, &first.origin, sources, None);
@@ -531,7 +527,7 @@ fn adopt_pipelined(app: &mut App, found: Vec<sources::Found>) {
     let builtins: HashSet<&str> = sources::builtin_ids().collect();
     let mut seen_ids: HashSet<&str> = HashSet::with_capacity(found.len());
     let mut slot_of: Vec<Option<usize>> = vec![None; found.len()];
-    let mut jobs: Vec<(rune_psychoscript::Sources, Option<rune_psychoscript::Compiled>)> =
+    let mut jobs: Vec<(rune_psychoscript::Sources, Option<rune_psychoscript::Compiled>, bool)> =
         Vec::with_capacity(found.len());
     for (idx, f) in found.iter().enumerate() {
         let id = f.manifest.id.as_str();
@@ -561,8 +557,9 @@ fn adopt_pipelined(app: &mut App, found: Vec<sources::Found>) {
         let folder = super::lifecycle::plugin_folder(&f.origin, id);
         let sources = f.origin.own_scripts(&folder, &f.manifest.entry);
         let prev = app_half::compiled_for(id, &f.origin);
+        let embedded = matches!(f.origin, crate::plugin_host::Origin::Embedded { .. });
         slot_of[idx] = Some(jobs.len());
-        jobs.push((sources, prev));
+        jobs.push((sources, prev, embedded));
     }
     if jobs.len() < 2 {
         for f in found {
@@ -574,9 +571,11 @@ fn adopt_pipelined(app: &mut App, found: Vec<sources::Found>) {
     let bg_workers = available.saturating_sub(1).clamp(1, 3).min(jobs.len() - 1);
     let ready: Vec<(Mutex<CompileSlot>, Condvar)> =
         (0..jobs.len()).map(|_| (Mutex::new(CompileSlot::Pending), Condvar::new())).collect();
-    let compile_job = |(sources, prev): &(rune_psychoscript::Sources, Option<rune_psychoscript::Compiled>)| match prev {
-        Some(p) => sources.compile_from(p).ok(),
-        None => sources.compile().ok(),
+    let compile_job = |(sources, prev, embedded): &(rune_psychoscript::Sources, Option<rune_psychoscript::Compiled>, bool)| match (embedded, prev) {
+        (true, Some(p)) => sources.compile_lazy_from(p).ok(),
+        (true, None) => sources.compile_lazy().ok(),
+        (false, Some(p)) => sources.compile_from(p).ok(),
+        (false, None) => sources.compile().ok(),
     };
     let next = AtomicUsize::new(1);
     // Sentinel `1` represents the spawn loop itself so a fast worker exiting early cannot
@@ -704,7 +703,7 @@ fn adopt(app: &mut App, found: Vec<sources::Found>) {
 }
 
 /// [`adopt`] for one plugin; with `record`, one that may run sleeps until its first use instead.
-fn adopt_one(
+pub(super) fn adopt_one(
     app: &mut App,
     found: sources::Found,
     record: Option<dormant::Record>,

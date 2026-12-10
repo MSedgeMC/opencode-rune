@@ -6,14 +6,13 @@ use std::time::Duration;
 
 use opencode_kit::client::Server;
 use opencode_kit::wire_error::WireError;
-use rune_kit::diff::{DiffMode, FileDiff, FileStatus, parse};
+use rune_kit::diff::{DiffMode, FileDiff, FileStatus, parse, parse_folded};
 use rune_kit::{FileNode, FileTree, TreeModel};
 use serde_json::Value;
 
 /// A diff's file path as the folder's: the one `normalize_path`, owned by `opencode-search`.
 pub use opencode_search::file_rank::normalize_path;
 
-use crate::prepared::SentFileDiff;
 use crate::{DiffDocState, ExpandMode, PreparedDiffDoc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -96,7 +95,6 @@ pub struct ReviewFetchSpec {
 
 pub struct PreparedReview {
     pub diffs: PreparedDiffDoc,
-    pub cache_files: Vec<SentFileDiff>,
     pub meta: Vec<ReviewFileMeta>,
     pub listed: Vec<String>,
     pub tree: TreeModel<FileNode<ReviewFileMeta>>,
@@ -236,6 +234,16 @@ pub fn parse_diff_entry(v: &Value) -> Option<FileDiff> {
     let status_str = v["status"].as_str().unwrap_or("modified");
     let patch = v["patch"].as_str().unwrap_or("");
     let trimmed = patch.trim_start();
+    let fold_full = full_context_header(patch);
+    let parse_one = |p: &str| {
+        if fold_full {
+            parse_folded(p, REVIEW_CONTEXT)
+        } else {
+            parse(p)
+        }
+        .into_iter()
+        .next()
+    };
     let parsed = if trimmed.starts_with("@@ ") {
         let old_hdr = if status_str == "added" {
             "/dev/null".to_owned()
@@ -248,11 +256,11 @@ pub fn parse_diff_entry(v: &Value) -> Option<FileDiff> {
             format!("b/{file}")
         };
         let full = format!("--- {old_hdr}\n+++ {new_hdr}\n{patch}");
-        parse(&full).into_iter().next()
+        parse_one(&full)
     } else {
         // Any file header rune-kit reads: git's, or the `Index:` and `===` lines jsdiff writes
         // before its `---`/`+++` (the server's hg and capped patches, a tool's edit).
-        parse(patch).into_iter().next()
+        parse_one(patch)
     };
 
     if let Some(mut fd) = parsed {
@@ -274,7 +282,7 @@ pub fn parse_diff_entry(v: &Value) -> Option<FileDiff> {
                 }
             }
         }
-        return Some(if full_context_header(patch) { fd.fold(REVIEW_CONTEXT) } else { fd });
+        return Some(fd);
     }
 
     let (old_p, new_p) = match status_str {
@@ -511,10 +519,8 @@ pub fn fetch_live_diff_only(server: &Server, spec: ReviewFetchSpec) -> FetchedDi
             active_path.as_deref(),
             spec.find_query,
         );
-        let cache_files = diffs.clone_files();
         PreparedReview {
             diffs,
-            cache_files,
             meta: parsed.meta,
             listed,
             tree,

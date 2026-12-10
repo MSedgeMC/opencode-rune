@@ -7,15 +7,18 @@
 //! a step again, the turn's tail says what failed and counts down to the next attempt in place
 //! (`timeline::tail`, from [`retry_copy`]).
 
-use opencode_kit::model::{Assistant, Notice, NoticeKind, Retry, StepError, capitalize, effort_label, is_default_effort};
+use opencode_kit::model::{
+    Assistant, GoActionKind, GoReason, GoWindow, Notice, NoticeKind, Retry, StepError, capitalize,
+    decode_go_refusal, effort_label, is_default_effort,
+};
 use rune::{El, Link, LinkPaint, LocalTime, Span, Tx, col, icon, row, text};
 
 use crate::TimelineHost;
 use crate::palette::Pal;
 use crate::style::{UI, UI_MED, readable};
 
-/// Desktop drops a provider's wait past a week as bogus.
-const MAX_RETRY_AFTER_MS: i64 = 7 * 86_400_000;
+/// Desktop drops a provider's wait past 45 days as bogus (`packages/session-ui/src/timeline-next/errors.ts:34`).
+const MAX_RETRY_AFTER_MS: i64 = 45 * 86_400_000;
 
 /// A spent allowance or budget, which reads as a notice rather than an error.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,7 +35,7 @@ pub enum Limit {
 
 /// The limit a step's error is, and when it resets (epoch ms), if known.
 pub fn limit(a: &Assistant) -> Option<(Limit, Option<i64>)> {
-    let e = a.failure.as_ref()?;
+    let e = a.failure()?;
     Some(match e.kind.as_str() {
         "provider.free-limit" | "provider.go-limit" => {
             let kind = if e.kind == "provider.go-limit" { Limit::Go } else { Limit::Free };
@@ -94,6 +97,11 @@ pub fn short_time(t: LocalTime) -> String {
 /// `Oct 31, 2026, 3:45 PM`: `dateStyle: "medium"` with a short time.
 pub fn date_time(t: LocalTime) -> String {
     opencode_i18n::date::format(opencode_i18n::date::Style::DateTime, moment(t))
+}
+
+/// `Nov 3`, `3. Nov.`: `Intl`'s `{ month: "short", day: "numeric" }` in the locale.
+pub fn month_day(t: LocalTime) -> String {
+    opencode_i18n::date::format(opencode_i18n::date::Style::MonthDay, moment(t))
 }
 
 /// `Nov 1, 12:00 AM GMT-7`: a month, day, time and `shortOffset` zone.
@@ -177,32 +185,226 @@ fn mark(p: &Pal) -> El {
     icon(&rune_theme_opencode::icons::OUTLINE_HEXAGONAL_WARNING, 16.0).key("mark").color(p.danger)
 }
 
-/// The turn's error row: a limit's notice, or the warning mark and the error.
-pub fn error<S: TimelineHost>(s: &S, p: &Pal, a: &Assistant) -> El {
-    if let Some((kind, at)) = limit(a) {
-        let (words, action) = limit_copy(kind, at, s.now_minute_ms());
-        let mut line = text(words.clone()).key("words").font(UI).color(p.muted).wrap().w_full();
-        if let Some(action) = action.filter(|_| s.can_switch_model()) {
-            // The action flows on in the same paragraph, as Desktop's inline button does.
-            let full = format!("{words} · {action}");
-            let at = full.len() - action.len();
-            line = text(full).key("words").font(UI).color(p.muted).wrap().w_full()
-                .spans(vec![Span::new(at, full_len(&words, action)).weight(530.0).color(p.text)])
-                .link(Link::new(at..full_len(&words, action), "switch-model").role("button").label(action).hover(LinkPaint::new().underline(p.text)))
-                // A plain `<button>` (`timeline-next/row.tsx:1536`): the arrow.
-                .cursor(rune::Cursor::Default)
-                .on_link(|s: &mut S, _: &str, tx: &mut Tx| {
-                    // A button: a middle click on it does nothing.
-                    if tx.button() == rune::PointerButton::Middle {
-                        return;
-                    }
-                    tx.instant();
-                    s.switch_model(tx);
-                });
-        }
-        return row().key("limit").w_full().role("status").label(words).child(readable(p, line));
+const SWITCH_MODEL_HREF: &str = "switch-model";
+
+/// A Go subscription refusal that turns into a muted status line under `go_notices`
+/// (`packages/session-ui/src/timeline/go-access.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GoAccessKind {
+    Ended,
+    Lapsed,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GoStepKind {
+    Renew,
+    Pay,
+    UpdatePayment,
+    Resume,
+}
+
+struct GoLimitMeta {
+    window: Option<GoWindow>,
+    upgrade: Option<String>,
+    go_teams: bool,
+}
+
+struct GoAccessMeta {
+    kind: GoAccessKind,
+    reset_at: Option<i64>,
+    go_teams: bool,
+    action: Option<(GoStepKind, String)>,
+}
+
+/// A Go usage limit's window and, on the Go plan, the Go Plus upgrade Console offered
+/// (`goLimit`, `packages/session-ui/src/timeline/go-access.ts:38-45`).
+fn go_limit_meta(body: Option<&str>) -> GoLimitMeta {
+    let refusal = decode_go_refusal(body);
+    let window = refusal.as_ref().and_then(|r| r.limit_name.as_deref()).and_then(GoWindow::from_limit_name);
+    let upgrade = refusal.as_ref().and_then(|r| {
+        [r.action.as_ref(), r.secondary.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|a| a.kind == GoActionKind::Upgrade)
+            .map(|a| a.url.clone())
+    });
+    let go_teams = refusal.as_ref().is_some_and(|r| r.product.as_deref() == Some("go-teams"));
+    GoLimitMeta { window, upgrade, go_teams }
+}
+
+/// OpenCode Go refusing for its subscription's standing when Console offers a step
+/// (`goAccess`, `packages/session-ui/src/timeline/go-access.ts:10-35`). Anything else stays a
+/// plain error.
+fn go_access_meta(a: &Assistant) -> Option<GoAccessMeta> {
+    let e = a.failure()?;
+    if e.kind != "provider.go-access" {
+        return None;
     }
-    let message = unwrap_error(a.failure.as_ref().map_or(a.error.as_deref().unwrap_or(""), |f| f.message.as_str()));
+    let refusal = decode_go_refusal(e.body.as_deref())?;
+    let action = [refusal.action, refusal.secondary].into_iter().flatten().find_map(|a| {
+        let step_kind = match a.kind {
+            GoActionKind::Renew => GoStepKind::Renew,
+            GoActionKind::Pay => GoStepKind::Pay,
+            GoActionKind::UpdatePayment => GoStepKind::UpdatePayment,
+            GoActionKind::Resume => GoStepKind::Resume,
+            GoActionKind::ExtraUsage | GoActionKind::Upgrade | GoActionKind::AddBalance => return None,
+        };
+        Some((step_kind, a.url))
+    })?;
+    let kind = match refusal.reason? {
+        GoReason::Ended => GoAccessKind::Ended,
+        GoReason::Lapsed => GoAccessKind::Lapsed,
+        GoReason::Paused => GoAccessKind::Paused,
+        GoReason::None | GoReason::Upcoming => return None,
+    };
+    Some(GoAccessMeta {
+        kind,
+        reset_at: (kind == GoAccessKind::Paused).then_some(refusal.resumes_at).flatten(),
+        go_teams: refusal.product.as_deref() == Some("go-teams"),
+        action: Some(action),
+    })
+}
+
+fn go_product_name(go_teams: bool) -> &'static str {
+    if go_teams { "OpenCode Go Teams" } else { "OpenCode Go" }
+}
+
+fn go_window_label(window: GoWindow) -> &'static str {
+    match window {
+        GoWindow::FiveHour => opencode_i18n::t!("ui.sessionTurn.goLimit.window.fiveHour"),
+        GoWindow::Weekly => opencode_i18n::t!("ui.sessionTurn.goLimit.window.weekly"),
+        GoWindow::Monthly => opencode_i18n::t!("ui.sessionTurn.goLimit.window.monthly"),
+    }
+}
+
+fn go_action_label(kind: GoStepKind, go_teams: bool) -> String {
+    let product = if go_teams { "Go Teams" } else { "Go" };
+    match kind {
+        GoStepKind::Renew => opencode_i18n::t!("ui.sessionTurn.goAction.renew", product = product),
+        GoStepKind::Pay => opencode_i18n::t!("ui.sessionTurn.goAction.pay").to_owned(),
+        GoStepKind::UpdatePayment => opencode_i18n::t!("ui.sessionTurn.goAction.updatePayment").to_owned(),
+        GoStepKind::Resume => opencode_i18n::t!("ui.sessionTurn.goAction.resume", product = product),
+    }
+}
+
+fn go_access_line(meta: &GoAccessMeta) -> String {
+    let product = go_product_name(meta.go_teams);
+    match meta.kind {
+        GoAccessKind::Ended => opencode_i18n::t!("ui.sessionTurn.goAccess.ended", product = product),
+        GoAccessKind::Lapsed => opencode_i18n::t!("ui.sessionTurn.goAccess.lapsed", product = product),
+        GoAccessKind::Paused => match meta.reset_at {
+            Some(at) => opencode_i18n::t!(
+                "ui.sessionTurn.goAccess.paused",
+                product = product,
+                date = month_day(LocalTime::at(at))
+            ),
+            None => opencode_i18n::t!("ui.sessionTurn.goAccess.pausedUndated", product = product),
+        },
+    }
+}
+
+enum InlineAction {
+    SwitchModel(String),
+    External { label: String, url: String },
+}
+
+fn status_line<S: TimelineHost>(p: &Pal, words: String, action: Option<InlineAction>) -> El {
+    let line = match action {
+        Some(action) => {
+            let (label, href, role) = match action {
+                InlineAction::SwitchModel(label) => (label, SWITCH_MODEL_HREF.to_owned(), "button"),
+                InlineAction::External { label, url } => (label, url, "link"),
+            };
+            // The action flows on in the same paragraph, as Desktop's inline button/link does.
+            let full = format!("{words} · {label}");
+            let at = full.len() - label.len();
+            let end = full_len(&words, &label);
+            text(full)
+                .key("words")
+                .font(UI)
+                .color(p.muted)
+                .wrap()
+                .w_full()
+                .spans(vec![Span::new(at, end).weight(530.0).color(p.text)])
+                .link(Link::new(at..end, href).role(role).label(label).hover(LinkPaint::new().underline(p.text)))
+                // A plain `<button>` or `<a>` (`timeline-next/row.tsx:1536,1720`, `base.css:84`): the arrow.
+                .cursor(rune::Cursor::Default)
+                .on_link(|s: &mut S, href: &str, tx: &mut Tx| {
+                    if href == SWITCH_MODEL_HREF {
+                        // A button: a middle click on it does nothing.
+                        if tx.button() == rune::PointerButton::Middle {
+                            return;
+                        }
+                        tx.instant();
+                        s.switch_model(tx);
+                    } else {
+                        tx.instant();
+                        s.open_external(href, tx);
+                    }
+                })
+        }
+        None => text(words.clone()).key("words").font(UI).color(p.muted).wrap().w_full(),
+    };
+    row().key("limit").w_full().role("status").label(words).child(readable(p, line))
+}
+
+/// The turn's error row: a limit or Go access notice, or the warning mark and the error.
+pub fn error<S: TimelineHost>(s: &S, p: &Pal, session: &str, a: &Assistant) -> El {
+    if let Some((kind, at)) = limit(a) {
+        if kind == Limit::Go && s.go_notices(session) {
+            let meta = go_limit_meta(a.failure().and_then(|f| f.body.as_deref()));
+            let words = match meta.window {
+                Some(window) => {
+                    let product = go_product_name(meta.go_teams);
+                    let window = go_window_label(window);
+                    match at {
+                        Some(at) => {
+                            let now = s.now_minute_ms();
+                            let (t, today) = (LocalTime::at(at), LocalTime::at(now));
+                            let same_day = (t.year, t.month, t.day) == (today.year, today.month, today.day)
+                                && at - now < 86_400_000;
+                            let time = if same_day { short_time(t) } else { date_time(t) };
+                            opencode_i18n::t!(
+                                "ui.sessionTurn.goLimit.lineWindowReset",
+                                window = window,
+                                time = time,
+                                product = product
+                            )
+                        }
+                        None => opencode_i18n::t!(
+                            "ui.sessionTurn.goLimit.titleWindow",
+                            window = window,
+                            product = product
+                        ),
+                    }
+                }
+                None => limit_copy(kind, at, s.now_minute_ms()).0,
+            };
+            let action = meta.upgrade.map(|url| InlineAction::External {
+                label: opencode_i18n::t!("ui.sessionTurn.goLimit.upgrade").to_owned(),
+                url,
+            });
+            return status_line::<S>(p, words, action);
+        }
+        let (words, action) = limit_copy(kind, at, s.now_minute_ms());
+        let action = action
+            .filter(|_| s.can_switch_model())
+            .map(|label| InlineAction::SwitchModel(label.to_owned()));
+        return status_line::<S>(p, words, action);
+    }
+    if a.failure().is_some_and(|f| f.kind == "provider.go-access")
+        && s.go_notices(session)
+        && let Some(meta) = go_access_meta(a)
+    {
+        let words = go_access_line(&meta);
+        let action = meta.action.map(|(kind, url)| InlineAction::External {
+            label: go_action_label(kind, meta.go_teams),
+            url,
+        });
+        return status_line::<S>(p, words, action);
+    }
+    let message = unwrap_error(a.failure().map_or(a.error().unwrap_or(""), |f| f.message.as_str()));
     row().key("error").w_full().gap(8.0).role("alert").label(message.clone()).child(mark(p)).child(titled(p, &message))
 }
 
@@ -289,7 +491,7 @@ pub fn notice<S: TimelineHost>(s: &S, p: &Pal, n: &Notice, run: crate::compactio
 
 /// Compact bare-mark notice row rendered inside an expanded `ContextGroup`'s `14 pt` nested rail.
 pub fn grouped_notice<S: TimelineHost>(s: &S, p: &Pal, n: &Notice) -> El {
-    notice_classic(s, p, n)
+    notice_classic(s, p, n, &format!("notice-{}", n.id))
 }
 
 /// Like [`notice`], supporting paired agent+model switch dividers (`alongside`) and multi-switch
@@ -298,6 +500,18 @@ pub fn grouped_notice<S: TimelineHost>(s: &S, p: &Pal, n: &Notice) -> El {
 pub fn notice_with<S: TimelineHost>(
     s: &S,
     p: &Pal,
+    n: &Notice,
+    alongside: Option<&Notice>,
+    from: Option<&Notice>,
+    run: crate::compaction::Run,
+) -> El {
+    notice_in_row(s, p, &format!("n-{}", n.id), n, alongside, from, run)
+}
+
+pub(crate) fn notice_in_row<S: TimelineHost>(
+    s: &S,
+    p: &Pal,
+    row_key: &str,
     n: &Notice,
     alongside: Option<&Notice>,
     from: Option<&Notice>,
@@ -326,8 +540,8 @@ pub fn notice_with<S: TimelineHost>(
             let key = format!("ev-{}", n.id);
             let open = s.expanded().contains(&key);
             let events: Vec<_> = crate::activity::events::notice_event(n).into_iter().collect();
-            // The row its trigger draws in (`n-{id}`): a press holds that while the list folds.
-            let hold = format!("n-{}/trigger", n.id);
+            // The row its trigger draws in (`n-{id}` or pending `c-ev-{id}`): a press holds that while the list folds.
+            let hold = format!("{row_key}/trigger");
             crate::activity::event_row::view(
                 s,
                 p,
@@ -335,27 +549,26 @@ pub fn notice_with<S: TimelineHost>(
                 &key,
                 &events,
                 open,
-                crate::disclosure::set::<S>(key.clone(), false, hold.clone()),
-                crate::disclosure::collapse::<S>(key.clone(), false, hold),
+                crate::disclosure::set_in_row::<S>(key.clone(), false, row_key.to_owned(), hold.clone(), 0.0),
+                crate::disclosure::collapse_in_row::<S>(key.clone(), false, row_key.to_owned(), hold, 0.0),
             )
         }
         NoticeKind::Idle => col(),
         NoticeKind::Instructions { .. } | NoticeKind::Restart | NoticeKind::Job { .. } | NoticeKind::Text(_) => {
             if s.timeline_tiles() {
-                notice_tile(s, p, n)
+                notice_tile(s, p, n, row_key)
             } else {
-                notice_classic(s, p, n)
+                notice_classic(s, p, n, row_key)
             }
         }
     }
 }
 
-fn notice_tile<S: TimelineHost>(s: &S, p: &Pal, n: &Notice) -> El {
-    use crate::activity::tiles::{self, TileKind, TileState};
-    let frame = tiles::frame_of(s.knobs());
-    let rm = s.reduced_motion();
+fn notice_tile<S: TimelineHost>(s: &S, p: &Pal, n: &Notice, row_key: &str) -> El {
+    use crate::activity::tiles::{self, RightWord, TileKind, TileOpts, TileState};
+    let opts = TileOpts::from_knobs(s.knobs(), 0, s.reduced_motion());
     let rule_row = |st: TileState, left: El, right: Option<El>, said: String| {
-        let slot_el = tiles::slot(p, frame, TileKind::Rule, st, rm);
+        let slot_el = tiles::slot(p, opts, TileKind::Rule, st);
         tiles::row_line("notice-tile", slot_el, left, right).role("status").label(said)
     };
     match &n.kind {
@@ -378,46 +591,12 @@ fn notice_tile<S: TimelineHost>(s: &S, p: &Pal, n: &Notice) -> El {
             let left = text(label).key("label").font(UI).color(p.muted).truncate_fade().shrink().min_w(0.0);
             rule_row(TileState::Done, left, None, label.to_owned())
         }
-        NoticeKind::Job { id, script: Some(outcome), .. } => {
-            use opencode_kit::model::Outcome;
-            let (st, word, full_label) = match outcome {
-                Outcome::Error => (
-                    TileState::Failed,
-                    Some((opencode_i18n::t!("ui.toolErrorCard.failed"), p.danger)),
-                    opencode_i18n::t!("ui.sessionTimeline.notice.failed", actor = "Script"),
-                ),
-                Outcome::Cancelled => (
-                    TileState::Done,
-                    Some((opencode_i18n::t!("ui.timeline.event.stopped"), p.muted)),
-                    opencode_i18n::t!("ui.sessionTimeline.notice.cancelled", actor = "Script"),
-                ),
-                Outcome::Completed => (
-                    TileState::Done,
-                    None,
-                    opencode_i18n::t!("ui.sessionTimeline.notice.finished", actor = "Script"),
-                ),
-            };
-            let command = script_line(s, id);
-            let words = command.as_ref().map_or_else(|| full_label.clone(), |c| format!("{full_label} {c}"));
-            let left = if let Some(c) = command {
-                let code_font = tiles::CODE_LINE;
-                let line = text(c).key("command").dir(rune::Direction::Ltr).font(code_font).color(p.text).truncate_fade();
-                crate::style::align_baseline(readable(p, line).shrink().min_w(0.0), UI, code_font)
-            } else {
-                let fallback = if word.is_some() {
-                    opencode_i18n::t!("ui.timeline.script.title").to_owned()
-                } else {
-                    full_label
-                };
-                text(fallback).key("label").font(UI).color(p.muted).truncate_fade().shrink().min_w(0.0)
-            };
-            let slot_el = tiles::slot(p, frame, TileKind::Script, st, rm);
-            let right = tiles::right_meta(p, word, None, None);
-            tiles::row_line("notice-tile", slot_el, left, right).role("status").label(words)
+        NoticeKind::Job { id, script: Some(outcome), body, .. } => {
+            crate::activity::script_notice::tile(s, p, opts, session_of(s), row_key, n, id, *outcome, body.as_deref())
         }
         NoticeKind::Job { description: t, script: None, required, .. } => {
             let (st, word, ink) = if *required {
-                (TileState::Failed, Some((opencode_i18n::t!("ui.toolErrorCard.failed"), p.danger)), p.text)
+                (TileState::Failed, Some(RightWord::Alert(opencode_i18n::t!("ui.toolErrorCard.failed"), p.danger)), p.text)
             } else {
                 (TileState::Done, None, p.muted)
             };
@@ -432,7 +611,7 @@ fn notice_tile<S: TimelineHost>(s: &S, p: &Pal, n: &Notice) -> El {
     }
 }
 
-fn notice_classic<S: TimelineHost>(s: &S, p: &Pal, n: &Notice) -> El {
+fn notice_classic<S: TimelineHost>(s: &S, p: &Pal, n: &Notice, row_key: &str) -> El {
     let faint_med = |key: &'static str, words: String| text(words).key(key).font(UI_MED).color(p.faint).truncate_fade().shrink().min_w(0.0);
     let faint = |key: &'static str, words: String| text(words).key(key).font(UI).color(p.faint).truncate_fade().shrink().min_w(0.0);
     // A notice that only tells leads with a faint bare mark, as the timeline's events do (t1582);
@@ -461,23 +640,8 @@ fn notice_classic<S: TimelineHost>(s: &S, p: &Pal, n: &Notice) -> El {
         // `yellow-900` in light and `state-fg-warning` in dark, matching `outcomeNoticeColor`),
         // then the script's first line as the activity list names it. Official shows the job's
         // `cm_…` id there, which tells a reader nothing; the id stays out of the row.
-        NoticeKind::Job { id, script: Some(outcome), .. } => {
-            use opencode_kit::model::Outcome;
-            let (label, m, ink) = match outcome {
-                Outcome::Error => (opencode_i18n::t!("ui.sessionTimeline.notice.failed", actor = "Script"), Mark::Failed, p.danger),
-                Outcome::Cancelled => (opencode_i18n::t!("ui.sessionTimeline.notice.cancelled", actor = "Script"), Mark::Stopped, p.cancelled),
-                Outcome::Completed => (opencode_i18n::t!("ui.sessionTimeline.notice.finished", actor = "Script"), Mark::Completed, p.v2.text_code_accent),
-            };
-            let command = script_line(s, id);
-            let words = command.as_ref().map_or_else(|| label.clone(), |c| format!("{label} {c}"));
-            // The label keeps its width; a long command gives way, cut by its fade.
-            let mut kids = vec![text(label).key("label").font(UI_MED).color(ink)];
-            if let Some(c) = command {
-                let code_font = crate::activity::tiles::CODE_LINE;
-                let c = text(c).key("command").dir(rune::Direction::Ltr).font(code_font).color(p.text).truncate_fade();
-                kids.push(crate::style::align_baseline(readable(p, c).shrink().min_w(0.0), UI_MED, code_font));
-            }
-            line(m, &words, kids)
+        NoticeKind::Job { id, script: Some(outcome), body, .. } => {
+            crate::activity::script_notice::classic(s, p, session_of(s), row_key, n, id, *outcome, body.as_deref())
         }
         NoticeKind::Text(t) | NoticeKind::Job { description: t, .. } => line(Mark::Info, t, vec![faint_med("label", t.clone())]),
         _ => col(),
@@ -500,7 +664,7 @@ fn switched_divider<S: TimelineHost>(
         _ => None,
     });
     let model = pair.iter().flatten().find_map(|x| match &x.kind {
-        NoticeKind::Model { model, previous } => Some((model, previous.as_ref())),
+        NoticeKind::Model { model, previous } => Some((model.as_ref(), previous.as_deref())),
         _ => None,
     });
     let lead = agent.map(|a| opencode_i18n::t!("ui.timeline.notice.agentSwitched", agent = capitalize(a)));
@@ -519,16 +683,27 @@ fn switched_divider<S: TimelineHost>(
     } else {
         let previous = from
             .and_then(|f| match &f.kind {
-                NoticeKind::Model { previous, .. } => previous.as_ref(),
+                NoticeKind::Model { previous, .. } => previous.as_deref(),
                 _ => None,
             })
             .or(own_previous);
         let variant_only = previous.is_some_and(|x| x.provider == model.provider && x.id == model.id);
+        let speed_switch = if variant_only {
+            None
+        } else {
+            previous.and_then(|prev| s.model_speed_switch(model, prev))
+        };
         let (label, variant) = if variant_only {
             let label = if is_default_effort(&model.variant) {
                 opencode_i18n::t!("rune.notice.effortDefault").to_owned()
             } else {
                 opencode_i18n::t!("rune.notice.effortSwitched", effort = effort_label(&model.variant))
+            };
+            (label, None)
+        } else if let Some(speed) = speed_switch {
+            let label = match speed {
+                Some(id) => opencode_i18n::t!("ui.sessionTimeline.notice.speedSwitched", speed = id),
+                None => opencode_i18n::t!("ui.sessionTimeline.notice.speedStandard").to_owned(),
             };
             (label, None)
         } else {
@@ -548,27 +723,6 @@ fn switched_divider<S: TimelineHost>(
         words = words.child(dot("dot")).child(text(effort_label(v)).key("variant").font(UI).color(p.faint));
     }
     crate::compaction::divider_of(s, p, words, run)
-}
-
-/// The first non-blank line of the `execute` call that started script job `id`, on one line, as
-/// the activity list names a running script (`subagents::jobs::scripts`). The notice carries only
-/// the job's id and output; the call that went to the background holds the code, `metadata.jobID`.
-fn script_line<S: TimelineHost>(s: &S, id: &str) -> Option<String> {
-    use opencode_kit::model::{Message, Part};
-    if id.is_empty() {
-        return None;
-    }
-    s.with_transcript(session_of(s), |t| {
-        t.messages.iter().rev().filter_map(|m| match m {
-            Message::Assistant(a) => Some(a),
-            _ => None,
-        }).flat_map(|a| a.parts.iter().rev()).find_map(|p| match p {
-            Part::Tool { name, payload, .. } if name == "execute" && payload.summary().job_id_str() == Some(id) => {
-                payload.summary().input.code_first_line().map(crate::tools::plain::one_line)
-            }
-            _ => None,
-        })
-    }).flatten()
 }
 
 /// The session a notice row draws in: the open one.

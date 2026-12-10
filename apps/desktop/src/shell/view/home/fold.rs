@@ -47,7 +47,7 @@ pub(super) fn view(p: &Pal, day: &str, f: &Fold<'_>, open: bool, rows: Vec<El>, 
         .hover_group()
         .hover(p.hover)
         .press(p.pressed)
-        .on_press_tx(|s: &mut App, _: &mut Tx| s.toggle_home_automations())
+        .on_press(|s: &mut App, _: &mut Tx| s.toggle_home_automations())
         .child(
             el().key("chevron-box").size(16.0, 16.0).center().child(
                 icon(&ic::FILL_TRIANGLE_DOWN, 14.0)
@@ -74,12 +74,12 @@ pub(crate) fn add_flow(s: &mut App, n: usize, running: usize) {
     for i in 0..n {
         let task = tasks[i % tasks.len()];
         let mut ses = base.clone();
-        ses.id = format!("ses_flow{i:04}aaaaaaaaaaaaaaaaaa");
-        ses.title = format!("flow: gauntlet R5 {task}-{:06x} {task}", 0x221c15 + i * 7919);
+        ses.id = format!("ses_flow{i:04}aaaaaaaaaaaaaaaaaa").into();
+        ses.title = format!("flow: gauntlet R5 {task}-{:06x} {task}", 0x221c15 + i * 7919).into_boxed_str();
         ses.updated = *s.now_ms - 20_000 - i as i64 * 37_000;
         ses.created = ses.updated - 600_000;
         if i < running {
-            s.running.insert(ses.id.clone());
+            s.running.insert(ses.id.to_string());
         }
         s.sessions.push(ses);
     }

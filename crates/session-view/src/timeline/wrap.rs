@@ -50,14 +50,18 @@ impl RowSpec {
     /// opens `r-{msg}-{index}`, a question row (`q-`) opens `question-{id}`, a call's row
     /// (`p-`) opens its call (`tool:{id}`), a notice's event row (`n-`) opens `ev-{id}`, a
     /// changed-files row (`td-`) opens its `turn-diff:{id}`, and a turn's group keeps what its
-    /// block was built with (`RowContent::Turn`'s `fold`: a group of thoughts alone opens by
-    /// its first thought's row, work alone by its events row).
+    /// block was built with (`TurnRowKind::Group`'s / `TurnRowKind::Fallback`'s `fold`: a group of
+    /// thoughts alone opens by its first thought's row, work alone by its events row).
     pub(super) fn disclosure(&self) -> std::borrow::Cow<'_, str> {
         use std::borrow::Cow;
-        if let RowContent::Turn { fold, .. } = &self.content
-            && !fold.is_empty()
+        if let RowContent::Turn { detail, .. } = &self.content
+            && let super::TurnRowKind::Group { fold: Some(fold), .. }
+            | super::TurnRowKind::Fallback { fold: Some(fold) } = &detail.kind
         {
-            return Cow::Borrowed(fold.as_str());
+            return Cow::Borrowed(fold);
+        }
+        if let RowContent::PendingNotice(id, _, _) = &self.content {
+            return Cow::Owned(format!("ev-{id}"));
         }
         let fit = |head: &str, next: &str| self.key.strip_prefix(head).map(|rest| Cow::Owned(format!("{next}{rest}")));
         fit("th-", "r-")
@@ -242,8 +246,9 @@ impl RowSpec {
         max_w: f32,
         pl: f32,
     ) -> El {
-        // The room between two rows is the upper row's, under what it shows (`rhythm`).
-        let row = col().w_full().max_w(max_w).pb(self.room_under(s));
+        // Inter-turn and pre-divider spacing lives in standalone `RowContent::Gap` rows so
+        // collapsible rows clip cleanly at their own bottom edge without overhanging padding.
+        let row = col().w_full().max_w(max_w);
         let row = if pl > 0.0 { row.pl(pl) } else { row };
         let row = row.children(heading).child(el);
         let row = if matches!(self.content, RowContent::User { .. } | RowContent::Pending { .. }) && s.smooth_timeline() {
@@ -275,7 +280,18 @@ impl RowSpec {
         } else if matches!(self.content, RowContent::PendingFooter) {
             // Moves on the exact same SLIDE spring as the steer bubbles above it; soft 12 pt
             // feather ensures delivery unmount never hard-slices the label while collapsing.
-            row.fold_glide(opencode_ui::roll::SLIDE).fold_feather(12.0)
+            // Enter holds opacity at 0 while `presence < 0.45` so the first rising steer bubble
+            // clears the footer band before "Pending" eases in, keeps opacity at 1.0 while mounted
+            // across subsequent steers, and fades smoothly out on delivery unmount.
+            let row = row.fold_glide(opencode_ui::roll::SLIDE).fold_feather(12.0);
+            if s.smooth_timeline() && !s.reduced_motion() {
+                let mut tr = rune::Transition::opacity()
+                    .springs(rune::SpringPair::new(opencode_ui::roll::SLIDE, rune::Spring::new(0.16, 0.0)));
+                tr.insertion.opacity_window = (0.45, 1.0);
+                row.transition(tr)
+            } else {
+                row.transition(rune::Transition::none())
+            }
         } else if matches!(self.content, RowContent::User { .. } | RowContent::Pending { .. } | RowContent::TurnFooter { .. }) {
             // User/Pending prompts and sealed TurnFooters (growing their bottom `under` room when
             // a new prompt lands below) glide on SLIDE with zero feather mask over Copy/meta.
@@ -288,10 +304,12 @@ impl RowSpec {
             // it feathers nothing and its cards and trailing Output rows are never faded or
             // clipped by a child's fold (#1362). While closed (such as when mounting at the live
             // tail), it keeps a proportional 10 pt feather instead of a 0 pt razor cut.
-            let rising_tall = s.expanded().opening_tail_skip(&self.disclosure()).is_some_and(|skip| skip > 0);
+            let disc_state = s.expanded().get(&self.disclosure());
+            let rising_tall = matches!(disc_state, Some(crate::disclosure::Disclosure::OpeningTail { skip, .. }) if skip > 0);
+            let shutting_tail = matches!(disc_state, Some(crate::disclosure::Disclosure::Shutting { skip, .. }) if skip > 0);
             let fold_edge = k.get(&crate::disclosure::FOLD_FEATHER);
             let (row, feather) = match self.fold_edge_state(s, body_open) {
-                FoldEdge::Closing => (row.clip_soft(0.0), fold_edge),
+                FoldEdge::Closing => (row.clip_soft(0.0), if shutting_tail { 0.0 } else { fold_edge }),
                 FoldEdge::Open => (row, 0.0),
                 FoldEdge::Closed => (row, COMPACT_FEATHER.min(fold_edge)),
             };

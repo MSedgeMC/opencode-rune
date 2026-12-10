@@ -12,7 +12,7 @@ use super::model::{Row, is_worktree};
 use crate::App;
 use crate::layout_state::TabLayout;
 
-type CellVer = (u32, u64);
+type CellVer = (u64, u64);
 
 /// Exact version stamp of every input read by [`snap`] for one checked-out server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,7 +112,7 @@ fn hash_archived(list: &[SessionInfo]) -> u64 {
     list.len().hash(&mut h);
     for a in list {
         (&a.id, &a.parent, &a.project, &a.title, &a.directory).hash(&mut h);
-        (a.updated, a.created, a.idle, a.viewed, a.busy, &a.outcome, a.archived).hash(&mut h);
+        (a.updated, a.created, a.idle, a.viewed, a.busy, a.outcome_str(), a.archived).hash(&mut h);
     }
     h.finish()
 }

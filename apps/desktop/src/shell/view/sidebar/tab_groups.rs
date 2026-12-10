@@ -10,7 +10,7 @@ use crate::popup::{self, Item, Menu, MenuButton as _};
 use crate::tabs::groups::{self as tg, Color as Hue, Group, Kind, Mode, RenameEvent, drag};
 use opencode_i18n::t;
 
-mod look;
+pub(crate) mod look;
 use look::{color_label, tint};
 
 const CHIP: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0).tracking(-0.04);
@@ -18,6 +18,7 @@ const COUNT: TextStyle = TextStyle::new(11.0, 400.0).lh(16.0);
 const MENU_TRIGGER: &str = "tab-groups-menu";
 /// The list's edge feather and scroll padding (`titlebar.css`: `--vertical-tabs-fade-*`, `scroll-padding-block: 16px`).
 const FADE: f32 = 16.0;
+const GLIDE: Spring = Spring::new(0.22, 0.0);
 
 /// Filter field and automatic grouping menu above the side tabs (`VerticalTabGroupsControls`).
 pub(super) fn controls(s: &App, p: &Pal) -> El {
@@ -53,7 +54,7 @@ pub(super) fn controls(s: &App, p: &Pal) -> El {
     let mut tail = Vec::with_capacity(2);
     if !st.filter.text.is_empty() {
         tail.push(
-            super::super::home::projects::icon_button(p, "tab-groups-filter-clear", t!("common.clear"), &ic::CLOSE, false).on_press_tx(|s: &mut App, tx: &mut Tx| {
+            super::super::home::projects::icon_button(p, "tab-groups-filter-clear", t!("common.clear"), &ic::CLOSE, false).on_press(|s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 let filter = &mut s.kernel.slots.get_mut(&tg::TAB_GROUPS).filter;
                 *filter = rune::TextEdit::new("");
@@ -115,12 +116,13 @@ pub(super) fn list(s: &App, p: &Pal) -> El {
         Some(groups) => {
             // Share the exact visible-order helper with `App::nav_order()` without recomputing `metas`
             // and `groups` a second time.
-            let shortcuts = tg::visible_uids_from(s, &groups);
+            let shortcuts = crate::tabs::strip_motion::without_closing(s, tg::visible_uids_from(s, &groups));
             let show_hints = crate::tab_hints::shown(s);
             let st = tg::state(s);
             let mut sections = col()
                 .key("tab-groups")
                 .w_full()
+                .motion(GLIDE)
                 .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
                     tx.live_only();
                     s.kernel.slots.untracked(&tg::LAYOUT).rects.borrow_mut().insert("list".into(), r);
@@ -144,7 +146,18 @@ pub(super) fn list(s: &App, p: &Pal) -> El {
             }
             // `titlebar.css`'s vertical tabs: a linear mask feathers each edge by what's hidden under it,
             // up to 16px, so an edge with nothing past it stays hard; keyboard reveals stop clear of it.
-            let viewport = col().grow(1.0).shrink().min_h(0.0).focus_inset(p).scroll_fade(rune::ScrollFade::feather(FADE)).scroll_margin(FADE);
+            let viewport = col()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .focus_inset(p)
+                .scroll_fade(rune::ScrollFade::feather(FADE))
+                .scroll_margin(FADE)
+                .on_wheel(|s: &mut App, _, tx: &mut Tx| {
+                    s.preview_scroll_wheel(tx);
+                    false
+                })
+                .on_scroll_offset(crate::view::tab_preview::watch_scroll(s, crate::view::tab_preview::ScrollSurface::TabGroups));
             session_view::scroller::scroller("tab-groups-scroll").build::<App>(p, viewport, sections)
         }
     };
@@ -159,6 +172,8 @@ fn section(s: &App, p: &Pal, g: &Group, first: bool, nav_order: &[String], show_
         .key(format!("tg-{key}"))
         .w_full()
         .gap(2.0)
+        .motion(GLIDE)
+        .transition(block_transition(*s.appearance_state.reduced_motion))
         .on_layout_tx(move |s: &mut App, r: [f32; 4], tx: &mut Tx| {
             tx.live_only();
             s.kernel.slots.untracked(&tg::LAYOUT).rects.borrow_mut().insert(layout_key.clone(), r);
@@ -178,7 +193,8 @@ fn section(s: &App, p: &Pal, g: &Group, first: bool, nav_order: &[String], show_
             .role("tablist")
             .label(if grouped { g.name.clone() } else { t!("settings.general.row.interfaceMode.side").to_owned() })
             .w_full()
-            .gap(2.0);
+            .gap(2.0)
+            .motion(GLIDE);
         for &idx in &g.visible {
             if let Some(tab) = s.tabs.get(idx) {
                 rows = rows.child(tab_row(s, p, g, tab, idx, nav_order, show_hints));
@@ -193,7 +209,7 @@ fn section(s: &App, p: &Pal, g: &Group, first: bool, nav_order: &[String], show_
                 .radius(1.0)
                 .fill(look::label(s, p, g).rail)
                 .a11y_hidden();
-            c.child(col().key("items").w_full().pl(16.0).child(rail).child(rows))
+            c.child(col().key("items").w_full().pl(16.0).motion(GLIDE).child(rail).child(rows))
         } else {
             c.child(rows)
         };
@@ -259,7 +275,7 @@ fn header(s: &App, p: &Pal, g: &Group) -> El {
         .center_y()
         .radius(6.0)
         .focus_inset(p)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| tg::header_press(s, &press_key, tx))
+        .on_press(move |s: &mut App, tx: &mut Tx| tg::header_press(s, &press_key, tx))
         .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| header_drag(s, &drag_key, d, tx))
         .child(chip);
     if collapsed && count > 0 {
@@ -308,20 +324,28 @@ fn tab_row(s: &App, p: &Pal, g: &Group, t: &crate::tabs::Tab, tab_index: usize, 
     let marked = s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target);
     let active = !s.settings_open() && s.current_tab().as_deref() == Some(uid.as_str());
     let mark = crate::view::tab_strip::status(s, t);
+    let muted = !draft && crate::session_menu::preferences::muted(&t.server, &t.id) && mark != Some(TabItemStatus::Busy);
     let shortcut = nav_order.iter().take(9).position(|u| u == &uid).map(|i| i + 1);
     let avatar = match (draft, shortcut) {
         (true, Some(n)) => crate::view::tab_strip::draft_avatar(p, active, n, show_hints),
         (true, None) => icon(&crate::view::tab_strip::DRAFT_PENCIL, 16.0).color(if active { p.icon } else { p.icon_muted }),
         (false, _) => crate::icons::tab_badge(s, p, face.project, &project_or_dir(face.project, face.dir), shortcut, show_hints),
     };
-    let status_el = match mark {
-        Some(m @ (TabItemStatus::Busy | TabItemStatus::Attention)) => Some(super::sections::status_mark(p, m)),
-        Some(m @ (TabItemStatus::Unread | TabItemStatus::Failed)) if !active => Some(super::sections::status_mark(p, m)),
-        _ => None,
+    let status_el = if muted {
+        Some(super::pins::muted_mark(p))
+    } else {
+        match mark {
+            Some(m @ (TabItemStatus::Busy | TabItemStatus::Attention)) => Some(super::sections::status_mark(p, m)),
+            Some(m @ (TabItemStatus::Unread | TabItemStatus::Failed)) if !active => Some(super::sections::status_mark(p, m)),
+            _ => None,
+        }
     };
+    let sel_key = format!("tab:{uid}");
+    let multi_selected = super::selection::is_selected(s, &sel_key);
+    let highlighted = active || multi_selected;
     let editing = crate::session_menu_view::field(s, p, &target, UI_MED);
     let is_editing = editing.is_some();
-    let ink = if active || mark.is_some() { p.text } else { p.muted };
+    let ink = if highlighted || (!muted && mark.is_some()) { p.text } else { p.muted };
     let make_title = || text(face.title.clone()).font(UI).color(ink).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
     let title_el = match editing {
         Some(field) => row().key("title").grow(1.0).shrink().min_w(0.0).child(field),
@@ -333,7 +357,7 @@ fn tab_row(s: &App, p: &Pal, g: &Group, t: &crate::tabs::Tab, tab_index: usize, 
             .h(28.0)
             .center_y()
             .mr(24.0)
-            .clip_fade_linear(0.0, 0.0, 16.0, 0.0)
+            .clip_fade_x_linear(0.0, 16.0)
             .child(make_title().truncate_fade_width(0.0).mr(-24.0)),
         None => {
             let rest = row().key("rest").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center_y().child(make_title().truncate_fade_width(16.0 / UI.size)).group_opacity(1.0, 0.0);
@@ -341,7 +365,7 @@ fn tab_row(s: &App, p: &Pal, g: &Group, t: &crate::tabs::Tab, tab_index: usize, 
                 .key("emph")
                 .pin(Some(0.0), Some(0.0), Some(24.0), Some(0.0))
                 .center_y()
-                .clip_fade_linear(0.0, 0.0, 16.0, 0.0)
+                .clip_fade_x_linear(0.0, 16.0)
                 .child(make_title().truncate_fade_width(0.0).mr(-24.0))
                 .group_opacity(0.0, 1.0);
             el().key("title").grow(1.0).shrink().min_w(0.0).h(28.0).child(rest).child(hov)
@@ -361,7 +385,7 @@ fn tab_row(s: &App, p: &Pal, g: &Group, t: &crate::tabs::Tab, tab_index: usize, 
             .focus_inset(p)
             .hover(p.hover)
             .press(p.pressed)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| s.close_tab(&close_uid, tx))
+            .on_press(move |s: &mut App, tx: &mut Tx| s.close_tab_animated(&close_uid, tx))
             .child(icon(&ic::XMARK_SMALL, 14.0).color(p.icon_muted));
         // Status mark and close button share the same out-of-flow 20×20 slot pinned 4 pt from
         // the row's end (matching `sections/row.rs`) so idle titles lose zero width.
@@ -398,6 +422,7 @@ fn tab_row(s: &App, p: &Pal, g: &Group, t: &crate::tabs::Tab, tab_index: usize, 
     let combine = drag_st.combine_tab(&tkey);
     let dragging = drag_st.dragging_tab(&tkey);
 
+    let (sel_press, sel_ctx) = (sel_key.clone(), sel_key);
     let mut slot = row()
         .key(anchor_key)
         .role("tab")
@@ -410,25 +435,30 @@ fn tab_row(s: &App, p: &Pal, g: &Group, t: &crate::tabs::Tab, tab_index: usize, 
         .center_y()
         .radius(6.0)
         .focus_inset(p)
-        .fill(if active || dragging.is_some() { p.pressed } else if marked { p.hover } else { Color::TRANSPARENT })
-        .hover(if active || dragging.is_some() || marked { Color::TRANSPARENT } else { p.hover })
+        .fill(if highlighted || dragging.is_some() { p.pressed } else if marked { p.hover } else { Color::TRANSPARENT })
+        .hover(if highlighted || dragging.is_some() || marked { Color::TRANSPARENT } else { p.hover })
         .hover_group()
         .hover_motion(INSTANT, INSTANT)
+        .motion(GLIDE)
+        .transition(tab_transition(*s.appearance_state.reduced_motion))
         .matched(format!("{}-{uid}", crate::view::tab_strip::MATCHED))
         .on_layout_tx(move |s: &mut App, r: [f32; 4], tx: &mut Tx| {
             tx.live_only();
             s.kernel.slots.untracked(&tg::LAYOUT).rects.borrow_mut().insert(layout_key.clone(), r);
         })
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| tg::tab_press(s, &press_uid, tx))
-        .closable_tab(move |s: &mut App, tx: &mut Tx| s.close_tab(&middle_uid, tx))
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            if super::selection::handle_press(s, &sel_press, tx) {
+                return;
+            }
+            tg::tab_press(s, &press_uid, tx);
+        })
+        .closable_tab(move |s: &mut App, tx: &mut Tx| s.close_tab_animated(&middle_uid, tx))
         .on_double_press(move |s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.begin_rename(&dbl_target);
         })
         .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
-            if inside {
-                s.prefetch_session(&hover_uid);
-            }
+            s.hover_prefetch(&hover_uid, inside, tx);
             s.preview_hover_at(&hover_uid, &hover_anchor, inside, tx);
         })
         .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| {
@@ -455,7 +485,15 @@ fn tab_row(s: &App, p: &Pal, g: &Group, t: &crate::tabs::Tab, tab_index: usize, 
             slot = slot.offset(0.0, shift);
         }
     }
-    crate::session_menu::on(slot, target)
+    if muted {
+        slot = slot.description(super::pins::muted_description(mark));
+    }
+    slot.on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
+        if super::selection::handle_context_menu(s, &sel_ctx, press, tx) {
+            return;
+        }
+        crate::session_menu::open(s, target.clone(), press, tx);
+    })
 }
 
 fn open_group_menu(s: &mut App, key: &str, at: rune::PopupAnchor, tx: &mut Tx) {
@@ -553,6 +591,9 @@ fn tab_drag(
     d: &mut Drag,
     tx: &mut Tx,
 ) {
+    if d.phase == Phase::Down && super::selection::enabled(s) && super::selection::is_modifier(tx.mods()) {
+        return;
+    }
     // Mouse-down selects tabs immediately on desktop (`ours.md` §5.8), before any drag starts.
     if d.phase == Phase::Down && !session_view::style::touch_controls() && s.current_tab().as_deref() != Some(uid) {
         s.select_tab(uid, tx);

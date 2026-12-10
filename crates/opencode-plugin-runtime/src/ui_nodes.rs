@@ -9,8 +9,8 @@ use std::rc::Rc;
 use opencode_plugin_spec::NodeKind;
 use opencode_ui::palette::{Pal, kit, pal, token};
 use opencode_ui::{keymap, odometer, widgets};
-use rune::{Chord, Color, Direction, El, Icon, Shadow, Spring, TextStyle, col, el, icon as rune_icon, row, text};
-use rune_kit::{ButtonVariant, Loader};
+use rune::{Chord, Color, Direction, DynamicIconId, El, Icon, IconSource, OwnedIcon, Shadow, Spring, TextStyle, col, el, icon as rune_icon, row, text};
+use rune_kit::{ButtonSkin, ButtonVariant, Loader};
 use rune_psychoscript::{Data, HostNode, NodeArgs};
 
 use crate::icons;
@@ -97,7 +97,7 @@ pub fn rendering() -> Option<Rc<str>> {
 }
 
 /// Icon `name`: the rendering plugin's own (`icons/<name>.svg`), else the host's or the app's.
-pub fn named_icon(name: &str) -> &'static Icon {
+pub fn named_icon(name: &str) -> IconSource {
     icons::resolve(rendering().as_deref().unwrap_or_default(), name)
 }
 
@@ -120,8 +120,8 @@ pub fn base_nodes<S: 'static>(
         node("iconButton", move |a| icon_button(a, command_chord)),
         node("radio", radio),
         node("checkbox", checkbox),
-        node("badge", |a| Ok(badge_widget(kit(&p(a)), a.string("text").unwrap_or_default()))),
-        node("loader", |a| Ok(Loader::new().size(a.number("size").unwrap_or(16.0) as f32).build(kit(&p(a))))),
+        node("badge", |a| Ok(badge_widget(&kit(&p(a)), a.string("text").unwrap_or_default()))),
+        node("loader", |a| Ok(Loader::new().size(a.number("size").unwrap_or(16.0) as f32).build(&kit(&p(a))))),
         node("serverIndicator", server_indicator),
         node("progressCircle", progress_circle),
         node("segmented", segmented),
@@ -330,11 +330,9 @@ fn metric(a: &mut NodeArgs) -> Result<El, String> {
 
 fn keybind(a: &mut NodeArgs, catalog_chord: fn(&str) -> Option<Chord>) -> Result<El, String> {
     let caps = match (a.string("keys"), a.string("command")) {
-        (Some(keys), _) => keys
-            .parse::<rune::Keybind>()
+        (Some(keys), _) => rune::KeyBindings::parse_alternatives(keys)
             .ok()
-            .and_then(|k| k.chords().first().copied())
-            .map(keymap::caps)
+            .and_then(|kb| kb.first().map(|s| keymap::sequence::caps(s.chords())))
             .unwrap_or_else(|| vec![keys.to_owned()]),
         // A chord Settings bound the command shows one keycap per stroke (opencode#64395).
         (None, Some(command)) => match keymap::sequence::first(command) {
@@ -380,9 +378,16 @@ fn button(a: &mut NodeArgs) -> Result<El, String> {
     // (`packages/app/src/runtime/plugin/ui.tsx:25-41`: `disabled={props.disabled || props.busy}`,
     // `icon={props.busy ? undefined : props.icon}`, `<Loader width={14} height={14} />`;
     // `button.css:13`). The SSH cover's and row's own buttons do the same (`ssh/cover.tsx:46-59`).
-    let mut b = widgets::button(words.clone(), variant(a.string("variant"))).size(size).disabled(disabled || loading);
+    let button_variant = variant(a.string("variant"));
+    let mut b = widgets::button(words.clone(), button_variant).size(size).disabled(disabled || loading);
     if let Some(lead) = a.string("icon").filter(|_| !loading) {
-        b = b.icon(named_icon(lead));
+        match named_icon(lead) {
+            IconSource::Static(ic) => b = b.icon(ic),
+            IconSource::Dynamic(ic) => {
+                let ink = ButtonSkin::for_variant(&k, button_variant).icon;
+                b = b.leading(rune_icon(ic, k.text_size(16.0)).key("icon").color(ink));
+            }
+        }
     }
     if loading {
         let k_spin = k.clone();
@@ -391,7 +396,7 @@ fn button(a: &mut NodeArgs) -> Result<El, String> {
             row().gap(6.0).center_y().child(spinner).child(text(words).font(style).color(ink))
         });
     }
-    let el = focus(a, widgets::not_allowed(b.build(k), disabled));
+    let el = focus(a, widgets::not_allowed(b.build(&k), disabled));
     Ok(if disabled || loading { el } else { a.on_press(el, "onPress") })
 }
 
@@ -431,7 +436,7 @@ fn radio(a: &mut NodeArgs) -> Result<El, String> {
         Some("accent") => token(pal.dark, "text-text-accent"),
         _ => None,
     };
-    let r = radio_widget(kit(&pal), a.string("text").unwrap_or_default(), a.string("description").unwrap_or_default(), checked, a.flag("disabled"), tone, a.number("lineHeight").unwrap_or(20.0) as f32);
+    let r = radio_widget(&kit(&pal), a.string("text").unwrap_or_default(), a.string("description").unwrap_or_default(), checked, a.flag("disabled"), tone, a.number("lineHeight").unwrap_or(20.0) as f32);
     Ok(if a.flag("disabled") { r } else { a.on_press_with(r, "onChange", vec![("checked", Data::Bool(true))]) })
 }
 
@@ -448,9 +453,9 @@ fn checkbox(a: &mut NodeArgs) -> Result<El, String> {
     if a.flag("presentation") {
         // `Checkbox presentation` (`site-chooser.tsx:599-604`): draws only the 16x20 box visually
         // inside an `option` row, with no role, focus or click handler.
-        return Ok(checkbox_box(kit(&pal), mark, disabled, layer).a11y_hidden());
+        return Ok(checkbox_box(&kit(&pal), mark, disabled, layer).a11y_hidden());
     }
-    let c = checkbox_widget(kit(&pal), a.string("text").unwrap_or_default(), a.string("description").unwrap_or_default(), mark, disabled, layer);
+    let c = checkbox_widget(&kit(&pal), a.string("text").unwrap_or_default(), a.string("description").unwrap_or_default(), mark, disabled, layer);
     Ok(if disabled { c } else { a.on_press_with(c, "onChange", vec![("checked", Data::Bool(!checked))]) })
 }
 
@@ -615,7 +620,7 @@ fn server_indicator(a: &mut NodeArgs) -> Result<El, String> {
         return Ok(slot().role("status").child(rune_icon(named_icon("lock"), 12.0).color(pal.icon_muted)));
     }
     if a.flag("connecting") || field("checking") == Data::Bool(true) {
-        return Ok(slot().role("status").child(Loader::new().size(12.0).build(kit(&pal))));
+        return Ok(slot().role("status").child(Loader::new().size(12.0).build(&kit(&pal))));
     }
     if field("incompatible") == Data::Bool(true) {
         return Ok(rune_icon(named_icon("warning"), 16.0).color(pal.v1_icon_warning));
@@ -646,7 +651,7 @@ pub fn dialog_header(a: &mut NodeArgs, attach_close: impl FnOnce(El) -> El) -> R
             .gap(6.0)
             .center_y()
             .child(title_el.truncate().shrink().min_w(0.0))
-            .child(badge_widget(kit(&pal), &badge)),
+            .child(badge_widget(&kit(&pal), &badge)),
         None => {
             if a.get("wrapTitle").is_none() || a.flag("wrapTitle") {
                 title_el = title_el.wrap_anywhere().w_full();
@@ -695,45 +700,59 @@ fn progress_circle(a: &mut NodeArgs) -> Result<El, String> {
     let size = a.number("size").map_or(view, |s| s as f32);
     let percent = a.number("percentage").unwrap_or(0.0).clamp(0.0, 100.0).round() as u32;
     let (track, arc) = ring_icons(view, stroke, percent);
-    let icon = icons::icon;
     let place = |e: El| e.pin(Some(0.0), Some(0.0), None, None);
     let mut out = el().size(size, size);
-    if let Some(track) = icon(track) {
-        out = out.child(place(rune_icon(track, size).color(a.color("track").unwrap_or(pal.q.layer4))));
+    if let Some(track) = track {
+        out = out.child(place(rune_icon(&track, size).color(a.color("track").unwrap_or(pal.q.layer4))));
         if let (true, Some(overlay)) = (indicator, a.color("overlay")) {
             out = out.child(place(rune_icon(track, size).color(overlay)));
         }
     }
-    if let Some(arc) = arc.and_then(icon) {
+    if let Some(arc) = arc {
         out = out.child(place(rune_icon(arc, size).color(a.color("progress").unwrap_or(pal.icon))));
     }
     Ok(out)
 }
 
-/// The ring's track and arc icons (`None` for an empty arc), interned once per look and percent.
-fn ring_icons(view: f32, stroke: f32, percent: u32) -> (u32, Option<u32>) {
-    type RingCache = HashMap<(u32, u32, u32), (u32, Option<u32>)>;
+/// Maximum cached `(view, stroke, percent)` ring handles kept per thread.
+const MAX_RING_CACHE_ENTRIES: usize = 256;
+
+/// The ring's track and arc icons (`None` for an empty arc), sharing one cached track slot per
+/// `(view, stroke)` and bounded ephemeral arc entries regenerated transparently if evicted.
+pub fn ring_icons(view: f32, stroke: f32, percent: u32) -> (Option<OwnedIcon>, Option<OwnedIcon>) {
     thread_local! {
-        static RINGS: RefCell<RingCache> = RefCell::default();
+        static TRACKS: RefCell<HashMap<(u32, u32), DynamicIconId>> = RefCell::default();
+        static ARCS: RefCell<HashMap<(u32, u32, u32), Option<DynamicIconId>>> = RefCell::default();
     }
-    let key = (view.to_bits(), stroke.to_bits(), percent);
-    if let Some(found) = RINGS.with_borrow(|r| r.get(&key).copied()) {
-        return found;
+    let tk = (view.to_bits(), stroke.to_bits());
+    let ak = (tk.0, tk.1, percent);
+    let hit_track = TRACKS.with_borrow(|t| t.get(&tk).copied()).and_then(icons::icon);
+    let hit_arc = ARCS.with_borrow(|a| a.get(&ak).copied()).and_then(|aid| aid.map_or(Some(None), |id| icons::icon(id).map(Some)));
+    if let (Some(track), Some(arc)) = (hit_track.as_ref(), hit_arc.as_ref()) {
+        return (Some(track.clone()), arc.clone());
     }
     let (c, r) = (view / 2.0, view / 2.0 - stroke / 2.0);
     let circle = format!(r#"<circle cx="{c}" cy="{c}" r="{r}" stroke="currentColor" stroke-width="{stroke}"/>"#);
-    let arc = match percent {
-        0 => None,
-        100 => Some(circle.clone()),
-        _ => {
-            let angle = percent as f32 / 100.0 * std::f32::consts::TAU;
-            let (x, y) = (c + r * angle.sin(), c - r * angle.cos());
-            Some(format!(r#"<path d="M{c} {top}A{r} {r} 0 {large} 1 {x:.3} {y:.3}" stroke="currentColor" stroke-width="{stroke}"/>"#, top = c - r, large = u8::from(percent > 50)))
+    let track = hit_track.or_else(|| {
+        let (tid, ic) = icons::register_ephemeral(&format!("ring-track-{view}-{stroke}"), view, &circle)?;
+        TRACKS.with_borrow_mut(|t| { if t.len() >= 16 { t.clear(); t.shrink_to(16); } t.insert(tk, tid); });
+        Some(ic)
+    });
+    let arc = hit_arc.unwrap_or_else(|| {
+        let body = match percent {
+            0 => None,
+            100 => Some(circle),
+            _ => {
+                let a = percent as f32 / 100.0 * std::f32::consts::TAU;
+                Some(format!(r#"<path d="M{c} {t}A{r} {r} 0 {l} 1 {:.3} {:.3}" stroke="currentColor" stroke-width="{stroke}"/>"#, c + r * a.sin(), c - r * a.cos(), t = c - r, l = u8::from(percent > 50)))
+            }
+        };
+        let made = body.and_then(|b| icons::register_ephemeral(&format!("ring-arc-{view}-{stroke}-{percent}"), view, &b));
+        if percent == 0 || made.is_some() {
+            ARCS.with_borrow_mut(|a| { if a.len() >= MAX_RING_CACHE_ENTRIES { a.clear(); a.shrink_to(MAX_RING_CACHE_ENTRIES); } a.insert(ak, made.as_ref().map(|(id, _)| *id)); });
         }
-    };
-    let track = icons::intern_icon("js", &format!("ring-track-{view}-{stroke}"), &circle, view);
-    let arc = arc.map(|a| icons::intern_icon("js", &format!("ring-arc-{view}-{stroke}-{percent}"), &a, view));
-    RINGS.with_borrow_mut(|r| r.insert(key, (track, arc)));
+        made.map(|(_, ic)| ic)
+    });
     (track, arc)
 }
 
@@ -757,7 +776,7 @@ fn segmented(a: &mut NodeArgs) -> Result<El, String> {
     Ok(track)
 }
 
-fn segmented_button(p: &Pal, key: String, glyph: &'static Icon, active: bool, help: String) -> El {
+fn segmented_button(p: &Pal, key: String, glyph: IconSource, active: bool, help: String) -> El {
     el().key(key)
         .size(40.0, 28.0)
         .radius(6.0)

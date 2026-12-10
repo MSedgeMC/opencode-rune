@@ -11,8 +11,8 @@ use std::rc::Rc;
 use opencode_kit::model::{self, InboxItem, Message, Transcript};
 
 use super::{
-    RowContent, RowSpec, TurnMeta, delivery, dividers, entries, interrupted, prompt_images_in,
-    prompts_join, rhythm, turn_cache,
+    RowContent, RowSpec, TurnMeta, UserShells, delivery, dividers, entries_in, interrupted,
+    prompt_images_in, prompts_join, rhythm, turn_cache,
 };
 use crate::TimelineHost;
 use crate::compaction::Run;
@@ -35,16 +35,16 @@ impl SpanOut {
         for chunk in self.chunks {
             out.extend(chunk.iter().cloned().map(|mut r| {
                 match &mut r.content {
-                    RowContent::Turn { start, end, live, shimmers, .. } => {
+                    RowContent::Turn { start, end, detail, .. } => {
                         if let Ok(i) = turns.binary_search_by_key(start, |m| m.start) {
                             *end = turns[i].end;
-                            *live = turns[i].live;
-                            *shimmers &= turns[i].live;
+                            detail.live = turns[i].live;
+                            detail.shimmers &= turns[i].live;
                         }
                     }
                     RowContent::ToolImages { start, end, .. } => {
-                        if let Ok(i) = turns.binary_search_by_key(start, |m| m.start) {
-                            *end = turns[i].end;
+                        if let Ok(i) = turns.binary_search_by_key(&(*start as usize), |m| m.start) {
+                            *end = turns[i].end as u32;
                         }
                     }
                     _ => {}
@@ -73,10 +73,11 @@ pub(super) struct SpanBuilder {
     shell_gaps: Vec<(usize, usize, f32)>,
     turns: Vec<TurnMeta>,
     tiles: bool,
+    older: bool,
 }
 
 impl SpanBuilder {
-    fn new(tiles: bool) -> Self {
+    fn new(tiles: bool, older: bool) -> Self {
         Self {
             chunks: Vec::new(),
             chunks_rows: 0,
@@ -84,6 +85,7 @@ impl SpanBuilder {
             shell_gaps: Vec::new(),
             turns: Vec::new(),
             tiles,
+            older,
         }
     }
 
@@ -119,8 +121,10 @@ impl SpanBuilder {
             self.shell_gaps.clear();
             return;
         }
+        let has_above = self.older || self.chunks_rows > 0;
         space_shells(&mut self.pending, std::mem::take(&mut self.shell_gaps));
         dividers::pair_switches(t, &mut self.pending);
+        rhythm::insert_gaps(t, has_above, &mut self.pending);
         dividers::stack(t, &mut self.pending);
         rhythm::space(t, self.tiles, &mut self.pending);
         if !self.pending.is_empty() {
@@ -133,7 +137,7 @@ impl SpanBuilder {
     fn tail_at(&self, t: &Transcript, first: usize) -> usize {
         let spacer = |r: &RowSpec| match &r.content {
             RowContent::TurnDiff { .. } | RowContent::Compaction { .. } => true,
-            RowContent::Notice { message, .. } => matches!(&t.messages[*message], Message::Notice(n) if crate::turn_errors::is_divider(n)),
+            RowContent::Notice { message, .. } => matches!(&t.messages[*message as usize], Message::Notice(n) if crate::turn_errors::is_divider(n)),
             _ => false,
         };
         let min_p = first.saturating_sub(self.chunks_rows);
@@ -206,8 +210,8 @@ impl<'a> TurnBuild<'a> {
         let shell_live = |failed: bool, step: &model::Assistant| {
             !failed
                 && step.completed.is_none()
-                && step.error.is_none()
-                && step.parts.iter().any(|p| matches!(p, model::Part::Tool { status: model::ToolStatus::Running | model::ToolStatus::Pending, .. }))
+                && !step.has_error()
+                && step.parts.iter().any(|p| matches!(p, model::Part::Tool(t) if matches!(t.status, model::ToolStatus::Running | model::ToolStatus::Pending)))
         };
         let shell_failed = match self {
             Self::Shell { start, .. } => matches!(messages.get(*start), Some(Message::Note { failed: true, .. })),
@@ -305,6 +309,9 @@ pub(super) struct Inputs<'a> {
     pub busy: bool,
     /// Whether this session's own server execution is active (`TimelineHost::is_session_executing`).
     pub executing: bool,
+    /// Whether this session's own last turn can still stream or hold a live trailing thought
+    /// (false when reverted, preparing, awaiting only detached subagents, or blocked on user wait/retry).
+    pub turn_busy: bool,
     pub stopped: bool,
     /// A staged revert's boundary: it hides its message, all after it and the waiting steers.
     pub revert: Option<&'a str>,
@@ -345,9 +352,20 @@ impl<'a> Inputs<'a> {
         // A new session's first prompt has no reply above it yet, and Working (or Interrupted if
         // stopped before the first reply arrives) shows under it all the same.
         let actions = last_assistant.or_else(|| ((busy || stopped) && revert.is_none() && shown > 0).then(|| last_turn.unwrap_or(shown - 1)));
+        let detail = s.timeline_detail();
+        let blocked_thinking = matches!(
+            run.activity(),
+            Some(crate::run_state::LiveActivity::WaitingUser(_) | crate::run_state::LiveActivity::Retrying)
+        );
+        let turn_busy = busy
+            && revert.is_none()
+            && s.working_label_for(&t.session).is_none()
+            && s.subagents_awaited(&t.session) == 0
+            && !(blocked_thinking && turns::ends_in_thought(&t.messages[..shown], &detail, executing));
         Inputs {
             busy,
             executing,
+            turn_busy,
             stopped,
             revert,
             shown,
@@ -357,7 +375,7 @@ impl<'a> Inputs<'a> {
             runs_off: actions.is_some() || queued.is_some(),
             // Not the session's start while older messages remain to land above.
             older: s.more_above(&t.session),
-            detail: s.timeline_detail(),
+            detail,
             turn_diffs: s.turn_diffs(),
             full_codemode: s.full_codemode(&t.session),
             flatten_code_mode: s.flatten_code_mode(),
@@ -388,7 +406,7 @@ pub(super) fn run_at(messages: &[Message], c: usize) -> Option<(String, BTreeSet
     let first = run_start(messages, c)?;
     let Message::User { id, .. } = &messages[first] else { return None };
     let files = messages[first..c].iter().filter_map(|m| match m {
-        Message::Assistant(a) => Some(a.changed.iter().cloned()),
+        Message::Assistant(a) => Some(a.changed().iter().cloned()),
         _ => None,
     }).flatten().collect();
     Some((id.clone(), files))
@@ -426,16 +444,17 @@ struct Open {
 /// ends where the next starts ([`boundary`]): the turn before it ends there, and what follows the
 /// transcript's end (the run's tail, the waiting steers) is the last span's.
 pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, range: Range<usize>, last: bool) -> SpanOut {
-    let mut out = SpanBuilder::new(inp.timeline_tiles);
+    // Rows stand above a span that doesn't start the transcript.
+    let base = range.start > 0;
+    let older = inp.older || base;
+    let mut out = SpanBuilder::new(inp.timeline_tiles, older);
     let shown = inp.shown;
     let messages = &t.messages[..shown];
+    let mut user_shells = UserShells::new(messages);
     let detail = &inp.detail;
     let script_diffs = inp.full_codemode;
     let flatten_cm = inp.flatten_code_mode;
     let turn_diffs = inp.turn_diffs;
-    // Rows stand above a span that doesn't start the transcript.
-    let base = range.start > 0;
-    let older = inp.older || base;
     let mut turn_build = TurnBuild::Idle;
     // The run under way (`execution`): its first prompt and the files its steps changed.
     let mut run = if base { run_at(messages, range.start) } else { None };
@@ -482,10 +501,10 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
                     continue;
                 }
                 if let Some(r) = &mut run {
-                    r.1.extend(a.changed.iter().cloned());
+                    r.1.extend(a.changed().iter().cloned());
                 }
                 open.last_step = Some(mi);
-                let step_aborted = a.failure.as_ref().is_some_and(|f| interrupted(&f.kind));
+                let step_aborted = a.failure().is_some_and(|f| interrupted(&f.kind));
                 if super::parts::last_reply_text(m).is_some() {
                     open.reply = Some(mi);
                 }
@@ -496,7 +515,7 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
                 // whatever the setting (`timeline-next/projection.ts`'s `turnRows`).
                 if step_aborted && matches!(messages.get(mi + 1), Some(Message::Assistant(_))) {
                     turn_build.flush(s, t, &mut out, mi + 1, false, detail, script_diffs, flatten_cm, turn_diffs);
-                    out.push(RowSpec { key: format!("d-{}", a.id), content: RowContent::TurnDivider(Run::default()), streaming: false, under: 0.0, divider: None });
+                    out.push(RowSpec { key: format!("d-{}", a.id), content: RowContent::TurnDivider(Run::default()), streaming: false });
                     open.reply = None;
                     open.aborted = false;
                 }
@@ -505,10 +524,20 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
             Message::Notice(n) if n.kind == model::NoticeKind::Idle => match run.take().filter(|r| turn_diffs && !r.1.is_empty()) {
                 Some((from, files)) => {
                     turn_build.flush(s, t, &mut out, mi, false, detail, script_diffs, flatten_cm, turn_diffs);
-                    out.push(RowSpec { key: format!("td-{}", n.id), content: RowContent::TurnDiff { idle: mi, from, files: files.into_iter().collect(), pt: 16.0 }, streaming: false, under: 0.0, divider: None });
+                    out.push(RowSpec {
+                        key: format!("td-{}", n.id),
+                        content: RowContent::TurnDiff {
+                            from: from.into_boxed_str(),
+                            detail: Box::new(super::TurnDiffDetail { idle: mi as u32, pt: 16.0, files: files.into_iter().collect() }),
+                        },
+                        streaming: false,
+                    });
                 }
                 None => turn_build.push_if_open(Entry::Idle),
             },
+            Message::Notice(n) if user_shells.echoes(n) => {
+                turn_build.push_if_open(Entry::Skip);
+            }
             Message::Notice(n) if turn_build.is_open() || crate::detail::notice_folds(n, detail) => {
                 match notice_placement(n, detail) {
                     _ if crate::detail::notice_folds(n, detail) => {
@@ -518,20 +547,20 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
                     _ => {
                         turn_build.flush(s, t, &mut out, mi, false, detail, script_diffs, flatten_cm, turn_diffs);
                         let pt = if crate::turn_errors::is_divider(n) { 0.0 } else { rhythm::NOTICE_PT };
-                        out.push(RowSpec { key: format!("n-{}", n.id), content: RowContent::Notice { message: mi, alongside: None, from: None, run: Run::default(), pt }, streaming: false, under: 0.0, divider: None });
+                        out.push(RowSpec { key: format!("n-{}", n.id), content: RowContent::Notice { message: mi as u32, alongside: None, from: None, run: Run::default(), pt }, streaming: false });
                     }
                 }
             }
             Message::Notice(n) => {
                 if notice_placement(n, detail) == Placement::Separate {
                     let pt = if crate::turn_errors::is_divider(n) { 0.0 } else { rhythm::NOTICE_PT };
-                    out.push(RowSpec { key: format!("n-{}", n.id), content: RowContent::Notice { message: mi, alongside: None, from: None, run: Run::default(), pt }, streaming: false, under: 0.0, divider: None });
+                    out.push(RowSpec { key: format!("n-{}", n.id), content: RowContent::Notice { message: mi as u32, alongside: None, from: None, run: Run::default(), pt }, streaming: false });
                 }
             }
             Message::User { id, .. } => {
                 run.get_or_insert_with(|| (id.clone(), Default::default()));
                 let end = delivery::end(turn_build.prefix_range(), turn_build.steps(), messages, mi, detail);
-                let extra = if turn_build.is_open() { entries(&messages[mi..end], detail) } else { Vec::new() };
+                let extra = if turn_build.is_open() { entries_in(messages, &messages[mi..end], detail) } else { Vec::new() };
                 turn_build.flush_extended(s, t, &mut out, extra, end, false, detail, script_diffs, flatten_cm, turn_diffs);
                 seal(s, t, &mut out, &open);
                 let has_prior = out.has_prior();
@@ -555,7 +584,7 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
             Message::Compaction(c) => {
                 turn_build.flush(s, t, &mut out, mi, false, detail, script_diffs, flatten_cm, turn_diffs);
                 for piece in crate::compaction::pieces(c) {
-                    out.push(RowSpec { key: piece.key(&c.id), content: RowContent::Compaction { message: mi, piece, run: Run::default() }, streaming: false, under: 0.0, divider: None });
+                    out.push(RowSpec { key: piece.key(&c.id), content: RowContent::Compaction { message: mi as u32, piece, run: Run::default() }, streaming: false });
                 }
             }
         }
@@ -563,26 +592,24 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
     if !last {
         // The next span's first prompt ends this span's turn, as it would mid-transcript.
         let end = delivery::end(turn_build.prefix_range(), turn_build.steps(), messages, range.end, detail);
-        let extra = if turn_build.is_open() { entries(&messages[range.end..end], detail) } else { Vec::new() };
+        let extra = if turn_build.is_open() { entries_in(messages, &messages[range.end..end], detail) } else { Vec::new() };
         turn_build.flush_extended(s, t, &mut out, extra, end, false, detail, script_diffs, flatten_cm, turn_diffs);
         seal(s, t, &mut out, &open);
         return out.finish(t);
     }
     let had_open_turn = turn_build.is_open();
-    let trailing_live = inp.busy
-        && inp.revert.is_none()
-        && s.working_label_for(&t.session).is_none()
-        && s.subagents_awaited(&t.session) == 0
+    let trailing_live = inp.turn_busy
         && turn_build.has_live_step_since_idle(messages, inp.executing);
     turn_build.flush(s, t, &mut out, shown, trailing_live, detail, script_diffs, flatten_cm, turn_diffs);
     // Background shells and subagents that came back wait, each a notice of its own, in the
     // order the server admitted them (`visibleTimelineMessages`): above the run's tail, where
     // each lands as it is delivered, under the same key.
     let notices: Vec<RowSpec> = match s.inbox_for(&t.session) {
-        Some(i) if inp.revert.is_none() => i.waiting_notices().filter(|n| notice_placement(n, detail) != Placement::Hidden)
+        Some(i) if inp.revert.is_none() => i.waiting_notices()
+            .filter(|n| !user_shells.echoes(n) && notice_placement(n, detail) != Placement::Hidden)
             .map(|n| {
                 let subagent = matches!(n.kind, opencode_kit::model::NoticeKind::Finished(ref f) if f.subagent);
-                RowSpec { key: turns::notice_row_key(n, detail), content: RowContent::PendingNotice(n.id.clone(), subagent, rhythm::NOTICE_PT), streaming: false, under: 0.0, divider: None }
+                RowSpec { key: turns::notice_row_key(n, detail), content: RowContent::PendingNotice(Box::from(n.id.as_str()), subagent, rhythm::NOTICE_PT), streaming: false }
             })
             .collect(),
         _ => Vec::new(),
@@ -610,18 +637,24 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
             let tail = out.tail_extra(t, at);
             out.pending.insert(at, RowSpec {
                 key: format!("tail-{}", open.turn),
-                content: RowContent::TurnTail { run: run_key(messages, &open.turn), reply: open.reply, anchor: last, busy: tail_busy, tail },
+                content: RowContent::TurnTail {
+                    reply: open.reply.map(|i| i as u32),
+                    anchor: last as u32,
+                    detail: Box::new(super::TurnTailDetail {
+                        run: run_key(messages, &open.turn).into_boxed_str(),
+                        tail,
+                        busy: tail_busy,
+                    }),
+                },
                 streaming: false,
-                under: 0.0,
-                divider: None,
             });
-            if let Some(RowSpec { content: RowContent::TurnDiff { pt, .. }, .. }) = out.pending.get_mut(at + 1) {
+            if let Some(RowSpec { content: RowContent::TurnDiff { detail, .. }, .. }) = out.pending.get_mut(at + 1) {
                 let text = open.reply.and_then(|i| super::parts::last_reply_text(&t.messages[i]));
                 let interrupted = !tail_busy && (inp.stopped || crate::run_state::aborted(&t.messages[last]));
                 let sources = !tail_busy && open.reply.is_some_and(|i| super::parts::sources_of(s, t, i).is_some());
                 let footer = super::tail::lane_footer(text, open.reply.is_some(), interrupted, sources);
                 let lane_h = (tail + crate::working::LANE).max(footer);
-                *pt = (*pt - (lane_h - footer).max(0.0)).max(0.0);
+                detail.pt = (detail.pt - (lane_h - footer).max(0.0)).max(0.0);
             }
         }
         None => {
@@ -630,7 +663,7 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
         }
     }
     if let Some(id) = inp.queued {
-        out.push(RowSpec { key: format!("cmpq-{id}"), content: RowContent::CompactionQueued(Run::default()), streaming: false, under: 0.0, divider: None });
+        out.push(RowSpec { key: format!("cmpq-{id}"), content: RowContent::CompactionQueued(Run::default()), streaming: false });
     }
     let mut prev = match messages.last() {
         Some(Message::User { text, .. }) if !had_open_turn && !inp.runs_off && !waits => Some(text.as_str()),
@@ -646,7 +679,7 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
             || !model::user_comments(&item.id).is_empty()
             || !super::attachments::any(&item.id)
         {
-            out.push(RowSpec { key: format!("u-{}", item.id), content: RowContent::Pending { id: item.id.clone(), above, below, top }, streaming: false, under: 0.0, divider: None });
+            out.push(RowSpec { key: format!("u-{}", item.id), content: RowContent::Pending { id: item.id.clone(), above, below, top }, streaming: false });
         }
         prev = Some(&item.text);
     }
@@ -655,15 +688,14 @@ pub(super) fn project<S: TimelineHost>(s: &S, t: &Transcript, inp: &Inputs, rang
             key: format!("pending-footer-{}", t.session),
             content: RowContent::PendingFooter,
             streaming: false,
-            under: 0.0,
-            divider: None,
         });
     }
     out.finish(t)
 }
 
 fn assistant_step_live(a: &model::Assistant, executing: bool) -> bool {
-    (a.error.is_none() || a.retry.is_some())
+    (!a.has_error() || a.retry().is_some())
+        && !a.failure().is_some_and(|f| crate::timeline::interrupted(&f.kind))
         && (a.completed.is_none() || executing)
 }
 
@@ -680,10 +712,8 @@ fn seal<S: TimelineHost>(s: &S, t: &Transcript, out: &mut SpanBuilder, open: &Op
     let sources = !open.aborted && open.reply.is_some_and(|i| super::parts::sources_of(s, t, i).is_some());
     out.pending.insert(at, RowSpec {
         key: format!("tail-{}", open.turn),
-        content: RowContent::TurnFooter { reply: open.reply, anchor, interrupted: open.aborted, sources },
+        content: RowContent::TurnFooter { reply: open.reply.map(|i| i as u32), anchor: anchor as u32, interrupted: open.aborted, sources },
         streaming: false,
-        under: 0.0,
-        divider: None,
     });
 }
 

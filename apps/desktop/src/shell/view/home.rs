@@ -116,11 +116,25 @@ pub(crate) fn home(s: &App, p: &Pal, [panel_w, panel_h]: [f32; 2], window: [f32;
     // Out of the Tab order, as Desktop's `ScrollView` (`tabIndex={-1}`, opencode#65758): the items
     // inside take Tab focus, and a click still focuses it so the keys scroll it. No ring
     // (opencode#65690).
-    let viewport = col().w_full().shrink().min_h(0.0).clip_soft(0.0).focusable(true).tab_index(-1).role("region").label_static(opencode_i18n::t!("ui.scrollView.ariaLabel")).no_focus_ring();
+    let viewport = col()
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .clip_soft(0.0)
+        .focusable(true)
+        .tab_index(-1)
+        .role("region")
+        .label_static(opencode_i18n::t!("ui.scrollView.ariaLabel"))
+        .no_focus_ring()
+        .on_wheel(|s: &mut App, _, tx: &mut Tx| {
+            list::on_home_wheel(s, tx);
+            false
+        })
+        .on_scroll_offset(list::watch_home_scroll(s, list::ScrollTarget::Home));
     // The thumb sits in the sessions column's 12 pt gutter under its sticky header, in a track as
     // long as the page below it, shown while the pointer is on that column (`route.tsx:34-40`,
     // `sessions/view.tsx`'s `home-session-scroll-track`).
-    let bar = ScrollBarStyle::scroll_view(crate::palette::kit(p)).hover_target().track_offset(tier.header_top(), gutter_end(panel, grid_max, pad));
+    let bar = ScrollBarStyle::scroll_view(&crate::palette::kit(p)).hover_target().track_offset(tier.header_top(), gutter_end(panel, grid_max, pad));
     let scroller = session_view::scroller::scroller("home")
         .bar(session_view::scroller::Bar::Styled(bar))
         .build::<App>(p, viewport, col().key("home-content").w_full().items_center().child(grid))
@@ -296,7 +310,7 @@ fn new_session_button(p: &Pal) -> El {
         .radius(6.0)
         .hover(p.hover)
         .press(p.pressed)
-        .on_press_tx(|s: &mut App, tx: &mut Tx| s.new_session(tx))
+        .on_press(|s: &mut App, tx: &mut Tx| s.new_session(tx))
         .child(icon(&ic::EDIT, 16.0).color(p.icon_muted))
         // A `button-v2`: figures at one width (`button.css:21`).
         .child(text(t!("command.session.new")).font(UI_MED.features("\"tnum\"")).color(p.muted))
@@ -333,7 +347,7 @@ fn empty(p: &Pal, can_create: bool) -> El {
                 .shadow(1.0, 1.5, p.q.neutral_shadow)
                 .hover(p.hover)
                 .press(p.pressed)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| s.new_session(tx))
+                .on_press(|s: &mut App, tx: &mut Tx| s.new_session(tx))
                 .child(icon(&ic::EDIT, 16.0).color(p.text))
                 .child(text(t!("command.session.new")).font(UI_MED.lh(20.0)).color(p.text)),
         );
@@ -351,8 +365,8 @@ fn unavailable(p: &Pal, title: &str, description: Option<String>, retry: bool) -
     if retry {
         e = e.child(
             crate::widgets::button(t!("common.retry"), rune_kit::ButtonVariant::Neutral)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| crate::projects::home::retry(s, tx))
-                .build(crate::palette::kit(p))
+                .on_press(|s: &mut App, tx: &mut Tx| crate::projects::home::retry(s, tx))
+                .build(&crate::palette::kit(p))
                 .key("home-sessions-retry"),
         );
     }
@@ -422,7 +436,13 @@ fn list_row(s: &App, p: &Pal, ses: &SessionInfo, nav_ids: &std::rc::Rc<Vec<Strin
         .hover_group()
         .hover(p.hover)
         .press(p.pressed)
-        .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| hover_session(s, &hover_id, inside, tx))
+        .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
+            if hover_session(s, &hover_id, inside, tx) {
+                tx.instant();
+            } else {
+                tx.live_only();
+            }
+        })
         .on_key(move |s: &mut App, ev, _: &mut Tx| s.prefetch_navigation(&nav, index, ev))
         .child(parts.avatar);
     if marked {
@@ -434,7 +454,7 @@ fn list_row(s: &App, p: &Pal, ses: &SessionInfo, nav_ids: &std::rc::Rc<Vec<Strin
     let labels = match crate::session_menu_view::field(s, p, &target, UI_MED.lh(24.0)) {
         Some(field) => row().key("labels").grow(1.0).shrink().min_w(0.0).gap(ROW_GAP).center_y().child(field).children(parts.project),
         None => {
-            r = r.pointer_buttons([rune::PointerButton::Middle]).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            r = r.pointer_buttons([rune::PointerButton::Middle]).on_press(move |s: &mut App, tx: &mut Tx| {
                 if s.session(&id).is_none()
                     && let Some(ses) = s.kernel.slots.get(&crate::home_search::HOME_SEARCH).project_sessions.session(&id).cloned()
                 {
@@ -466,21 +486,10 @@ pub(super) fn opens_in_background(tx: &Tx) -> bool {
 }
 
 /// The pointer on a session row or search result: it shows its worktree and branch, and its
-/// page starts loading.
-pub(super) fn hover_session(s: &mut App, id: &str, inside: bool, tx: &mut Tx) {
-    if inside {
-        s.prefetch_session(id);
-        if s.kernel.slots.get(&crate::home_search::HOME_SEARCH).hovered.as_deref() != Some(id) {
-            s.kernel.slots.get_mut(&crate::home_search::HOME_SEARCH).hovered = Some(id.to_owned());
-            tx.instant();
-            return;
-        }
-    } else if s.kernel.slots.get(&crate::home_search::HOME_SEARCH).hovered.as_deref() == Some(id) {
-        s.kernel.slots.get_mut(&crate::home_search::HOME_SEARCH).hovered = None;
-        tx.instant();
-        return;
-    }
-    tx.live_only();
+/// page starts loading after hover settles (suppressed while scrolling so trackpad flings do not
+/// rebuild Home or wake prefetches on every row passing under the cursor).
+pub(super) fn hover_session(s: &mut App, id: &str, inside: bool, tx: &mut Tx) -> bool {
+    list::on_home_row_hover(s, id, inside, false, tx)
 }
 
 /// `createAltHold`: while Alt is held on Desktop, every Home row and search result shows its
@@ -500,8 +509,9 @@ pub(crate) fn home_modifiers(s: &mut App, mods: rune::Mods, tx: &mut Tx) {
     #[cfg(target_arch = "wasm32")]
     let browser_comment = false;
     let hints = crate::tab_hints::modifiers(s, mods, tx);
+    let sidebar_sel = super::sidebar::selection::on_modifiers(s, mods);
     if s.kernel.slots.get(&crate::home_search::HOME_SEARCH).alt_held == mods.alt {
-        if quote || line_comment || browser_comment || hints {
+        if quote || line_comment || browser_comment || hints || sidebar_sel {
             return;
         }
         return tx.live_only();
@@ -577,7 +587,7 @@ fn location(s: &App, p: &Pal, ses: &SessionInfo, labels_w: f32) -> El {
         .min_w(0.0)
         .gap(6.0)
         .center_y()
-        .clip_soft(0.0)
+        .clip_x()
         .dir(rune::Direction::Ltr)
         .transition(rune::Transition::none())
         .child(icon(&ic::OUTLINE_WORKTREE, 16.0).color(p.icon_muted))
@@ -633,7 +643,7 @@ fn no_server_home(s: &App, p: &Pal) -> El {
                 .hover(p.hover)
                 .press(p.pressed)
                 .hover_motion(INSTANT, INSTANT)
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                .on_press(move |s: &mut App, tx: &mut Tx| {
                     tx.copy(SERVE_CMD);
                     s.mark_copied(copy_key, tx);
                 })
@@ -654,7 +664,7 @@ fn no_server_home(s: &App, p: &Pal) -> El {
         .hover_motion(INSTANT, INSTANT)
         .child(text(if checking { t!("error.page.action.checking") } else { t!("rune.home.noServer.retryShort") }).font(UI_MED).color(if checking { p.faint } else { p.text }));
     if !checking {
-        retry = retry.press(p.pressed).on_press_tx(|s: &mut App, tx: &mut Tx| crate::launch::retry(s, tx));
+        retry = retry.press(p.pressed).on_press(|s: &mut App, tx: &mut Tx| crate::launch::retry(s, tx));
     }
 
     let card = col()

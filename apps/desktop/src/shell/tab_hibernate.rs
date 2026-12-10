@@ -377,7 +377,7 @@ fn run_all_servers(s: &mut App, active_tab: Option<&SessionKey>, recent: &[Sessi
         });
         if touch_review {
             let review = s.kernel.slots.get_mut(&crate::review::REVIEW);
-            for id in &drop_non_tab { review.sessions.remove(*id); }
+            for id in &drop_non_tab { review.remove_session(*id); }
             review.prune_cache(&keep_refs, &dirs);
         }
         if Tracked::untracked(&s.turn_diffs).has_any(&|id| drop_global.contains(id)) {
@@ -485,13 +485,17 @@ fn eval_current_server(
         for sid in &evict_subagents {
             backfill_subagent_model(s, sid);
         }
+        let mut dropped_transcripts = Vec::new();
         for sid in &evict {
             s.pages.forget(sid);
-            s.transcript_edits.remove(&mut s.transcripts, sid);
+            if let Some(t) = s.transcript_edits.remove(&mut s.transcripts, sid) {
+                dropped_transcripts.push(t);
+            }
             if Tracked::untracked(&s.context_windows).contains(server.as_str(), sid) {
                 s.context_windows.forget(server.as_str(), sid);
             }
         }
+        crate::shell::memory_reclaim::drop_transcripts_off_ui(dropped_transcripts);
     }
     warm_ids.extend(active_ids);
     warm_ids.extend(busy_ids);
@@ -499,7 +503,7 @@ fn eval_current_server(
     let warm_dirs = if apply_evict {
         let mut seen_raw: HashSet<&str> = HashSet::new();
         Tracked::untracked(&s.sessions).iter()
-            .filter(|sess| warm_ids.contains(&sess.id) && seen_raw.insert(sess.directory.as_str()))
+            .filter(|sess| warm_ids.contains(sess.id.as_str()) && seen_raw.insert(sess.directory.as_str()))
             .map(|sess| crate::review::dir_key(&sess.directory))
             .filter(|d| !d.is_empty()).collect()
     } else { HashSet::new() };
@@ -565,7 +569,11 @@ fn collect_protected(s: &App, server: &ServerKey, opening_from: Option<&SessionK
     if let Some(sid) = s.kernel.slots.try_untracked(&crate::fork::FORK).and_then(|f| f.forking_session()) { aux_ids.push(sid); }
     if let Some(shells) = s.kernel.slots.try_untracked(&crate::subagents::SHELLS) {
         for sh in shells.running() { aux_ids.push(&sh.session); }
-        if let crate::subagents::activity::Panel::Shell { shell, .. } = &shells.activity.panel { chain(&mut active, &shell.session); }
+        match &shells.activity.panel {
+            crate::subagents::activity::Panel::Shell { shell, .. } => chain(&mut active, &shell.session),
+            crate::subagents::activity::Panel::Script { script, .. } => chain(&mut active, &script.session),
+            _ => {}
+        }
         for key in shells.activity.stopping.keys() { aux_ids.push(key); }
         if let Some(tracker) = shells.jobs.get(server.as_str()) {
             for job in tracker.running() { aux_ids.push(job.owner()); }
@@ -580,7 +588,7 @@ fn collect_protected(s: &App, server: &ServerKey, opening_from: Option<&SessionK
 /// and model tooltip if the evicted child is later resumed without its transcript resident.
 fn backfill_subagent_model(s: &mut App, sid: &str) {
     let Some(idx) = s.session_index(sid) else { return };
-    if !Tracked::untracked(&s.sessions)[idx].model.id.is_empty() {
+    if Tracked::untracked(&s.sessions)[idx].model.as_deref().is_some_and(|m| !m.id.is_empty()) {
         return;
     }
     let Some(model) = Tracked::untracked(&s.transcripts).get(sid).and_then(|t| {
@@ -593,7 +601,7 @@ fn backfill_subagent_model(s: &mut App, sid: &str) {
     }) else {
         return;
     };
-    s.sessions[idx].model = model;
+    s.sessions[idx].model = Some(model);
 }
 
 fn min_due(a: Option<f64>, b: Option<f64>) -> Option<f64> {

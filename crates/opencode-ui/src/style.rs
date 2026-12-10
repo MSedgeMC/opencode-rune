@@ -72,6 +72,24 @@ pub fn bubble_font(dark: bool) -> TextStyle {
     TextStyle::new(14.5, weight).lh(22.5).tracking(0.05).features("'cv05' 1")
 }
 
+/// Scaled-down heading scale for user message bubbles (keeping the bubble's line-height grid).
+pub fn bubble_headings() -> [TextStyle; 4] {
+    if !crate::readability::active() {
+        return [
+            TextStyle::new(15.0, 670.0).lh(21.0),
+            TextStyle::new(14.0, 670.0).lh(21.0),
+            TextStyle::new(14.0, 600.0).lh(21.0),
+            TextStyle::new(13.0, 600.0).lh(21.0),
+        ];
+    }
+    [
+        TextStyle::new(15.5, 650.0).lh(22.5).features("'cv05' 1"),
+        TextStyle::new(14.5, 650.0).lh(22.5).features("'cv05' 1"),
+        TextStyle::new(14.5, 590.0).lh(22.5).features("'cv05' 1"),
+        TextStyle::new(13.5, 590.0).lh(22.5).features("'cv05' 1"),
+    ]
+}
+
 /// Maximum user prompt bubble width (520 pt in readability mode to keep ~70 CPL).
 pub fn bubble_max() -> f32 {
     if crate::readability::active() { 520.0 } else { BUBBLE_MAX }
@@ -366,7 +384,7 @@ pub fn nested_rail<S: 'static>(
         .hover_group()
         .hover_motion(INSTANT, INSTANT)
         .focusable(false)
-        .on_press_tx(collapse)
+        .on_press(collapse)
         .child(line)
 }
 
@@ -417,7 +435,7 @@ fn hit_bg(p: &Pal) -> Color {
 /// Selected text, and a quote's source while its comment is written, takes the timeline's
 /// selection colour (`quote-highlight.css`).
 pub fn markdown_style(p: &Pal, color: Color, width: f32) -> MarkdownStyle {
-    let k = crate::palette::kit(p);
+    let k = &crate::palette::kit(p);
     let readable = p.readable;
     let [h1, h2, h3, h4] = md_headings();
     let md = MarkdownStyle::from_kit(k)
@@ -482,18 +500,58 @@ pub fn markdown_style(p: &Pal, color: Color, width: f32) -> MarkdownStyle {
     }
 }
 
+/// Shared spacing metrics for [`user_markdown_style`] and `session_view::user_markdown` height math.
+pub struct UserMdLayout {
+    pub para: (f32, f32), pub headings: [(f32, f32); 4], pub list: (f32, f32), pub list_nested: (f32, f32),
+    pub list_margin: (f32, f32), pub block_margin: (f32, f32), pub code_pad: (f32, f32), pub rule: (f32, f32), pub image: (f32, f32),
+}
+pub const USER_MD: UserMdLayout = UserMdLayout {
+    para: (0.0, 8.0), headings: [(12.0, 4.0), (10.0, 4.0), (8.0, 3.0), (8.0, 2.0)], list: (20.0, 3.0),
+    list_nested: (14.0, 22.0), list_margin: (4.0, 8.0), block_margin: (6.0, 8.0), code_pad: (10.0, 8.0), rule: (10.0, 10.0), image: (8.0, 8.0),
+};
+/// Compact Markdown style for user message bubbles (`p.layer2` / pending `p.layer1`).
+pub fn user_markdown_style(p: &Pal, color: Color, width: f32) -> MarkdownStyle {
+    let [h1, h2, h3, h4] = bubble_headings();
+    let code_span_bg = p.text.alpha(if p.forced { 0.16 } else if p.dark { 0.11 } else { 0.085 });
+    let m = USER_MD;
+    markdown_style(p, color, width)
+        .body_font(bubble_font(p.dark))
+        .heading_font(1, h1).heading_font(2, h2).heading_font(3, h3).heading_font(4, h4)
+        .inline_code_bg(code_span_bg)
+        .paragraph_margin(m.para.0, m.para.1)
+        .heading_margin(1, m.headings[0].0, m.headings[0].1)
+        .heading_margin(2, m.headings[1].0, m.headings[1].1)
+        .heading_margin(3, m.headings[2].0, m.headings[2].1)
+        .heading_margin(4, m.headings[3].0, m.headings[3].1)
+        .list(m.list.0, m.list.1)
+        .list_nested_indent(m.list_nested.0, m.list_nested.1)
+        .list_margin(m.list_margin.0, m.list_margin.1)
+        .task_checkbox(13.0, 2.0, 1.0, Some(4.0), checkbox(p, true), checkbox_mark(p), checkbox(p, false), checkbox_border(p))
+        .quote_margin(m.block_margin.0, m.block_margin.1)
+        .code_margin(m.block_margin.0, m.block_margin.1)
+        .code_block_padding(m.code_pad.0, m.code_pad.1)
+        .table_margin(m.block_margin.0, m.block_margin.1)
+        .rule_margin(m.rule.0, m.rule.1)
+        .image_margin(m.image.0, m.image.1)
+}
+
 /// Configures Markdown tables for the active [`crate::readability::TableLook`].
 ///
 /// The default (`ConsoleV2`) keeps OpenCode's tactile `layer_01` Console tray
 /// (`packages/session-ui/src/components/markdown.css`) while removing the double parallel outer
 /// border (fill contrast defines the 3 pt bezel; one crisp 0.5 pt inner ring frames the concentric
-/// `bg_base` body card), keeping 18 pt wrapped leading, shrinking widest columns first, letting
-/// narrow tables hug their content, respecting column alignment, fading scrolling edges softly
-/// (`56 pt`), and leaving row hover off for read-only text.
+/// `bg_base` body card), keeping 18 pt wrapped leading, sharing a squeezed table's width by
+/// [`crate::readability::TableColumns`], letting narrow tables hug their content, respecting
+/// column alignment, fading scrolling edges softly (`56 pt`), and leaving row hover off for
+/// read-only text.
 fn apply_table_look(md: MarkdownStyle, p: &Pal, k: &rune_kit::Kit) -> MarkdownStyle {
     let body_font = TextStyle { weight: 440.0, tracking: -0.04, ..k.ty.ui_compact }.lh(18.0);
     let hug = crate::readability::table_hug();
     let fade = crate::readability::table_fade().points();
+    let shrink = match crate::readability::table_columns() {
+        crate::readability::TableColumns::Proportional => rune_kit::TableShrink::Proportional,
+        crate::readability::TableColumns::WidestFirst => rune_kit::TableShrink::WidestFirst,
+    };
     match crate::readability::table_look() {
         crate::readability::TableLook::ConsoleV2 => {
             // Under forced-colors (`p.forced`), `layer_01` and `bg_base` share the same window
@@ -521,7 +579,7 @@ fn apply_table_look(md: MarkdownStyle, p: &Pal, k: &rune_kit::Kit) -> MarkdownSt
                 .table_cell_padding(12.0, 9.0)
                 .table_font(body_font)
                 .table_tabular_figures(true)
-                .table_shrink(rune_kit::TableShrink::WidestFirst)
+                .table_shrink(shrink)
                 .table_full_width(!hug)
                 .table_column_align(true)
                 .table_margin(16.0, 16.0)
@@ -549,7 +607,7 @@ fn apply_table_look(md: MarkdownStyle, p: &Pal, k: &rune_kit::Kit) -> MarkdownSt
                 .table_cell_padding(12.0, 9.0)
                 .table_font(body_font)
                 .table_tabular_figures(true)
-                .table_shrink(rune_kit::TableShrink::WidestFirst)
+                .table_shrink(shrink)
                 .table_full_width(!hug)
                 .table_column_align(true)
                 .table_margin(16.0, 16.0)
@@ -568,7 +626,7 @@ fn apply_table_look(md: MarkdownStyle, p: &Pal, k: &rune_kit::Kit) -> MarkdownSt
             .table_cell_padding(12.0, 9.0)
             .table_font(body_font)
             .table_tabular_figures(true)
-            .table_shrink(rune_kit::TableShrink::WidestFirst)
+            .table_shrink(shrink)
             .table_full_width(!hug)
             .table_column_align(true)
             .table_margin(16.0, 16.0)
@@ -588,6 +646,7 @@ fn apply_table_look(md: MarkdownStyle, p: &Pal, k: &rune_kit::Kit) -> MarkdownSt
             .table_cell_padding(12.0, 9.0)
             .table_font(body_font)
             .table_tabular_figures(true)
+            .table_shrink(shrink)
             // Keep `Flat` full-width until upstream `anomalyco/rune#4488` shrinks ringed outline frames.
             .table_full_width(true)
             .table_margin(16.0, 16.0)
@@ -629,7 +688,7 @@ pub fn activity_ring(p: &Pal) -> El {
 
 /// The spinner at `size`: [`busy_glyph`].
 pub fn activity_ring_sized(p: &Pal, size: f32) -> El {
-    busy_glyph(crate::palette::kit(p), size)
+    busy_glyph(&crate::palette::kit(p), size)
 }
 
 /// The one busy glyph, rune-kit's `Spinner` at `size` in [`busy_ink`]: every row, capsule and

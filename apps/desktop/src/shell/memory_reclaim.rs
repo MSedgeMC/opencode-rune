@@ -4,6 +4,7 @@
 
 mod keep;
 mod maintenance;
+mod sweep;
 
 use std::collections::HashSet;
 
@@ -16,13 +17,16 @@ use self::keep::{
     stale_slot_keys, step_user_retain,
 };
 use self::maintenance::{
-    MaintenanceState, SweepMode, commit_phase, prune_review, reset_on_rest, run_tail_hooks,
-    take_periodic_mode, take_rested_due,
+    MaintenanceState, SweepMode, commit_phase, drop_transcripts_off_ui as offload_transcripts,
+    prune_review, reset_on_rest, run_tail_hooks, sweep_media_store, take_periodic_mode,
+    take_rested_due, trim_media_after_tab_close,
 };
+#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
+use self::sweep::{FAST_DROP_DELAY_SECS, PeriodicPurgeEvent, PeriodicPurgeGate, step_periodic_purge};
+#[cfg(not(target_arch = "wasm32"))]
+use self::sweep::{InputActivity, InputEvent, step_input_activity};
+use self::sweep::{MemorySweep, SweepEffect, SweepEvent, step_sweep};
 use crate::{App, Route, files, windows};
-
-/// Periodic quiet sweep cadence while the window is active and `App::on_rest` cannot fire.
-const SWEEP_INTERVAL_SECS: f64 = 30.0;
 
 /// Minimum live-heap drop from the tracked peak since the last forced purge that triggers
 /// `mi_collect(true)` on the active 30-second sweep.
@@ -33,10 +37,6 @@ const PURGE_DROP_BYTES: u64 = 8 * 1024 * 1024;
 /// [`FAST_DROP_DELAY_SECS`] so freed multi-MiB bursts return to the OS promptly while active.
 #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
 const FAST_PURGE_DROP_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Debounce delay (seconds) before running an accelerated post-drop sweep.
-#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
-const FAST_DROP_DELAY_SECS: f64 = 5.0;
 
 /// Minimum interval between accelerated post-drop sweeps across all windows (30 s).
 #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
@@ -288,6 +288,7 @@ impl FastSweepGate {
 thread_local! {
     static PURGE_TRACKER: std::cell::Cell<PurgeTracker> = const { std::cell::Cell::new(PurgeTracker::Unprimed) };
     static FAST_SWEEP: std::cell::Cell<FastSweepGate> = const { std::cell::Cell::new(FastSweepGate::new()) };
+    static PERIODIC_PURGE: std::cell::Cell<PeriodicPurgeGate> = const { std::cell::Cell::new(PeriodicPurgeGate::Ready) };
 }
 
 #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
@@ -324,7 +325,15 @@ fn with_fast_sweep<R>(f: impl FnOnce(&mut FastSweepGate) -> R) -> R {
 }
 
 #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
+fn with_periodic_purge(event: PeriodicPurgeEvent) -> bool {
+    PERIODIC_PURGE.with(|c| { let mut g = c.get(); let r = step_periodic_purge(&mut g, event); c.set(g); r })
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
 fn run_active_purge(kind: SweepKind) {
+    if kind == SweepKind::Periodic && !with_periodic_purge(PeriodicPurgeEvent::Claim { now: rune::time::now() }) {
+        return;
+    }
     let live = sample_live_bytes();
     let cur = PURGE_TRACKER.with(std::cell::Cell::get);
     let os_retained = cur.needs_os_retained(live, kind).then(sample_os_retained).flatten();
@@ -335,6 +344,9 @@ fn run_active_purge(kind: SweepKind) {
         PurgeAction::Force => {
             with_fast_sweep(FastSweepGate::cancel_armed);
             crate::collect_thread_heap();
+            if kind == SweepKind::FastDrop {
+                let _ = with_periodic_purge(PeriodicPurgeEvent::ExternalPurge { now: rune::time::now() });
+            }
             let post_live = sample_live_bytes();
             let post_os = post_live.and_then(|_| sample_os_retained());
             PURGE_TRACKER.with(|cell| {
@@ -351,6 +363,7 @@ fn run_active_purge(kind: SweepKind) {
 #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
 fn note_external_purge() {
     with_fast_sweep(FastSweepGate::cancel_armed);
+    let _ = with_periodic_purge(PeriodicPurgeEvent::ExternalPurge { now: rune::time::now() });
     let live = sample_live_bytes();
     PURGE_TRACKER.with(|cell| {
         let mut cur = cell.get();
@@ -362,6 +375,7 @@ fn note_external_purge() {
 #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
 fn note_full_rest() {
     with_fast_sweep(FastSweepGate::cancel_armed);
+    let _ = with_periodic_purge(PeriodicPurgeEvent::FullRest);
     PURGE_TRACKER.with(|cell| {
         let mut cur = cell.get();
         let _ = step_purge(&mut cur, PurgeEvent::FullRest);
@@ -417,99 +431,87 @@ mod win_compact {
     }
 }
 
-/// Explicit state machine for the periodic quiet memory sweep.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) enum MemorySweep {
-    /// Window is idle/rested; no periodic timer is armed until activity resumes.
-    #[default]
-    Rested,
-    /// Normal 30-second periodic sweep armed.
-    Scheduled { due: f64 },
-    /// Accelerated post-drop sweep armed after a sharp live-heap drop (>= 16 MiB).
-    #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
-    DropScheduled { due: f64, epoch: u64 },
-}
-
-enum SweepEvent {
-    Poll { now: f64, active: bool },
-    #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
-    SharpDrop { now: f64, epoch: u64 },
-    Rested,
-}
-
-enum SweepEffect {
-    None,
-    Schedule(f64),
-    Run { reschedule: Option<f64> },
-    #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
-    RunFastDrop { epoch: u64, reschedule: Option<f64> },
-}
-
-fn finish_due(state: &mut MemorySweep, now: f64, active: bool) -> Option<f64> {
-    if active {
-        let next = now + SWEEP_INTERVAL_SECS;
-        *state = MemorySweep::Scheduled { due: next };
-        Some(next)
-    } else {
-        *state = MemorySweep::Rested;
-        None
-    }
-}
-
-fn step_sweep(state: &mut MemorySweep, event: SweepEvent) -> SweepEffect {
-    match (*state, event) {
-        (MemorySweep::Rested, SweepEvent::Poll { now, active: true }) => {
-            let due = now + SWEEP_INTERVAL_SECS;
-            *state = MemorySweep::Scheduled { due };
-            SweepEffect::Schedule(due)
-        }
-        (MemorySweep::Rested, SweepEvent::Poll { active: false, .. }) => SweepEffect::None,
-        (MemorySweep::Scheduled { due }, SweepEvent::Poll { now, active }) if now + 1e-6 >= due => {
-            SweepEffect::Run { reschedule: finish_due(state, now, active) }
-        }
-        #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
-        (MemorySweep::DropScheduled { due, epoch }, SweepEvent::Poll { now, active }) if now + 1e-6 >= due => {
-            SweepEffect::RunFastDrop { epoch, reschedule: finish_due(state, now, active) }
-        }
-        // Already armed on Rune's clock; do not re-push a new wake deadline on every poll.
-        (MemorySweep::Scheduled { .. }, SweepEvent::Poll { .. }) => SweepEffect::None,
-        #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
-        (MemorySweep::DropScheduled { .. }, SweepEvent::Poll { .. }) => SweepEffect::None,
-        #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
-        (MemorySweep::Scheduled { due }, SweepEvent::SharpDrop { now, epoch }) if now + FAST_DROP_DELAY_SECS + 1e-6 < due => {
-            let fast_due = now + FAST_DROP_DELAY_SECS;
-            *state = MemorySweep::DropScheduled { due: fast_due, epoch };
-            SweepEffect::Schedule(fast_due)
-        }
-        #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
-        (_, SweepEvent::SharpDrop { .. }) => SweepEffect::None,
-        (_, SweepEvent::Rested) => {
-            *state = MemorySweep::Rested;
-            SweepEffect::None
-        }
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct SweepSlot {
     phase: MemorySweep,
     user_retain: UserRetainState,
     maintenance: MaintenanceState,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_input: std::cell::Cell<InputActivity>,
 }
 
 pub(crate) static SWEEP: opencode_kernel::Slot<SweepSlot> = opencode_kernel::Slot::new();
 
-/// Quiet periodic sweep called from `tick::poll`: reclaims closed sessions, orphaned `USER_FILES`,
-/// image budgets, staggered plugin GC, 5-minute inactive-surface maintenance, and (on Linux)
-/// soft/forced `mimalloc` purging without forcing a redraw.
+#[cfg(not(target_arch = "wasm32"))]
+fn record_input_activity(s: &mut App, event: InputEvent) -> InputActivity {
+    if let Some(sl) = s.kernel.slots.try_untracked(&SWEEP) {
+        let prev = sl.last_input.get();
+        let mut next = prev;
+        step_input_activity(&mut next, event);
+        if next != prev { sl.last_input.set(next); }
+        return next;
+    }
+    if matches!(event, InputEvent::Poll { input_waiting: true, .. }) {
+        let mut next = InputActivity::Quiet;
+        step_input_activity(&mut next, event);
+        s.kernel.slots.get_or_default(&SWEEP).last_input.set(next);
+        return next;
+    }
+    InputActivity::Quiet
+}
+
+fn run_periodic_sweep(s: &mut App, now: f64, input_waiting: bool) {
+    let mode = take_periodic_mode(s, now, input_waiting);
+    sweep_all(s, mode, input_waiting);
+    #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
+    run_active_purge(SweepKind::Periodic);
+}
+
+/// `App::on_active_trim`: bounded periodic sweep wired to Rune's 30 s `SUSTAINED_TRIM_AFTER`
+/// schedule (`RestEffect::TrimUnused`, zero idle wakeups). Rune only populates `Tx::input_waiting`
+/// inside `poll`, so recent-input deferral reads `SweepSlot::last_input`; shared plugin
+/// app-halves and Linux periodic purges deduplicate across windows (>= 25 s).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn active_trim(s: &mut App, tx: &mut rune::Tx) -> bool {
+    let now = tx.clock();
+    let (prev, last_input) = s
+        .kernel
+        .slots
+        .try_untracked(&SWEEP)
+        .map_or((MemorySweep::Rested, InputActivity::Quiet), |sl| (sl.phase, sl.last_input.get()));
+    let mut next = prev;
+    let effect = step_sweep(&mut next, SweepEvent::ActiveTrim { now, last_input });
+    if next != prev { commit_phase(s, prev, next, now); }
+    if matches!(effect, SweepEffect::Run) {
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        if matches!(prev, MemorySweep::DropScheduled { .. }) {
+            with_fast_sweep(FastSweepGate::cancel_armed);
+        }
+        run_periodic_sweep(s, now, false);
+    }
+    false
+}
+
+/// Quiet sweep hook called from `tick::poll`: tracks input quiescence, drains deferred trims,
+/// handles passive hidden/headless fallback (zero wake timers on native desktop), keeps `wasm32`'s
+/// 30 s wake, 5-minute maintenance checks, Linux's 5 s sharp live-heap drop release, and Windows
+/// all-window idle tracking.
 pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx, changed: bool) {
     #[cfg(target_os = "windows")]
     let _ = win_compact::on_event(&Tracked::untracked(&s.window).id, false);
     let now = *s.clock;
     let active = changed || !s.running.is_empty();
+    let input_waiting = tx.input_waiting();
+    #[cfg(not(target_arch = "wasm32"))]
+    let last_input = record_input_activity(s, InputEvent::Poll { now, input_waiting });
     let prev = s.kernel.slots.try_untracked(&SWEEP).map_or(MemorySweep::Rested, |sl| sl.phase);
     let mut next = prev;
-    let effect = step_sweep(&mut next, SweepEvent::Poll { now, active });
+    let effect = step_sweep(&mut next, SweepEvent::Poll {
+        now,
+        active,
+        #[cfg(not(target_arch = "wasm32"))]
+        last_input,
+    });
     #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
     let effect = if (active || !matches!(prev, MemorySweep::Rested))
         && observe_live_heap()
@@ -527,22 +529,20 @@ pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx, changed: bool) {
             sweep_all(s, SweepMode::Maintenance, false);
         }
         SweepEffect::None => {}
+        #[cfg(any(target_arch = "wasm32", not(any(target_os = "windows", target_os = "macos"))))]
         SweepEffect::Schedule(due) => tx.wake_at(due),
-        SweepEffect::Run { reschedule } => {
-            let input_waiting = tx.input_waiting();
-            let mode = take_periodic_mode(s, now, input_waiting);
-            sweep_all(s, mode, input_waiting);
-            #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
-            run_active_purge(SweepKind::Periodic);
-            if let Some(due) = reschedule { tx.wake_at(due); }
+        SweepEffect::Run => run_periodic_sweep(s, now, input_waiting),
+        #[cfg(target_arch = "wasm32")]
+        SweepEffect::RunAndSchedule(due) => {
+            run_periodic_sweep(s, now, input_waiting);
+            tx.wake_at(due);
         }
         #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
-        SweepEffect::RunFastDrop { epoch, reschedule } => {
+        SweepEffect::RunFastDrop { epoch } => {
             if with_fast_sweep(|g| g.claim(epoch, rune::time::now())) {
-                sweep_all(s, SweepMode::Active, tx.input_waiting());
+                sweep_all(s, SweepMode::Active, input_waiting);
                 run_active_purge(SweepKind::FastDrop);
             }
-            if let Some(due) = reschedule { tx.wake_at(due); }
         }
     }
 }
@@ -550,25 +550,33 @@ pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx, changed: bool) {
 /// `App::on_rest`: full rest across active and parked servers, registered rest hooks, and
 /// platform heap purging/compaction. Disarms periodic sweep and resets the 5-minute maintenance clock.
 pub(crate) fn rest_all(s: &mut App, _: &mut rune::Tx) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = record_input_activity(s, InputEvent::Rested);
     reset_on_rest(s);
     sweep_all(s, SweepMode::FullRest, false);
+    opencode_storage::trim_cold();
     #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
     {
         crate::purge_free_pages();
         note_full_rest();
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     if win_compact::on_event(&Tracked::untracked(&s.window).id, true) {
         crate::purge_free_pages();
+        maintenance::on_windows_full_rest();
     }
     crate::shell::perf::on_rest(s);
     false
 }
 
-/// Immediate cleanup when switching to another tab: closes any open full-resolution lightbox and
-/// trims background decoded image pixels down to rest budgets.
-pub(crate) fn on_tab_switched(s: &mut App) {
-    s.composer_ext.attach.store.on_tab_switch();
+/// Immediate cleanup when switching to another tab: closes any open lightbox, drains parked peer
+/// pixels, and dehydrates departing-tab pixels while pinning the incoming tab's warm images.
+pub(crate) fn on_tab_switched(s: &mut App, incoming_session: Option<&str>) {
+    maintenance::on_tab_switched(s, incoming_session);
+}
+
+pub(crate) fn drop_transcripts_off_ui(transcripts: Vec<opencode_kit::model::Transcript>) {
+    offload_transcripts(transcripts);
 }
 
 /// Immediate cleanup when closing a session tab: unloads its transcript, page cache, review diffs,
@@ -579,7 +587,7 @@ pub(crate) fn on_tab_closed(s: &mut App, server: &ServerKey, id: &str, was_shown
     let other_unreported = windows::any_other_window_unreported(&s.window.id);
     let mut dropped_ids = Vec::new();
     if crate::servers::runtime::with_server(s, server, |s| {
-        if was_shown { s.composer_ext.attach.store.on_tab_switch(); }
+        let mut dropped_transcripts = Vec::new();
         let active_server = crate::servers::runtime::active(s).clone();
         let other_shown = windows::other_windows_shown(&s.window.id, &active_server);
         let held_opening = s.opening.as_ref().and_then(|o| match &o.from {
@@ -594,22 +602,26 @@ pub(crate) fn on_tab_closed(s: &mut App, server: &ServerKey, id: &str, was_shown
                 || s.queue.starts.has(sid)
                 || other_shown.iter().any(|r| r == sid)
         };
-        if kept_here(&id) { return; }
-        let subagents: Vec<String> = s.transcripts.keys()
-            .filter(|sid| *sid != &id && s.ancestors(sid).any(|a| a == id) && !s.ancestors(sid).any(&kept_here))
-            .cloned()
-            .collect();
-        for sid in std::iter::once(id.clone()).chain(subagents) {
-            crate::restore::clear_boot_preview(s, &active_server, &sid);
-            if !other_unreported {
-                s.pages.forget(&sid);
-                s.transcript_edits.remove(&mut s.transcripts, &sid);
-                s.context_windows.forget(active_server.as_str(), &sid);
-                if Tracked::untracked(&s.launch).cold_transcripts.contains_key(&sid) { s.launch.cold_transcripts.remove(&sid); }
+        if !kept_here(&id) {
+            let subagents: Vec<String> = s.transcripts.keys()
+                .filter(|sid| *sid != &id && s.ancestors(sid).any(|a| a == id) && !s.ancestors(sid).any(&kept_here))
+                .cloned()
+                .collect();
+            for sid in std::iter::once(id.clone()).chain(subagents) {
+                crate::restore::clear_boot_preview(s, &active_server, &sid);
+                if !other_unreported {
+                    s.pages.forget(&sid);
+                    if let Some(t) = s.transcript_edits.remove(&mut s.transcripts, &sid) { dropped_transcripts.push(t); }
+                    s.context_windows.forget(active_server.as_str(), &sid);
+                    if Tracked::untracked(&s.launch).cold_transcripts.contains_key(&sid) { s.launch.cold_transcripts.remove(&sid); }
+                }
+                dropped_ids.push(sid);
             }
-            dropped_ids.push(sid);
         }
-        if !was_shown { s.composer_ext.attach.store.trim_active(); }
+        // Release closed-tab cold chunks and shared tool-part inline `Arc`s before
+        // `trim_media_after_tab_close` so `prune_orphan_inline` reclaims closed inline pixels now.
+        offload_transcripts(dropped_transcripts);
+        trim_media_after_tab_close(s, was_shown, !dropped_ids.is_empty());
     }).is_none()
         && !s.tabs.iter().any(|t| !t.is_draft() && t.server == *server && t.id == id)
         && !matches!(&*s.route, Route::Session { server: srv, id: rid } if srv == server && *rid == id)
@@ -624,10 +636,10 @@ pub(crate) fn on_tab_closed(s: &mut App, server: &ServerKey, id: &str, was_shown
         if open_elsewhere {
             continue;
         }
-        s.kernel.slots.get_mut(&crate::review::REVIEW).sessions.remove(sid);
+        s.kernel.slots.get_mut(&crate::review::REVIEW).remove_session(sid);
         {
             let f = s.kernel.slots.get_mut(&files::FILES);
-            f.sessions.remove(sid);
+            f.remove_session(sid);
             f.reads.forget_session(sid);
             files::watch::forget_session(s, sid);
         }
@@ -687,7 +699,7 @@ fn sweep_all(s: &mut App, mode: SweepMode, input_waiting: bool) {
         s.kernel.slots.get_mut(&files::FILES).retain_reply_links(|id| acc.kept_ids.contains(id));
         for id in &files_gone {
             let f = s.kernel.slots.get_mut(&files::FILES);
-            f.sessions.remove(id);
+            f.remove_session(id);
             f.reads.forget_session(id);
             files::watch::forget_session(s, id);
         }
@@ -754,17 +766,10 @@ fn sweep_current_server(
         (any_tab_here, route_here, draft_route_here, gone)
     };
     acc.removed_any |= !gone.is_empty();
-    for id in &gone {
-        s.transcript_edits.remove(&mut s.transcripts, id);
-    }
+    let dropped_transcripts: Vec<_> = gone.iter().filter_map(|id| s.transcript_edits.remove(&mut s.transcripts, id)).collect();
+    offload_transcripts(dropped_transcripts);
     if acc.rest_search { s.rest_session_search(); }
-    if !any_tab_here && !route_here && !draft_route_here {
-        s.composer_ext.attach.store.rest_pixels();
-    } else if full_rest || (mode == SweepMode::Maintenance && !is_initial) {
-        s.composer_ext.attach.store.rest();
-    } else {
-        s.composer_ext.attach.store.trim_active();
-    }
+    sweep_media_store(s, mode, is_initial, any_tab_here || route_here || draft_route_here, &other_shown);
 }
 
 /// Bounds glibc's per-thread C-library arenas at startup on Linux/glibc before worker threads

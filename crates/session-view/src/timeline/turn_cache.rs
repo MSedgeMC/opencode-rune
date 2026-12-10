@@ -19,7 +19,7 @@ use crate::turns::Entry;
 
 const CHUNK: usize = 64;
 const KEPT: usize = 64;
-const REST_KEPT: usize = 16;
+const REST_KEPT: usize = 4;
 
 type Flags = (Detail, bool, bool, bool, bool, u32);
 
@@ -48,43 +48,9 @@ pub(super) struct PrefixHit {
     pub aborted: bool,
 }
 
-#[derive(Clone)]
-struct OwnedTurnKey(u64, String, String);
-
-trait TurnKey {
-    fn parts(&self) -> (u64, &str, &str);
-}
-
-impl TurnKey for OwnedTurnKey {
-    fn parts(&self) -> (u64, &str, &str) { (self.0, &self.1, &self.2) }
-}
-
-impl TurnKey for (u64, &str, &str) {
-    fn parts(&self) -> (u64, &str, &str) { *self }
-}
-
-impl PartialEq for OwnedTurnKey {
-    fn eq(&self, other: &Self) -> bool { self.parts() == other.parts() }
-}
-
-impl Eq for OwnedTurnKey {}
-
-impl std::hash::Hash for OwnedTurnKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.parts().hash(state); }
-}
-
-impl<'a> std::borrow::Borrow<dyn TurnKey + 'a> for OwnedTurnKey {
-    fn borrow(&self) -> &(dyn TurnKey + 'a) { self }
-}
-
-impl PartialEq for dyn TurnKey + '_ {
-    fn eq(&self, other: &Self) -> bool { self.parts() == other.parts() }
-}
-
-impl Eq for dyn TurnKey + '_ {}
-
-impl std::hash::Hash for dyn TurnKey + '_ {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.parts().hash(state); }
+super::lru::borrowed_tuple_key! {
+    struct OwnedTurnKey(u64, String, String);
+    trait TurnKey -> (u64, &str, &str) { |k| (k.0, &k.1, &k.2) }
 }
 
 thread_local! {
@@ -164,26 +130,20 @@ pub(super) fn rows<S: TimelineHost>(
     // With grouped/hidden commentary, future calls can change placement before the suffix.
     // The ordinary fold remains the authority for those turns and for unversioned hosts.
     let tiles = s.timeline_tiles();
-    let Some(version) = s.transcript_version(&t.session) else {
+    let visible = &t.messages[..t.visible_len(s.session_revert(&t.session))];
+    let can_chunk = total_len >= CHUNK
+        && end - start == total_len
+        && detail.placement(Category::Commentary) == Placement::Separate;
+    let Some(version) = can_chunk.then(|| s.transcript_version(&t.session)).flatten() else {
         let fallback;
         let all = if prefix_end > start {
-            fallback = super::entries(&t.messages[start..end], detail);
+            fallback = super::entries_in(visible, &t.messages[start..end], detail);
             &fallback[..]
         } else {
             steps
         };
         return super::turn_rows(&t.session, &mut out.pending, all, start, end, live, detail, script_diffs, flatten, tiles);
     };
-    if total_len < CHUNK || end - start != total_len || detail.placement(Category::Commentary) != Placement::Separate {
-        let fallback;
-        let all = if prefix_end > start {
-            fallback = super::entries(&t.messages[start..end], detail);
-            &fallback[..]
-        } else {
-            steps
-        };
-        return super::turn_rows(&t.session, &mut out.pending, all, start, end, live, detail, script_diffs, flatten, tiles);
-    }
     let source_id = s.transcript_source_id();
     let msg_id = t.messages[start].id();
     let lookup = (source_id, t.session.as_str(), msg_id);
@@ -202,7 +162,7 @@ pub(super) fn rows<S: TimelineHost>(
     let mut blocks = turn.chunks.iter().map(|c| c.blocks).sum::<usize>();
     let recovered;
     let (slice_base, slice_entries): (usize, &[Entry]) = if cursor < prefix_end {
-        recovered = super::entries(&t.messages[cursor..prefix_end], detail)
+        recovered = super::entries_in(visible, &t.messages[cursor..prefix_end], detail)
             .into_iter()
             .chain(steps.iter().copied())
             .collect::<Vec<_>>();
@@ -268,21 +228,44 @@ pub(super) fn rows<S: TimelineHost>(
     });
 }
 
-pub(super) fn rest_trim(kept: &[(u64, String)]) {
+pub(super) fn rest_trim(kept: &[(u64, String)], full_rest: bool) {
     TURNS.with(|cell| {
         let Ok(mut m) = cell.try_borrow_mut() else { return };
-        if !kept.is_empty() {
-            m.retain(|k, _| kept.iter().any(|(src, id)| *src == k.0 && id == &k.1));
+        if kept.is_empty() {
+            m.trim_to(0);
+            return;
         }
-        m.trim_to(REST_KEPT);
+        m.retain_and_shrink(|k, _| kept.iter().any(|(src, id)| *src == k.0 && id == &k.1));
+        let per_session = if full_rest { REST_KEPT } else { REST_KEPT * 2 };
+        m.trim_to(per_session.saturating_mul(kept.len().max(1)));
     });
+}
+
+pub(super) fn cache_bytes(seen_rc: &mut std::collections::HashSet<usize>) -> usize {
+    TURNS.with(|cell| {
+        cell.try_borrow().map_or(0, |m| {
+            m.table_bytes().saturating_add(m.iter().fold(0usize, |acc, (k, t)| {
+                let chunks = t.chunks.iter().fold(
+                    t.chunks.capacity().saturating_mul(std::mem::size_of::<Chunk>()),
+                    |a, c| {
+                        let files = c.changed_files.iter().fold(
+                            c.changed_files.capacity().saturating_mul(std::mem::size_of::<String>()),
+                            |f, s| f.saturating_add(s.capacity()),
+                        );
+                        a.saturating_add(super::tls::rc_rows_bytes(&c.rows, seen_rc)).saturating_add(files)
+                    },
+                );
+                acc.saturating_add(k.1.capacity()).saturating_add(k.2.capacity()).saturating_add(chunks)
+            }))
+        })
+    })
 }
 
 fn barrier(entry: &Entry) -> bool {
     let Entry::Step(a) = entry else { return false };
-    a.error.is_none()
-        && a.failure.is_none()
-        && a.retry.is_none()
+    !a.has_error()
+        && a.failure().is_none()
+        && a.retry().is_none()
         && matches!(a.parts.last(), Some(Part::Text { text }) if !text.trim().is_empty())
 }
 
@@ -290,22 +273,38 @@ fn relocate_rows(rows: &mut [RowSpec], start: usize, from: usize, blocks: usize,
     let count = rows.iter().filter(|r| matches!(r.content, RowContent::Turn { .. } | RowContent::TurnText { .. })).count();
     for (i, row) in rows.iter_mut().enumerate() {
         match &mut row.content {
-            RowContent::Turn { start: at, block, kind, loc, group, pt, .. } => {
+            RowContent::Turn { start: at, pt, detail, .. } => {
                 // Preserve full-turn coordinates and block numbers, including the fallback
                 // renderer and jump-to-message behavior. Only the work is chunked.
                 *at = start;
-                *block += blocks;
-                let by = (from - start) as u32;
-                if let Some(loc) = loc {
-                    loc.entry += by;
-                }
-                if let super::TurnRowKind::Calls { script_loc: Some(sl), .. } = kind {
-                    sl.entry += by;
-                }
-                if let Some(group) = group {
-                    for loc in Rc::make_mut(group) {
+                detail.block = detail.block.saturating_add(u32::try_from(blocks).unwrap_or(u32::MAX));
+                let by = u32::try_from(from - start).unwrap_or(u32::MAX);
+                let shift_group = |group: &mut Rc<[crate::turns::Loc]>| {
+                    if let Some(slice) = Rc::get_mut(group) {
+                        for loc in slice {
+                            loc.entry += by;
+                        }
+                    } else {
+                        *group = group
+                            .iter()
+                            .map(|&loc| crate::turns::Loc { entry: loc.entry + by, ..loc })
+                            .collect();
+                    }
+                };
+                match &mut detail.kind {
+                    super::TurnRowKind::Group { group, .. }
+                    | super::TurnRowKind::Events { group }
+                    | super::TurnRowKind::Thought { group, .. } => shift_group(group),
+                    super::TurnRowKind::Subagent { loc } | super::TurnRowKind::Question { loc } | super::TurnRowKind::Secret { loc } => {
                         loc.entry += by;
                     }
+                    super::TurnRowKind::Calls { script_loc, group, .. } => {
+                        if let Some(sl) = script_loc {
+                            sl.entry += by;
+                        }
+                        shift_group(group);
+                    }
+                    super::TurnRowKind::Fallback { .. } => {}
                 }
                 if i == 0 && from > start {
                     *pt = super::part_gap(Some(false), true);
@@ -320,7 +319,7 @@ fn relocate_rows(rows: &mut [RowSpec], start: usize, from: usize, blocks: usize,
                     *pt = super::part_gap(Some(false), false);
                 }
             }
-            RowContent::ToolImages { start: at, .. } => *at = start,
+            RowContent::ToolImages { start: at, .. } => *at = start as u32,
             _ => {}
         }
     }
@@ -357,8 +356,8 @@ fn project_chunk(
                 if parts::last_reply_text(m).is_some() {
                     last_reply = Some(mi);
                 }
-                aborted = a.failure.as_ref().is_some_and(|f| interrupted(&f.kind));
-                changed_set.extend(a.changed.iter().cloned());
+                aborted = a.failure().is_some_and(|f| interrupted(&f.kind));
+                changed_set.extend(a.changed().iter().cloned());
             }
             Message::Notice(n) if n.kind == NoticeKind::Idle => has_idle = true,
             _ => {}

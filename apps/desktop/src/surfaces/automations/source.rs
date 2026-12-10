@@ -29,8 +29,8 @@ pub struct PollStamp {
     settings_screen: u64,
     tabs: u64,
     home_return: u64,
-    projects: (u32, u64),
-    sessions: (u32, u64),
+    projects: (u64, u64),
+    sessions: (u64, u64),
     checkout: u64,
     default_dir: u64,
     locale: usize,
@@ -144,7 +144,7 @@ pub fn session_title(s: &App, server: &ServerKey, id: &str) -> Option<String> {
         && let Some(info) = s.session(id)
         && !info.title.trim().is_empty()
     {
-        return Some(info.title.clone());
+        return Some(info.title.to_string());
     }
     s.tabs
         .iter()

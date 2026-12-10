@@ -7,7 +7,7 @@
 use opencode_i18n::t;
 use opencode_ui::focus::FocusExt;
 use opencode_ui::popup::{self, Item, Menu, MenuButton as _, PopupHost};
-use rune::{Color, Drag, El, Icon, Phase, PointerButton, Tx, col, el, icon, row, text};
+use rune::{Color, Drag, El, Phase, PointerButton, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 use opencode_ui::palette::Pal;
 
@@ -24,7 +24,14 @@ const NAV_FADE: rune::Anim = opencode_ui::style::INSTANT;
 /// `RootSettings`'s groups: client preferences, server pages, plugin pages and about.
 pub fn groups(s: &dyn SettingsHost) -> Vec<Vec<Page>> {
     let client = vec![Page::General, Page::Appearance, Page::Notifications, Page::Shortcuts];
-    let mut server = vec![Page::Providers, Page::Models, Page::Extensions, Page::Projects, Page::Worktrees, Page::Servers];
+    let mut server = vec![Page::Providers, Page::Models];
+    if s.settings().model_roles() {
+        server.push(Page::Roles);
+    }
+    if s.env_secrets_flag(&s.settings_pages().server.key) == Some(true) {
+        server.push(Page::Secrets);
+    }
+    server.extend([Page::Extensions, Page::Projects, Page::Worktrees, Page::Servers]);
     let mut plugins = Vec::new();
     let mut last = Vec::new();
     for p in s.plugin_pages() {
@@ -49,10 +56,10 @@ pub fn label(s: &dyn SettingsHost, page: &Page) -> String {
     }
 }
 
-fn glyph(s: &dyn SettingsHost, page: &Page) -> &'static Icon {
+fn glyph(s: &dyn SettingsHost, page: &Page) -> rune::IconSource {
     match page {
-        Page::Plugin(id) => s.plugin_pages().into_iter().find(|p| p.id == *id).map_or(&ic::EXTENSIONS, |p| p.icon),
-        other => other.icon(),
+        Page::Plugin(id) => s.plugin_pages().into_iter().find(|p| p.id == *id).map_or_else(|| (&ic::EXTENSIONS).into(), |p| p.icon),
+        other => other.icon().into(),
     }
 }
 
@@ -218,7 +225,7 @@ fn nav_item<H: SettingsHost + 'static>(s: &H, p: &Pal, page: &Page) -> El {
         .hover(if on { p.layer3 } else { p.layer1 })
         .hover_group()
         .hover_motion(NAV_FADE, NAV_FADE)
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| press_nav_item(s, &to, tx))
+        .on_press(move |s: &mut H, tx: &mut Tx| press_nav_item(s, &to, tx))
         .on_drag(move |s: &mut H, d: &mut Drag, tx: &mut Tx| drag_nav_item(s, &pressed, d, tx))
         .child(icon(glyph(s, page), 16.0).color(ink).group_color(p.text))
         .child(text(label).font(TAB).color(ink).group_color(p.text).truncate())
@@ -251,7 +258,7 @@ fn back_button<H: SettingsHost + 'static>(p: &Pal, project: bool) -> El {
         .focus_default(p)
         .hover_group_focus()
         .hover(p.layer1)
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| press_back(s, project, tx))
+        .on_press(move |s: &mut H, tx: &mut Tx| press_back(s, project, tx))
         .child(icon(&ic::ARROW_LEFT, 16.0).mirror_in_rtl().color(p.muted).group_color(p.text))
         .child(text(words).font(BACK).color(p.muted).group_color(p.text))
 }

@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::{App, Route, Source, pickers, servers};
 
+mod child_summary;
 mod edits;
 pub mod incoming;
 mod invalidate;
@@ -110,12 +111,15 @@ pub struct Done {
     pub steer_delivery: bool,
     /// A revert's mark moved.
     pub revert: bool,
+    pub reread_inbox: bool,
     /// The session's agent or model, archive or metadata.
     pub info: bool,
     /// Selection confirmed by this event, before later events in the batch change it.
-    pub selected: Option<Box<pickers::Selection>>,
+    pub selected: Option<Box<pickers::SelectedEvent>>,
     /// The session's transcript.
     pub transcript: bool,
+    /// Whether the transcript edit may change a child session's parent-visible card summary.
+    pub child_summary: bool,
     pub renamed: bool,
     pub project: bool,
     /// Session and descendant IDs removed by `session.deleted`.
@@ -175,16 +179,17 @@ impl App {
         let ty = e.ty.as_str();
         // Promote a pending start as soon as the server emits any event for its session ID
         // (or roll it back quietly if the server deleted it).
+        let mut promoted = false;
         if ty.starts_with("session.")
             && let Some(id) = e.data["sessionID"].as_str()
             && !id.is_empty()
             && self.queue.starts.has(id)
         {
-            if ty == "session.deleted" {
-                self.start_deleted(id, tx);
+            promoted = if ty == "session.deleted" {
+                self.start_deleted(id, tx)
             } else {
-                self.promote_start(id, None, tx);
-            }
+                self.promote_start(id, None, tx)
+            };
         }
         if !matches!(self.kernel.slots.untracked(&TAIL_CHANGE), TailChange::Page)
             && let Some(id) = e.data["sessionID"].as_str()
@@ -255,7 +260,7 @@ impl App {
                 *self.kernel.slots.get_mut(&TAIL_CHANGE) = TailChange::Live { route, from };
             }
         }
-        self.react_with(e, Some(tx))
+        self.react_with(e, Some(tx)) | promoted
     }
 
     fn showing_here(&self, sid: &str) -> bool {
@@ -322,10 +327,10 @@ impl App {
             }
         }
         if ty.starts_with("session.revert.") && !sid.is_empty() {
-            done.revert = self.apply_revert(ty, data, &sid);
+            (done.revert, done.reread_inbox) = self.apply_revert(ty, data, &sid);
         }
         done.selected = self.apply_selected(ty, data, &sid);
-        done.info = done.selected.is_some() | self.apply_created(ty, data, &sid, now) | self.apply_archive(ty, data, &sid);
+        done.info = done.selected.as_ref().is_some_and(|s| s.has_durable) | self.apply_created(ty, data, &sid, now) | self.apply_archive(ty, data, &sid);
         if ty == "session.deleted" && !sid.is_empty() {
             let (removed, deleted) = self.apply_deleted(&sid);
             (done.info, done.deleted) = (done.info | removed, deleted);
@@ -335,29 +340,25 @@ impl App {
         }
         if Transcript::may_apply(ty) {
             let has_gap = self.kernel.slots.untracked(&STREAM_GAPS).0.contains_key(&sid);
+            let is_running = rune::Tracked::untracked(&self.running).contains(&sid);
             let gaps_slot = &mut self.kernel.slots;
-            if let Some((applied, reread)) = self.transcript_edits.edit(&mut self.transcripts, &sid, |t| {
+            if let Some(((applied, reread), child_summary)) = self.transcript_edits.edit_event(&mut self.transcripts, &sid, ty, data, is_running, |t| {
                 let (dirty, reread) = if has_gap {
                     let gaps = gaps_slot.get_mut(&STREAM_GAPS);
                     let Some(gapped) = gaps.0.get_mut(&sid) else { unreachable!("checked contains_key") };
                     let res = t.apply_caught_from(ty, data, now, gapped);
-                    if gapped.is_empty() {
-                        gaps.0.remove(&sid);
-                    }
+                    if gapped.is_empty() { gaps.0.remove(&sid); }
                     res
                 } else {
                     (t.apply_from(ty, data, now), false)
                 };
                 (dirty, (dirty.is_some(), reread))
             }) {
-                done.transcript = applied;
-                if reread {
-                    self.reload_session(&sid);
-                }
+                (done.transcript, done.child_summary) = (applied, child_summary);
+                if reread { self.reload_session(&sid); }
             }
         }
-        // A user's message can reach the transcript before the separate inbox delivery.
-        // Once the echo landed, the steer is that row, not another copy below Working.
+        // An echo can land before its inbox delivery: it is the steer's row (fade: `react_live`).
         if done.transcript && matches!(ty, "session.user.message" | "session.prompted")
             && let Some(id) = data["messageID"].as_str()
             && self.inboxes.get(&sid).is_some_and(|i| i.steering().any(|item| item.id == id))
@@ -365,7 +366,7 @@ impl App {
         {
             if !item.files.is_empty() { opencode_kit::model::set_user_files(id, item.files); }
             self.prune_empty_inbox(&sid);
-            done.inbox = true;
+            done.inbox = true; done.steer_delivery = true;
         }
         if !sid.is_empty()
             && (done.transcript || !self.transcripts.contains_key(&sid))
@@ -383,7 +384,7 @@ impl App {
         }
         if ty == "session.renamed" && let Some(title) = data["title"].as_str()
             && let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) {
-            session.title = title.to_owned();
+            session.title = Box::from(title);
             done.renamed = true;
         }
         // The session runs in another folder now, and maybe another project (`session.moved` in
@@ -391,11 +392,11 @@ impl App {
         if ty == "session.moved" && let Some(directory) = data["location"]["directory"].as_str()
             && let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) {
             if session.directory != directory {
-                session.directory = directory.to_owned();
+                session.directory = opencode_kit::model::intern_directory(directory);
                 done.info = true;
             }
             if let Some(project) = data["projectID"].as_str().filter(|p| !p.is_empty() && *p != session.project) {
-                session.project = project.to_owned();
+                session.project = opencode_kit::model::intern_project(project);
                 done.info = true;
             }
         }
@@ -441,7 +442,7 @@ impl App {
                 crate::rewind::take_back::forget(self, sid);
                 // The run's start, as the server stamps `time.busy`: the inbox's Working age.
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
-                    s.busy = Some(data["eventCreated"].as_i64().unwrap_or(*self.now_ms));
+                    s.busy = opencode_kit::model::OptTimestamp::some(data["eventCreated"].as_i64().unwrap_or(*self.now_ms));
                 }
                 self.running.insert(sid.to_owned())
             }
@@ -454,7 +455,7 @@ impl App {
                     return was;
                 }
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
-                    s.idle = Some(data["eventCreated"].as_i64().unwrap_or(*self.now_ms));
+                    s.idle = opencode_kit::model::OptTimestamp::some(data["eventCreated"].as_i64().unwrap_or(*self.now_ms));
                 }
                 // The server's own idle mark, like Desktop's re-read after a run ends.
                 if let Source::Live { requests: Some(r), .. } = &*self.source {
@@ -469,11 +470,13 @@ impl App {
                 true
             }
             "session.viewed" => {
-                let idle = data["idle"].as_i64();
-                self.sessions.iter_mut().find(|s| s.id == sid).is_some_and(|s| {
-                    s.viewed = s.viewed.max(idle);
-                    true
-                })
+                let Some(idx) = self.session_index(sid) else { return false };
+                let idle = opencode_kit::model::OptTimestamp::from_option(data["idle"].as_i64());
+                let old = rune::Tracked::untracked(&self.sessions)[idx].viewed;
+                let resolved = old.max(idle);
+                if resolved == old { return false; }
+                self.sessions[idx].viewed = resolved;
+                true
             }
             "permission.asked" | "form.created" => {
                 let parsed = if ty == "form.created" { opencode_kit::model::parse_form(data) } else { opencode_kit::model::parse_permission(data) };
@@ -494,35 +497,30 @@ impl App {
         }
     }
 
-    /// `session.revert.staged` hides the transcript from its boundary on, `cleared` shows it again,
-    /// and `committed` ends the revert and drops the steers waiting behind it. The transcript's
-    /// own rows go in `Transcript::apply`.
-    fn apply_revert(&mut self, ty: &str, data: &Value, sid: &str) -> bool {
-        // The stream's truth: the window that asked keeps its own mark over a stale echo
-        // (`revert_landed`).
-        let Some(next) = crate::rewind::reported(ty, data) else {
-            return false;
-        };
-        let mut changed = false;
+    /// Applies `session.revert.*` to session info, cold chunks, and pending inbox; returns
+    /// `(changed, reread_inbox)` (`opencode#68219`).
+    fn apply_revert(&mut self, ty: &str, data: &Value, sid: &str) -> (bool, bool) {
+        let Some(next) = crate::rewind::reported(ty, data) else { return (false, false) };
+        let (mut changed, mut reread_inbox) = (false, false);
         let boundary = next.clone();
-        if let Some(info) = self.sessions.iter_mut().find(|i| i.id == sid) {
-            changed |= std::mem::replace(&mut info.revert, next) != info.revert;
+        if let Some(info) = self.sessions.iter_mut().find(|i| i.id == sid) && info.revert() != next.as_deref() {
+            info.set_revert(next);
+            changed = true;
         }
-        if let Some(b) = boundary.as_deref() {
-            self.unpack_cold_for_revert(sid, b);
-        }
-        if ty == "session.revert.committed"
-            && let Some(to) = data["to"].as_str()
-            && let Some(inbox) = self.inboxes.get_mut(sid)
-        {
-            let before = inbox.items.len();
-            inbox.items.retain(|i| i.id.as_str() < to);
-            changed |= inbox.items.len() != before;
-        }
+        if let Some(b) = boundary.as_deref() { self.unpack_cold_for_revert(sid, b); }
         if ty == "session.revert.committed" {
+            if let Some(to) = data["to"].as_str() {
+                self.note_unloaded_revert(sid, to);
+                if let Some(inbox) = self.inboxes.get_mut(sid) && !inbox.items.is_empty() {
+                    let before = inbox.items.len();
+                    inbox.items.retain(|i| i.id.as_str() < to);
+                    changed |= inbox.items.len() != before;
+                    reread_inbox = true;
+                }
+            }
             self.prune_empty_inbox(sid);
         }
-        changed
+        (changed, reread_inbox)
     }
 
     /// Drops an empty, unsynced inbox map entry once drained so `self.inboxes` does not grow monotonically.
@@ -536,6 +534,9 @@ impl App {
     /// rows and subagent panels) is the only place transcripts draw.
     fn shows_transcript(&self, sid: &str) -> bool {
         matches!(&*self.route, Route::Session { id: open, .. } if self.root_of(open) == self.root_of(sid))
+    }
+    fn showing_transcript_directly(&self, sid: &str) -> bool {
+        matches!(&*self.route, Route::Session { id: open, .. } if open == sid || self.displayed_session(open) == Some(sid))
     }
 
     /// An event the server's copy took, in this window: what it shows and does. True when its
@@ -561,7 +562,9 @@ impl App {
         crate::sounds::event(self, e, &sid);
         crate::speech::event(self, ty, data, &sid);
         if ty.starts_with("session.inbox.") && !sid.is_empty() {
-            changed |= done.inbox | self.inbox_landed(ty, data, &sid);
+            let landed = self.inbox_landed(ty, data, &sid);
+            if landed { self.tail_moves(&sid); }
+            changed |= done.inbox | landed;
             crate::background::admitted(self, ty, data, &sid);
         }
         if ty.starts_with("shell.") {
@@ -572,7 +575,9 @@ impl App {
         }
         if ty.starts_with("session.revert.") && !sid.is_empty() {
             changed |= done.revert | self.revert_landed(ty, data, &sid);
+            if done.reread_inbox { self.reread_inbox(&sid); }
         }
+        if !sid.is_empty() { self.pages_on_history_event(ty, &sid); }
         if let Some(selected) = &done.selected {
             self.selected_landed(&sid, selected);
         }
@@ -586,9 +591,9 @@ impl App {
         if ty == "session.text.delta" && self.shows_transcript(&sid) {
             crate::telemetry::streamed(&self.window.id, &sid, data);
         }
-        // A transcript shows only in its own family's page, so another session's stream
-        // updates its state without rebuilding the view.
-        changed |= done.transcript && self.shows_transcript(&sid);
+        // A transcript shows only in its own family's page, and a child's steady text/reasoning
+        // deltas leave its parent card unchanged unless the child itself is open.
+        changed |= done.transcript && (self.showing_transcript_directly(&sid) || (self.shows_transcript(&sid) && done.child_summary));
         if ty == "session.step.failed" {
             changed |= crate::free_limit::on_step_failed(self, data);
             if matches!(&*self.route, Route::Session { id, .. } if id == &sid) {
@@ -596,6 +601,7 @@ impl App {
                 changed |= crate::rewind::take_back::recall_on_limit(self, &sid, data);
             }
         }
+        changed |= crate::go_limit::on_event(self, ty, &sid, data, &done.deleted, done.selected.is_some());
         if ty.starts_with("session.") && !sid.is_empty() {
             let reloads = &self.kernel.slots.untracked(&STREAM_GAPS).1;
             if matches!(ty, "session.execution.started" | "session.inbox.delivered" | "session.prompted" | "session.user.message")
@@ -680,7 +686,8 @@ impl App {
                 let Some(dir) = data["eventLocation"]["directory"].as_str() else { return false };
                 let branch = data["branch"].as_str().map(str::to_owned);
                 let server = crate::servers::runtime::active(self).clone();
-                self.sidebar_inbox.branches.updated(&server, dir, branch.clone());
+                let detached = branch.as_deref().is_none_or(str::is_empty);
+                self.sidebar_inbox.branches.updated_vcs(&server, dir, branch.clone(), detached);
                 crate::view::location_card::branch_updated(self, &server, dir, branch.clone());
                 self.note_review_branch_updated(dir, branch);
                 true
@@ -708,10 +715,10 @@ impl App {
         let mut changed = false;
         if let Some(next) = crate::rewind::landed(self, ty, data, sid)
             && let Some(info) = self.sessions.iter_mut().find(|i| i.id == sid)
-            && info.revert != next
+            && info.revert() != next.as_deref()
         {
             let boundary = next.clone();
-            info.revert = next;
+            info.set_revert(next);
             if let Some(b) = boundary.as_deref() {
                 self.unpack_cold_for_revert(sid, b);
             }
@@ -735,21 +742,21 @@ impl App {
         };
         if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == sid) {
             if existing.parent.is_none() {
-                existing.parent = Some(parent.to_owned());
+                existing.parent = Some(Box::from(parent));
                 return true;
             }
             return false;
         }
         let created = data["eventCreated"].as_i64().unwrap_or(now);
         self.sessions.push(opencode_kit::model::SessionInfo {
-            id: sid.to_owned(),
-            parent: Some(parent.to_owned()),
-            project: data["projectID"].as_str().unwrap_or("").to_owned(),
-            title: data["title"].as_str().unwrap_or("").to_owned(),
-            directory: data["location"]["directory"].as_str().unwrap_or("").to_owned(),
+            id: opencode_kit::model::SharedStr::new(sid),
+            parent: Some(Box::from(parent)),
+            project: opencode_kit::model::intern_project(data["projectID"].as_str().unwrap_or("")),
+            title: Box::from(data["title"].as_str().unwrap_or("")),
+            directory: opencode_kit::model::intern_directory(data["location"]["directory"].as_str().unwrap_or("")),
             updated: created,
-            model: opencode_kit::model::ModelRef::parse(&data["model"]),
-            agent: data["agent"].as_str().unwrap_or("").to_owned(),
+            model: opencode_kit::model::intern_model_opt(opencode_kit::model::ModelRef::parse(&data["model"])),
+            agent: opencode_kit::model::intern_agent_opt(data["agent"].as_str().unwrap_or("")),
             created,
             metadata: opencode_kit::model::SessionMetadata::from_ref(&data["metadata"]),
             browser: opencode_kit::model::BrowserGrant::of(&data["permissions"]),
@@ -761,29 +768,32 @@ impl App {
 
     /// Archives and metadata changed from other clients (`inbox-archive.ts`, `opencode#67546`).
     fn apply_archive(&mut self, ty: &str, data: &Value, sid: &str) -> bool {
-        if !matches!(ty, "session.archived" | "session.unarchived" | "session.metadata.updated") {
-            return false;
-        }
-        if ty == "session.unarchived" {
-            self.unarchive_session_locally(sid);
-            if self.session(sid).is_none() { self.fetch_info(sid); return false; }
-            return true;
-        }
-        let Some(i) = self.sessions.iter_mut().find(|i| i.id == sid) else {
-            if ty == "session.archived" && !data["parentID"].as_str().is_some_and(|p| !p.is_empty()) {
-                crate::inbox_model::reset_archived(self);
-            }
-            return false;
-        };
         match ty {
+            "session.unarchived" => {
+                self.unarchive_session_locally(sid);
+                if self.session(sid).is_none() { self.fetch_info(sid); return false; }
+                true
+            }
+            "session.metadata.updated" => {
+                let Some(idx) = self.session_index(sid) else { return false };
+                let next = opencode_kit::model::SessionMetadata::from_ref(&data["metadata"]);
+                if rune::Tracked::untracked(&self.sessions)[idx].metadata == next { return false; }
+                self.sessions[idx].metadata = next;
+                true
+            }
             "session.archived" => {
-                i.archived = Some(data["eventCreated"].as_i64().unwrap_or(*self.now_ms));
+                let Some(i) = self.sessions.iter_mut().find(|i| i.id == sid) else {
+                    if !data["parentID"].as_str().is_some_and(|p| !p.is_empty()) {
+                        crate::inbox_model::reset_archived(self);
+                    }
+                    return false;
+                };
+                i.archived = opencode_kit::model::OptTimestamp::some(data["eventCreated"].as_i64().unwrap_or(*self.now_ms));
                 let info = i.clone();
                 self.inbox_file(info);
+                true
             }
-            "session.metadata.updated" => i.metadata = opencode_kit::model::SessionMetadata::from_ref(&data["metadata"]),
-            _ => return false,
+            _ => false,
         }
-        true
     }
 }

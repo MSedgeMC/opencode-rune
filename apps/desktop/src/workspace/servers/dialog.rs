@@ -14,7 +14,7 @@ use rune_kit::{ButtonVariant, TextInput};
 use session_view::palette::Elevate;
 
 use super::machine::{
-    self, Effect, Error, Event, Field, Method, Original, Save, SecretString, State, Target,
+    self, Effect, Error, Event, Field, Method, Original, Save, SecretString, State, Status, Target,
 };
 use super::pairing;
 use crate::App;
@@ -41,13 +41,21 @@ struct Open {
 enum SessionEvent {
     Open(State),
     Step(Event),
-    Redeemed(String, pairing::Pairing),
+    Redeemed { attempt: u64, code: String, paired: pairing::Pairing },
     Close,
 }
 
 impl Session {
     fn is_open(&self) -> bool {
         matches!(self, Self::Open(_))
+    }
+
+    fn is_submitting(&self, attempt: u64) -> bool {
+        self.state().is_some_and(|st| st.status == Status::Submitting { attempt })
+    }
+
+    fn owns_attempt(&self, attempt: u64) -> bool {
+        self.state().is_some_and(|st| st.attempt == attempt && st.status != Status::Closed)
     }
 
     fn state(&self) -> Option<&State> {
@@ -77,8 +85,10 @@ impl Session {
                 None
             }
             (Self::Open(open), SessionEvent::Step(ev)) => Some(open.state.step(ev)),
-            (Self::Open(open), SessionEvent::Redeemed(code, paired)) => {
-                open.redeemed = Some((code, paired));
+            (Self::Open(open), SessionEvent::Redeemed { attempt, code, paired }) => {
+                if open.state.attempt == attempt && open.state.status != Status::Closed {
+                    open.redeemed = Some((code, paired));
+                }
                 None
             }
             (session, SessionEvent::Close) => {
@@ -198,6 +208,13 @@ fn dispatch(s: &mut App, event: Event, tx: &mut Tx) {
     step_dialog(s, tx, |d| d.session.step(SessionEvent::Step(event)));
 }
 
+fn dispatch_attempt(s: &mut App, attempt: u64, event: Event, tx: &mut Tx) {
+    if !s.kernel.slots.untracked(&DIALOG).session.is_submitting(attempt) {
+        return;
+    }
+    dispatch(s, event, tx);
+}
+
 fn submit_form(s: &mut App, tx: &mut Tx) {
     step_dialog(s, tx, |d| d.password.expose_secret(|pw| d.session.submit(pw)));
 }
@@ -248,7 +265,7 @@ fn run(s: &mut App, effect: Effect) {
                     Event::SubmitFailed { attempt, error: Error::ConnectionFailed }
                 };
                 deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
-                    dispatch(s, event, tx);
+                    dispatch_attempt(s, attempt, event, tx);
                 }) as Apply);
             });
         }
@@ -261,33 +278,32 @@ fn run(s: &mut App, effect: Effect) {
             crate::plugin_host::tasks::run(move || {
                 let (event, redeemed) = pair(attempt, &link, preferred, last);
                 deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
+                    let (submitting, owns) = {
+                        let session = &s.kernel.slots.untracked(&DIALOG).session;
+                        (session.is_submitting(attempt), session.owns_attempt(attempt))
+                    };
+                    if !owns {
+                        return;
+                    }
                     let event = match (redeemed, retry_code, event) {
                         (Some((code, paired)), _, ev) => {
-                            s.kernel.slots.get_mut(&DIALOG).session.step(SessionEvent::Redeemed(code, paired));
+                            s.kernel.slots.get_mut(&DIALOG).session.step(SessionEvent::Redeemed { attempt, code, paired });
                             ev
                         }
-                        (None, Some(code), Event::SubmitSucceeded { attempt: done, http }) => {
-                            let matching = s
-                                .kernel
-                                .slots
-                                .untracked(&DIALOG)
-                                .session
-                                .state()
-                                .is_some_and(|st| st.status == machine::Status::Submitting { attempt: done });
-                            if !matching {
-                                // Late success after a 75 s timeout / sleep: save the spent code's
-                                // token so the user's next retry reuses it without cloning.
-                                if let Some(password) = http.password {
-                                    let paired = pairing::Pairing { url: http.url, password };
-                                    s.kernel.slots.get_mut(&DIALOG).session.step(SessionEvent::Redeemed(code, paired));
-                                }
-                                return;
+                        (None, Some(code), Event::SubmitSucceeded { http, .. }) if !submitting => {
+                            // Late success after a 75 s timeout / sleep: save the spent code's
+                            // token so the user's next retry in this dialog reuses it without cloning.
+                            if let Some(password) = http.password {
+                                let paired = pairing::Pairing { url: http.url, password };
+                                s.kernel.slots.get_mut(&DIALOG).session.step(SessionEvent::Redeemed { attempt, code, paired });
                             }
-                            Event::SubmitSucceeded { attempt: done, http }
+                            return;
                         }
                         (None, _, ev) => ev,
                     };
-                    dispatch(s, event, tx);
+                    if submitting {
+                        dispatch(s, event, tx);
+                    }
                 }) as Apply);
             });
         }
@@ -295,7 +311,9 @@ fn run(s: &mut App, effect: Effect) {
         Effect::TimerStart { attempt } => {
             let deliver = s.deliverer();
             rune::task::spawn_after("server-check-timeout", Duration::from_millis(machine::CONNECT_TIMEOUT_MS), move || {
-                deliver(Box::new(move |s: &mut App, tx: &mut Tx| dispatch(s, Event::SubmitTimedOut { attempt }, tx)) as Apply);
+                deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
+                    dispatch_attempt(s, attempt, Event::SubmitTimedOut { attempt }, tx);
+                }) as Apply);
             })
             .ok();
         }
@@ -400,7 +418,7 @@ pub fn view(s: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
     let d = s.kernel.slots.get(&DIALOG);
     let Some(state) = d.session.state() else { return Vec::new() };
     let v = machine::view(state);
-    let k = kit(p);
+    let k = &kit(p);
     let token = |name: &str, fallback| session_view::palette::token(p.dark, name).unwrap_or(fallback);
     let label = |words: &str| text(words.to_owned()).font(rune::TextStyle::new(13.0, 530.0).lh(16.0)).color(p.text);
     let hint = |words: &str| text(words.to_owned()).font(rune::TextStyle::new(13.0, 440.0).lh(20.0)).color(p.muted).wrap();
@@ -449,7 +467,7 @@ pub fn view(s: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
         Method::Link => (t!("server.connect.password.prompt"), t!("server.connect.password.use"), Method::Password),
         Method::Password => (t!("server.connect.link.prompt"), t!("server.connect.link.use"), Method::Link),
     };
-    let switch = crate::widgets::button(other, ButtonVariant::GhostMuted).disabled(v.disabled).on_press_tx(move |s: &mut App, tx: &mut Tx| dispatch(s, Event::MethodChanged(next), tx)).build(k).key("dialog-server-method");
+    let switch = crate::widgets::button(other, ButtonVariant::GhostMuted).disabled(v.disabled).on_press(move |s: &mut App, tx: &mut Tx| dispatch(s, Event::MethodChanged(next), tx)).build(k).key("dialog-server-method");
     // `ConnectMethodSwitch class="-mt-4"` (`servers/connect/dialog.tsx:205-209`): 8 under the fields, not 24.
     body = body.child(row().key("server-connect-method").w_full().min_h(28.0).mt(-16.0).gap(4.0).center_y().wrap().child(text(prompt).font(rune::TextStyle::new(13.0, 440.0).lh(20.0)).color(p.faint)).child(switch));
     let title = match state.target {
@@ -463,8 +481,8 @@ pub fn view(s: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
     } else {
         t!("common.save")
     };
-    let cancel = crate::widgets::button(t!("common.cancel"), ButtonVariant::Neutral).disabled(v.disabled).on_press_tx(|s: &mut App, tx: &mut Tx| close(s, tx)).build(k).key("dialog-server-cancel");
-    let submit = crate::widgets::button(submit_label, ButtonVariant::Contrast).disabled(v.disabled).on_press_tx(|s: &mut App, tx: &mut Tx| submit_form(s, tx)).build(k).key("dialog-server-submit");
+    let cancel = crate::widgets::button(t!("common.cancel"), ButtonVariant::Neutral).disabled(v.disabled).on_press(|s: &mut App, tx: &mut Tx| close(s, tx)).build(k).key("dialog-server-cancel");
+    let submit = crate::widgets::button(submit_label, ButtonVariant::Contrast).disabled(v.disabled).on_press(|s: &mut App, tx: &mut Tx| submit_form(s, tx)).build(k).key("dialog-server-submit");
     // The clip goes on a child: on the card it would clip the card's own shadow too.
     let card = col().w_full().clip_rounded(12.0)
         .child(row().key("dialog-server-header").w_full().padding(16.0).center_y().child(text(title).font(rune::TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04)).color(p.text)))

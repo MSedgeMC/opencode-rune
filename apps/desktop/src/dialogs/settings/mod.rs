@@ -158,6 +158,10 @@ impl SettingsHost for App {
         App::can_write(self)
     }
 
+    fn env_secrets_flag(&self, server: &ServerKey) -> Option<bool> {
+        crate::session::meta::flags::server_flag_state(self, server, "env_secrets")
+    }
+
     fn set_zoom_level(&mut self, level: f32) {
         App::set_zoom_level(self, level);
     }
@@ -228,6 +232,10 @@ impl SettingsHost for App {
 
     fn set_code_font(&mut self, index: usize, custom_name: &str, tx: &mut Tx) {
         self.set_code_font_named(index, custom_name, tx);
+    }
+
+    fn apply_terminal_font(&mut self, index: usize, custom_name: &str) {
+        App::apply_terminal_font(self, index, custom_name);
     }
 
     fn set_terminal_font(&mut self, index: usize, custom_name: &str, tx: &mut Tx) {
@@ -330,7 +338,7 @@ impl SettingsHost for App {
             .into_iter()
             .map(|(id, in_about_group)| {
                 let title = crate::plugin_host::settings_page_title(self, &id).unwrap_or_else(|| id.clone());
-                let icon = crate::plugin_host::settings_page_icon(self, &id).unwrap_or(&rune_theme_opencode::icons::EXTENSIONS);
+                let icon = crate::plugin_host::settings_page_icon(self, &id).unwrap_or_else(|| (&rune_theme_opencode::icons::EXTENSIONS).into());
                 let in_server_group = !in_about_group && id == pairing;
                 PluginPageMeta { id, title, icon, in_about_group, in_server_group }
             })

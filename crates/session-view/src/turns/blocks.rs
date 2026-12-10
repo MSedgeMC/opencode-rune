@@ -51,12 +51,16 @@ pub(super) fn file_run_foot_is_flush(steps: &[Step], output_after: &std::collect
     }
 }
 
+fn thought_key_and_details(steps: &[Step]) -> Option<(String, bool)> {
+    let Some(Step::Thought { msg, index, .. }) = steps.first() else { return None };
+    let has_details = steps.iter().any(|st| matches!(st, Step::Thought { body, .. } if !body.trim().is_empty()));
+    Some((format!("r-{msg}-{index}"), has_details))
+}
+
 /// Whether a thought run is expanded with non-empty text (and thus shows its body and pins its
 /// sticky header).
 fn thought_is_open<S: TimelineHost>(s: &S, steps: &[Step]) -> bool {
-    let Some(Step::Thought { msg, index, .. }) = steps.first() else { return false };
-    let has_details = steps.iter().any(|st| matches!(st, Step::Thought { body, .. } if !body.trim().is_empty()));
-    let key = format!("r-{msg}-{index}");
+    let Some((key, has_details)) = thought_key_and_details(steps) else { return false };
     // Shutting, it still holds its open padding until the fold lands, so nothing under it jumps
     // 400 ms before it moves.
     has_details && (crate::disclosure::is_open(s, &key, s.timeline_detail().expanded(Category::Thinking)) || crate::disclosure::is_shutting(s, &key))
@@ -82,9 +86,7 @@ pub(super) fn has_open_thought<S: TimelineHost>(s: &S, steps: &[Step]) -> bool {
 /// Visual bottom overhang of a thought row (`TRIGGER_INSET` while shut, prose bottom half-leading
 /// while open).
 pub(super) fn thought_foot<S: TimelineHost>(s: &S, steps: &[Step]) -> f32 {
-    let Some(Step::Thought { msg, index, .. }) = steps.first() else { return TRIGGER_INSET };
-    let has_details = steps.iter().any(|st| matches!(st, Step::Thought { body, .. } if !body.trim().is_empty()));
-    let key = format!("r-{msg}-{index}");
+    let Some((key, has_details)) = thought_key_and_details(steps) else { return TRIGGER_INSET };
     let open = has_details && crate::disclosure::is_open(s, &key, s.timeline_detail().expanded(Category::Thinking));
     if open { crate::timeline::rhythm::prose_insets().1 } else { TRIGGER_INSET }
 }
@@ -192,8 +194,9 @@ pub fn block_row<S: TimelineHost>(
     match blocks.get(block) {
         Some(super::Block::Group { key, steps, at }) => group(s, p, session, key, steps, at, turn, live, fade, &placement.after_changes).pt(pt),
         Some(super::Block::Events { key, steps, .. }) => events(s, p, session, key, steps).pt(pt),
-        Some(super::Block::Subagent { step, .. }) => subagent(s, p, session, step).pt(pt),
+        Some(super::Block::Subagent { step, .. }) => subagent(s, p, session, step, block).pt(pt),
         Some(super::Block::Question { id, status, payload, .. }) => crate::question_row::view(s, p, session, id, status, payload).pt(pt),
+        Some(super::Block::Secret { id, status, payload, .. }) => crate::tools::secret::view(s, p, session, id, status, payload).pt(pt),
         Some(super::Block::Thought { steps, live: thinking, .. }) => thought_row(s, p, steps, live, *thinking, fade, pt),
         Some(super::Block::Calls { kind, steps, .. }) => {
             let after = *kind == Calls::One
@@ -251,17 +254,40 @@ pub fn calls<S: TimelineHost>(
         Calls::Files => col(),
         Calls::One => {
             let files = steps[0].tool_ref().map_or(&[][..], |t| t.files);
+            let gal = if s.transcript_media() && !files.is_empty() {
+                let cfg = crate::media::Config::read(true, s.knobs());
+                let turn_named = if cfg.dedupe == crate::media::Dedupe::Reply || cfg.strip == crate::media::Strip::Named {
+                    s.with_transcript(session, |t| {
+                        let idx = t.messages.iter().position(|m| match m {
+                            opencode_kit::model::Message::Assistant(a) => a.parts.iter().any(|part| matches!(part, opencode_kit::model::Part::Tool(tp) if &*tp.id == first.id)),
+                            opencode_kit::model::Message::Note { step, .. } => step.parts.iter().any(|part| matches!(part, opencode_kit::model::Part::Tool(tp) if &*tp.id == first.id)),
+                            _ => false,
+                        })?;
+                        let range = crate::media::turn::turn_range(t, idx);
+                        Some(crate::media::turn::turn_media(&t.messages[range], "", &[]))
+                    })
+                    .flatten()
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let named = if cfg.dedupe == crate::media::Dedupe::Reply { turn_named.as_slice() } else { &[] };
+                let promoted = if cfg.strip == crate::media::Strip::Named { turn_named.as_slice() } else { &[] };
+                crate::media::tools::gallery_for_tool(s, p, &format!("step-images-{}", first.id), files, named, promoted, cfg.strip)
+            } else {
+                crate::images::gallery(s, p, &format!("step-images-{}", first.id), files, false, 0.0, None)
+            };
             col().key(format!("step-{}", first.id)).w_full().child(crate::tools::view_with(s, p, cx, first, after_changes))
-                .children(crate::images::gallery(s, p, &format!("step-images-{}", first.id), files, false, 0.0, None).map(|g| g.pt(SCRIPT_CHANGE_GAP)))
+                .children(gal.map(|g| g.pt(SCRIPT_CHANGE_GAP)))
         }
     }
 }
 
 /// A subagent's event on its row (`timeline-subagent`): nothing while its call is still being
 /// written.
-pub fn subagent<S: TimelineHost>(s: &S, p: &Pal, session: &str, step: &Step) -> El {
+pub fn subagent<S: TimelineHost>(s: &S, p: &Pal, session: &str, step: &Step, stagger: usize) -> El {
     let call = step.tool_ref().map(|t| (t.id, t.status));
-    activity::step_event(step).map_or_else(col, |e| event_row::subagent_with(s, p, session, &e, call))
+    activity::step_event(step).map_or_else(col, |e| event_row::subagent_with(s, p, session, &e, call, stagger))
 }
 
 /// What keys a row of files: its first call's id, or its first change's.

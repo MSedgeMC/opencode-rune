@@ -14,31 +14,31 @@ use std::ops::Range;
 
 use opencode_kit::model::{Message, Part, TextPhase, ToolStatus, Transcript};
 
-use super::lru::SessionLru;
+use super::lru::{OwnedSessionKey, SessionKey, SessionLru};
 use crate::TimelineHost;
 use crate::turns::{self, Step};
 
-/// Sessions kept hot in the thread-local cache (matches `projection::KEPT`) and kept across rest.
-const KEPT: usize = 12;
-const REST_KEPT: usize = 4;
+/// Sessions kept hot in the thread-local cache (matches `projection::KEPT`).
+const KEPT: usize = 8;
 /// Settled tool-part detail hashes kept per session, keyed by authoritative `Assistant::part_gen`.
 const PART_KEPT: usize = 256;
+const PART_REST_KEPT: usize = 64;
 
-struct SessionCache {
+pub(super) struct SessionCache {
     version: u64,
     edits: bool,
     script_diffs: bool,
     flatten_cm: bool,
     len: usize,
-    first_id: Option<String>,
-    last_id: Option<String>,
-    per_msg: Vec<Option<u64>>,
-    per_msg_detail: Vec<Option<u64>>,
-    part_detail: SessionLru<NonZeroU64, u64, PART_KEPT>,
+    pub(super) first_id: Option<String>,
+    pub(super) last_id: Option<String>,
+    pub(super) per_msg: Vec<Option<u64>>,
+    pub(super) per_msg_detail: Vec<Option<u64>>,
+    pub(super) part_detail: SessionLru<NonZeroU64, u64, PART_KEPT>,
     /// Cached summary range hash keyed by `(range.start, range.end, group) -> hash`.
-    ranges: HashMap<(usize, usize, bool), u64>,
+    pub(super) ranges: HashMap<(usize, usize, bool), u64>,
     /// Cached content-complete range hash keyed by `(range.start, range.end) -> hash`.
-    detail_ranges: HashMap<(usize, usize), u64>,
+    pub(super) detail_ranges: HashMap<(usize, usize), u64>,
 }
 
 impl SessionCache {
@@ -88,8 +88,8 @@ impl SessionCache {
         self.detail_ranges.retain(|&(_, end), _| end <= at);
         self.version = version;
         self.len = n;
-        sync_opt_str(&mut self.first_id, t.messages.first().map(Message::id));
-        sync_opt_str(&mut self.last_id, t.messages.last().map(Message::id));
+        super::lru::sync_opt_str(&mut self.first_id, t.messages.first().map(Message::id));
+        super::lru::sync_opt_str(&mut self.last_id, t.messages.last().map(Message::id));
     }
 
     fn same_shape(&self, t: &Transcript) -> bool {
@@ -100,57 +100,6 @@ impl SessionCache {
 
     fn get_range(&self, range: &Range<usize>, group: bool) -> Option<u64> {
         self.ranges.get(&(range.start, range.end, group)).copied()
-    }
-}
-
-#[derive(Clone)]
-struct OwnedSessionKey(u64, String);
-
-trait SessionKey {
-    fn parts(&self) -> (u64, &str);
-}
-
-impl SessionKey for OwnedSessionKey {
-    fn parts(&self) -> (u64, &str) { (self.0, &self.1) }
-}
-
-impl SessionKey for (u64, &str) {
-    fn parts(&self) -> (u64, &str) { *self }
-}
-
-impl PartialEq for OwnedSessionKey {
-    fn eq(&self, other: &Self) -> bool { self.parts() == other.parts() }
-}
-
-impl Eq for OwnedSessionKey {}
-
-impl Hash for OwnedSessionKey {
-    fn hash<H: Hasher>(&self, state: &mut H) { self.parts().hash(state); }
-}
-
-impl<'a> std::borrow::Borrow<dyn SessionKey + 'a> for OwnedSessionKey {
-    fn borrow(&self) -> &(dyn SessionKey + 'a) { self }
-}
-
-impl PartialEq for dyn SessionKey + '_ {
-    fn eq(&self, other: &Self) -> bool { self.parts() == other.parts() }
-}
-
-impl Eq for dyn SessionKey + '_ {}
-
-impl Hash for dyn SessionKey + '_ {
-    fn hash<H: Hasher>(&self, state: &mut H) { self.parts().hash(state); }
-}
-
-fn sync_opt_str(slot: &mut Option<String>, next: Option<&str>) {
-    match (slot, next) {
-        (Some(cur), Some(val)) if cur == val => {}
-        (Some(cur), Some(val)) => {
-            cur.clear();
-            cur.push_str(val);
-        }
-        (slot, Some(val)) => *slot = Some(val.to_owned()),
-        (slot, None) => *slot = None,
     }
 }
 
@@ -216,14 +165,30 @@ fn with_entry<S: TimelineHost, R>(
     f(entry)
 }
 
-pub(super) fn rest_trim(kept: &[(u64, String)]) {
+pub(super) fn rest_trim(kept: &[(u64, String)], full_rest: bool) {
     CACHE.with(|cell| {
-        let Ok(mut m) = cell.try_borrow_mut() else { return };
-        if !kept.is_empty() {
-            m.retain(|k, _| kept.iter().any(|(src, id)| *src == k.0 && id == &k.1));
-        }
-        m.trim_to(REST_KEPT);
+        super::lru::trim_kept_sessions(cell, kept, |sc| {
+            if full_rest {
+                sc.part_detail.trim_to(PART_REST_KEPT);
+                if sc.ranges.capacity() > sc.ranges.len().max(8).saturating_mul(2) {
+                    sc.ranges.shrink_to(sc.ranges.len());
+                }
+                if sc.detail_ranges.capacity() > sc.detail_ranges.len().max(8).saturating_mul(2) {
+                    sc.detail_ranges.shrink_to(sc.detail_ranges.len());
+                }
+            }
+        });
     });
+}
+
+pub(super) fn cache_bytes() -> usize {
+    CACHE.with(|cell| {
+        cell.try_borrow().map_or(0, |m| {
+            m.table_bytes().saturating_add(m.iter().fold(0usize, |acc, (k, sc)| {
+                acc.saturating_add(k.1.capacity()).saturating_add(super::tls::group_hash_entry_bytes(sc))
+            }))
+        })
+    })
 }
 
 /// Summary hash of the turn slice `range` of `t` for collapsed `c-*` groups, `Events`, and closed
@@ -307,13 +272,14 @@ pub(super) fn detail_of<S: TimelineHost>(
 fn detail_part_hash(p: &Part) -> u64 {
     let mut h = DefaultHasher::new();
     match p {
-        Part::Tool { id, name, title, status, files, payload } => {
-            (0u8, id, name, title, std::mem::discriminant(status), files.len()).hash(&mut h);
+        Part::Tool(t) => {
+            let files = t.files();
+            (0u8, &*t.id, &t.name, std::mem::discriminant(&t.status), files.len()).hash(&mut h);
             for f in files {
                 let inline = f.media.is_none().then(|| f.bytes.as_ptr() as usize);
                 (&f.mime, &f.name, &f.media, f.bytes.len(), inline).hash(&mut h);
             }
-            (payload.summary().input.input_hash, payload.summary().metadata_hash).hash(&mut h);
+            (t.payload.summary().input.input_hash, t.payload.summary().metadata_hash).hash(&mut h);
         }
         Part::Reasoning { text, started, completed } => (1u8, text, started, completed).hash(&mut h),
         Part::Text { text } => (2u8, text).hash(&mut h),
@@ -343,8 +309,8 @@ pub(super) fn hash_notice_kind(kind: &opencode_kit::model::NoticeKind, h: &mut i
         NoticeKind::Finished(Finished { agent, subagent, outcome, data, required, shell, child }) => {
             (agent, subagent, std::mem::discriminant(outcome), data, required, shell, child).hash(h);
         }
-        NoticeKind::Job { id, description, script, required } => {
-            (id, description, script.map(|o| std::mem::discriminant(&o)), required).hash(h);
+        NoticeKind::Job { id, description, script, required, body } => {
+            (id, description, script.map(|o| std::mem::discriminant(&o)), required, body).hash(h);
         }
         NoticeKind::Text(text) => text.hash(h),
     }
@@ -376,14 +342,14 @@ fn detail_assistant_hash(
     mut part_detail: Option<&mut SessionLru<NonZeroU64, u64, PART_KEPT>>,
     h: &mut impl Hasher,
 ) {
-    (&a.id, a.completed, &a.error, &a.text_phases, a.parts.len()).hash(h);
-    if let Some(f) = &a.failure {
+    (&a.id, a.completed, a.error(), a.text_phases(), a.parts.len()).hash(h);
+    if let Some(f) = a.failure() {
         (true, &f.kind, &f.message, f.retry_after_ms, &f.body).hash(h);
     } else {
         false.hash(h);
     }
     for (pi, p) in a.parts.iter().enumerate() {
-        let settled_tool = matches!(p, Part::Tool { status: ToolStatus::Completed | ToolStatus::Error, .. });
+        let settled_tool = matches!(p, Part::Tool(t) if matches!(t.status, ToolStatus::Completed | ToolStatus::Error));
         let ph = match (part_detail.as_deref_mut(), settled_tool.then(|| a.part_gen(pi)).flatten()) {
             (Some(pd), Some(stamp)) => *pd.get_or_insert_with(stamp, || detail_part_hash(p)).0,
             _ => detail_part_hash(p),
@@ -410,7 +376,7 @@ fn last_tool_in(messages: &[Message]) -> Option<(usize, usize)> {
             _ => None,
         };
         if let Some(a) = step
-            && let Some(pi) = a.parts.iter().rposition(|p| matches!(p, Part::Tool { .. }))
+            && let Some(pi) = a.parts.iter().rposition(|p| matches!(p, Part::Tool(_)))
         {
             return Some((mi, pi));
         }
@@ -453,18 +419,17 @@ fn message_hash(m: &Message, trailing_from: Option<usize>) -> u64 {
         _ => None,
     };
     if let Some(a) = step {
-        (&a.id, a.completed, a.parts.len(), &a.text_phases).hash(&mut h);
+        (&a.id, a.completed, a.parts.len(), a.text_phases()).hash(&mut h);
         for (pi, p) in a.parts.iter().enumerate() {
             match p {
-                Part::Tool { id, name, title, status, files, payload } => {
-                    let sum = payload.summary();
+                Part::Tool(t) => {
+                    let sum = t.payload.summary();
                     (
                         0u8,
-                        id,
-                        name,
-                        title,
-                        std::mem::discriminant(status),
-                        files.len(),
+                        &*t.id,
+                        &t.name,
+                        std::mem::discriminant(&t.status),
+                        t.files().len(),
                         sum.input.input_hash,
                         sum.metadata_hash,
                     )
@@ -637,10 +602,10 @@ pub(super) fn calls_aux_stamp<S: TimelineHost>(s: &S, steps: &[Step<'_>]) -> u64
 }
 
 pub(super) type LookStamp = (usize, u64, bool, bool, bool, u16, &'static str, bool, u64);
-pub(super) type BaseStamp<'a> = (&'a str, LookStamp, u64, [u32; 3], bool);
-pub(super) type TurnStamp<'a> = (BaseStamp<'a>, [u32; 3], crate::detail::Detail, [bool; 6], u8);
+pub(super) type BaseStamp<'a> = (&'a str, LookStamp, u64, [u32; 2], bool);
+pub(super) type TurnStamp<'a> = (BaseStamp<'a>, [u32; 3], crate::detail::Detail, [bool; 6], u16);
 pub(super) type SubagentRowStamp = (Option<String>, bool, Option<(u8, Option<i64>, bool)>);
-pub(super) type GroupInnerStamp = (u64, u64, u64);
+pub(super) type GroupInnerStamp = (u64, u64, u64, u64);
 pub(super) type ToolsAuxStamp<'a> = (Option<&'a str>, u64, u64, Option<GroupInnerStamp>, u64, u64);
 
 /// Shared memo-key context computed once per [`super::RowSpec::build`] so `TurnText`, `Group`,
@@ -653,50 +618,6 @@ pub(super) struct RowMemoContext<'a> {
 }
 
 impl<'a> RowMemoContext<'a> {
-    pub(super) fn new<S: TimelineHost>(
-        row: &super::RowSpec,
-        s: &S,
-        p: &crate::palette::Pal,
-        t: &'a Transcript,
-    ) -> Self {
-        let look: LookStamp = (
-            p.theme,
-            p.generation,
-            p.dark,
-            p.forced,
-            p.readable,
-            opencode_ui::readability::stamp(),
-            opencode_i18n::locale().id(),
-            crate::style::hover_none(),
-            s.transcript_source_id(),
-        );
-        let geom = [
-            row.room_under(s).to_bits(),
-            crate::style::content_w().to_bits(),
-            crate::scroller::device_scale().to_bits(),
-        ];
-        Self { base: (&t.session, look, s.find_row_version(&row.key), geom, row.streaming) }
-    }
-
-    pub(super) fn turn<S: TimelineHost>(
-        self,
-        s: &S,
-        detail: crate::detail::Detail,
-        script_diffs: bool,
-        flatten_cm: bool,
-    ) -> TurnStamp<'a> {
-        let k = s.knobs();
-        let fold = [
-            crate::style::sticky_top().to_bits(),
-            crate::disclosure::fold(k).duration.to_bits(),
-            k.get(&crate::disclosure::FOLD_FEATHER).to_bits(),
-        ];
-        let tiles = s.timeline_tiles();
-        let tile_frame = if tiles { crate::activity::tiles::frame_of(k) as u8 } else { 0 };
-        let flags = [script_diffs, flatten_cm, s.wrap_code_blocks(), s.reduced_motion(), s.smooth_timeline(), tiles];
-        (self.base, fold, detail, flags, tile_frame)
-    }
-
     pub(super) fn tools_aux<'s, S: TimelineHost>(
         self,
         s: &'s S,
@@ -708,6 +629,7 @@ impl<'a> RowMemoContext<'a> {
             (
                 expanded.stamp("r-"),
                 expanded.stamp_parts(gk, ":events:", ""),
+                expanded.stamp("ev-"),
                 s.shell_output_version(),
             )
         });
@@ -754,7 +676,9 @@ pub(super) fn subagent_row_stamp<S: TimelineHost>(s: &S, session: &str, step: &S
             .and_then(|e| s.resolve_subagent(session, e.session.as_deref(), e.title.as_deref().unwrap_or("")).map(str::to_owned));
         return (resolved, can_open, None);
     }
-    let resolved = crate::activity::label::step_event(step)
+    let event = crate::activity::label::step_event(step);
+    let resolved = event
+        .as_ref()
         .and_then(|e| s.resolve_subagent(session, e.session.as_deref(), e.title.as_deref().unwrap_or("")).map(str::to_owned));
     if let Some(t) = step.tool_ref() {
         let run = s.subagent_run(session, t.id, resolved.as_deref(), t.status);
@@ -765,7 +689,11 @@ pub(super) fn subagent_row_stamp<S: TimelineHost>(s: &S, session: &str, step: &S
             crate::subagent_card::State::Failed => 3,
             crate::subagent_card::State::Steered => 4,
         } | (u8::from(run.result.is_some() || !run.steps.is_empty()) << 4);
-        (resolved, can_open, Some((tag, run.ms, waiting)))
+        let live = event
+            .as_ref()
+            .is_some_and(|e| crate::activity::event_row::subagent_timer_live(e, run.state, waiting));
+        let ms = crate::activity::tiles::stamp_ms(s.knobs(), run.ms, live);
+        (resolved, can_open, Some((tag, ms, waiting)))
     } else {
         let ms = resolved
             .as_deref()

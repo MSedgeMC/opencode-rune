@@ -22,13 +22,13 @@ pub(crate) static SIDE: Slot<SideState> = Slot::new();
 /// Non-resize structural version of `SIDE`: advances on every non-resize `get_mut(&SIDE)`
 /// call and stays constant across pure width/height `step_resize_drag` frames.
 #[inline]
-pub(crate) fn structural_version(app: &App) -> (u32, u64) {
+pub(crate) fn structural_version(app: &App) -> (u64, u64) {
     let slots = &app.kernel.slots;
     (slots.cell_id(&SIDE), slots.version(&SIDE).wrapping_sub(slots.untracked(&SIDE).resize_only_bumps()))
 }
 
 #[derive(Clone, Copy)]
-enum PollSurfaces { Off, Empty, Ready((u32, u64), u64) }
+enum PollSurfaces { Off, Empty, Ready((u64, u64), u64) }
 thread_local! {
     static POLL_SURFACES: std::cell::Cell<PollSurfaces> = const { std::cell::Cell::new(PollSurfaces::Off) };
 }
@@ -43,15 +43,15 @@ impl PanelsHost for App {
     }
 
     fn session_directory(&self, sid: &str) -> Option<&str> {
-        self.session(sid).map(|s| s.directory.as_str())
+        self.session_untracked(sid).map(|s| s.directory.as_str())
     }
 
     fn session_project_id(&self, sid: &str) -> String {
-        match self.session(sid) {
+        match self.session_untracked(sid) {
             Some(info) => self
                 .project_for_session(info)
                 .map(|p| p.id.clone())
-                .or_else(|| (!info.project.is_empty() && info.project != "global").then(|| info.project.clone()))
+                .or_else(|| (!info.project.is_empty() && info.project != "global").then(|| info.project.as_str().to_owned()))
                 .unwrap_or_default(),
             None => String::new(),
         }
@@ -153,8 +153,8 @@ impl PanelsHost for App {
         crate::keymap::command_strokes(self, id)
     }
 
-    fn resolve_closed_icon(&self, key: &str, name: Option<&str>) -> &'static rune::Icon {
-        let Some(name) = name else { return opencode_feature_panels::icon_by_name(None) };
+    fn resolve_closed_icon(&self, key: &str, name: Option<&str>) -> rune::IconSource {
+        let Some(name) = name else { return opencode_feature_panels::icon_by_name(None).into() };
         let plugin = key.split_once(':').map_or("", |(p, _)| p);
         crate::plugin_host::icons::resolve(plugin, name)
     }
@@ -188,7 +188,8 @@ impl PanelsHost for App {
         let has_transient = !unlisted && st.is_some_and(|st| plugins.listed().any(|(_, p)| {
             owns_key(&st.tab_state, &p.manifest.id) && p.half.contribs.borrow().panels.iter().any(|c| c.spec.transient == Some(true))
         }));
-        (has_transient, crate::servers::runtime::active(self), panel_sid, active_sid, unlisted, side_struct, Tracked::id(&self.plugins), Tracked::version(&self.plugins), crate::plugin_host::epoch(), crate::plugin_host::contrib::epoch()).hash(&mut h);
+        let sid_meta = |sid: Option<&str>| sid.and_then(|id| self.session_untracked(id)).map(|i| (i.directory.as_str(), i.project.as_str()));
+        (has_transient, crate::servers::runtime::active(self), panel_sid, active_sid, unlisted, (sid_meta(active_sid), sid_meta(panel_sid)), side_struct, Tracked::id(&self.plugins), Tracked::version(&self.plugins), crate::plugin_host::epoch(), crate::plugin_host::contrib::epoch()).hash(&mut h);
         for (_, p) in plugins.listed() {
             let c = p.half.contribs.borrow();
             if !c.panels.is_empty() || c.menu_items.iter().any(|m| m.spec.menu == opencode_plugin_spec::MenuName::SessionPanel) {
@@ -344,6 +345,7 @@ impl PanelsHost for App {
             if let Some(ws) = files.sessions.get_mut(session_id) {
                 ws.close_file(&path);
             }
+            crate::surfaces::files::pdf::close_preview(self, session_id, &path);
             crate::files::watch::unwatch(self, session_id, &path);
         }
     }
@@ -647,7 +649,7 @@ impl App {
 
 /// Last observed `(base_stamp, transcript_stamp)` read by `plugin_host::services::watch::fire_watched`.
 #[derive(Default)]
-struct PluginWatchedStamp(std::cell::Cell<Option<(u64, (u32, u64))>>);
+struct PluginWatchedStamp(std::cell::Cell<Option<(u64, (u64, u64))>>);
 
 static PLUGIN_WATCHED_STAMP: Slot<PluginWatchedStamp> = Slot::new();
 
@@ -658,10 +660,10 @@ static PLUGIN_WATCHED_STAMP: Slot<PluginWatchedStamp> = Slot::new();
 /// `Store.*.Changed`, `Diff.*.Changed`, and `Contracts.*.Changed`.
 fn plugin_watched_stamp(app: &App) -> u64 {
     use rune::Tracked;
-    let stamp = |cell_id: u32, cell_ver: u64| (cell_id, cell_ver);
+    let stamp = |cell_id: u64, cell_ver: u64| (cell_id, cell_ver);
     let slots = &app.kernel.slots;
     let mut h = DefaultHasher::new();
-    crate::servers::runtime::active(app).hash(&mut h);
+    (Tracked::id(app.checkout.tracked()), app.checkout.version()).hash(&mut h);
     [
         stamp(Tracked::id(&app.sessions), Tracked::version(&app.sessions)),
         stamp(Tracked::id(&app.projects), Tracked::version(&app.projects)),
@@ -687,11 +689,10 @@ fn plugin_watched_stamp(app: &App) -> u64 {
         crate::Source::Live { server, .. } => (true, server.base.as_str()).hash(&mut h),
         crate::Source::Fixture => (false, "").hash(&mut h),
     }
-    let p = crate::palette::pal(app.plugins.dark.get());
     (
-        p.theme,
-        p.generation,
-        p.dark,
+        crate::themes::active(),
+        crate::themes::generation(),
+        app.plugins.dark.get(),
         opencode_i18n::I18N.locale(),
         crate::plugin_host::services::servers_version(app),
         app.plugins.window_blurred.get(),
@@ -702,13 +703,17 @@ fn plugin_watched_stamp(app: &App) -> u64 {
         .hash(&mut h);
     // Editor focus can change through interior mutability (`editors::{focus,blur}`) before
     // `requests::carry_out` bumps the plugin epoch; XOR makes the hash order-independent.
-    let mut editor_focus = 0u64;
-    for (key, edit) in app.plugins.editors.borrow().iter() {
-        let mut eh = DefaultHasher::new();
-        (key, edit.focused).hash(&mut eh);
-        editor_focus ^= eh.finish();
+    let editors = app.plugins.editors.borrow();
+    if !editors.is_empty() {
+        let mut editor_focus = 0u64;
+        for (key, edit) in editors.iter() {
+            let mut eh = DefaultHasher::new();
+            (key, edit.focused).hash(&mut eh);
+            editor_focus ^= eh.finish();
+        }
+        editor_focus.hash(&mut h);
     }
-    editor_focus.hash(&mut h);
+    drop(editors);
     // Lazily created signals (`Store`, `Contracts`, `editor`, `Browser.Changed`) register via
     // `RefCell` without bumping `epoch()`; hashing each plugin's signal count ensures
     // `fire_watched` baselines new signals before their first real mutation arrives.
@@ -751,7 +756,7 @@ impl Feature<App> for PanelsFeature {
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("overlay.panel_menus")
                 .with_render(crate::overlays::layer::FLOATING_CHROME, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     view::context_menus(s, p)
                 })
                 .above("overlay.line_comment_toolbar"),
@@ -759,7 +764,7 @@ impl Feature<App> for PanelsFeature {
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("overlay.panel_drag")
                 .with_render(crate::overlays::layer::FLOATING_CHROME, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     drag::layer(s, p).into_iter().collect()
                 })
                 .above("overlay.panel_menus"),

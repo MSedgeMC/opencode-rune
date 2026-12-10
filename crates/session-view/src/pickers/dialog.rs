@@ -51,7 +51,7 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
         .fill(p.scrim)
         .transition(Transition::none())
         .focusable(false)
-        .on_press_tx(|s: &mut S, tx: &mut Tx| {
+        .on_press(|s: &mut S, tx: &mut Tx| {
             tx.instant();
             s.close_picker(true);
         })
@@ -96,15 +96,21 @@ fn dialog<S: PickerHost>(s: &S, p: &Pal) -> El {
         .radius(LIST.radius())
         .fill(p.bg_base)
         .elevate(p.overlay)
-        .clip_soft(0.0)
         .transition(Transition::none())
         .motion(Spring::NONE)
         .instant_changes()
         // Presses on its own space stay in it, off the scrim.
         .on_press(|_: &mut S| {})
         .on_key(|s: &mut S, ev, tx| workspace::header_menu_key(s, ev, tx))
-        .child(pop::search_row(p, "picker-search-row", field, trailing))
-        .child(list(s, p))
+        .child(
+            col()
+                .w_full()
+                .shrink()
+                .min_h(0.0)
+                .clip_rounded(LIST.radius())
+                .child(pop::search_row(p, "picker-search-row", field, trailing))
+                .child(list(s, p)),
+        )
 }
 
 /// The results under its search, as tall as their rows up to the dialog's height.
@@ -112,7 +118,7 @@ fn list<S: PickerHost>(s: &S, p: &Pal) -> El {
     let pk = s.pickers();
     let items = s.picker_items();
     let active = s.picker_active();
-    let selected = s.picker_current(Kind::Model);
+    let selected = s.pickers().standard_key(&s.picker_current(Kind::Model));
     let mut list = pop::List::new("picker-options", LIST).stuck_headers(p);
     let ws_header = s.picker_workspace_header();
     let mut group = "";
@@ -139,6 +145,7 @@ fn list<S: PickerHost>(s: &S, p: &Pal) -> El {
             .child(text(opencode_i18n::t!("dialog.model.empty")).font(UI).color(p.muted)), EMPTY_H);
     }
     list.slide(s.knobs(), p, &pk.search.text);
+    list.on_scroll_offset(hover::watch_scroll(s));
     hover::scroll::<S>(list.build("picker-scroll", f32::MAX).shrink().min_h(0.0))
 }
 
@@ -205,7 +212,7 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, lit: bool, selected: bo
         .gap(LIST.gap)
         .center_y()
         .radius(LIST.row_radius)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.choose_picker_tx(&pick, tx))
+        .on_press(move |s: &mut S, tx: &mut Tx| s.choose_picker_tx(&pick, tx))
         .child(row().key("check").size(pop::SLOT, pop::SLOT).center().children(selected.then(|| icon(&ic::CHECK, pop::SLOT).color(p.icon))))
         .child(words)
         .children((!lit).then_some(budget.as_ref()).flatten().map(|(label, reached)|

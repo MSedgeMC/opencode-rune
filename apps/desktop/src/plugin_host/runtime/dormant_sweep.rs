@@ -2,8 +2,8 @@
 //!
 //! Runs both from `App::on_rest` ([`sleep_unused`], sleeping all non-busy bundled plugins on Home)
 //! and once per [`ACTIVE_SWEEP_SECS`] inside `lifecycle::poll` ([`poll_active_sleep`], putting at
-//! most one unused, non-busy, cold bundled plugin VM to sleep after [`COLD_AFTER_SECS`], with zero
-//! idle wake timers so `App::on_rest` remains undisturbed).
+//! most [`MAX_SLEEP_PER_SWEEP`] unused, non-busy, cold bundled plugin VM to sleep after
+//! [`COLD_AFTER_SECS`], with zero idle wake timers so `App::on_rest` remains undisturbed).
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -11,16 +11,17 @@ use std::collections::BTreeMap;
 use opencode_plugin_runtime::dormant::{Entry, Record};
 use rune::Tx;
 
-use super::dormant::{code_block_languages, doze, is_new_tab_slot, launcher_needs, needs_file_viewer, shows_launchers};
-use super::first_screen::{CODE_BLOCK_SCAN_BUDGET_BYTES, messages_have_code_block};
-use super::plugin::Contribs;
+use super::dormant::{code_block_languages, doze, is_new_tab_slot, launcher_needs, shows_launchers};
+use super::first_screen::{CODE_BLOCK_SCAN_BUDGET_BYTES, messages_have_code_block, needs_file_viewer};
 use crate::App;
 use crate::plugin_host::{Life, LifeEvent, Overlay, Tier, drive};
 
 /// Active-window dormancy check cadence (seconds). Piggybacks on existing polls with zero idle wakes.
-const ACTIVE_SWEEP_SECS: f64 = 60.0;
+const ACTIVE_SWEEP_SECS: f64 = 20.0;
 /// Grace window (seconds) a running bundled plugin stays completely unused before sleeping.
-const COLD_AFTER_SECS: f64 = 120.0;
+const COLD_AFTER_SECS: f64 = 45.0;
+/// Maximum cold idle window-half VMs put to sleep per active sweep (keeps teardown jitter bounded).
+const MAX_SLEEP_PER_SWEEP: usize = 1;
 /// Re-waking within this window after active sleep doubles that plugin's cooldown to prevent ping-pong.
 const PING_PONG_SECS: f64 = 15.0;
 /// Upper bound (seconds) on active-sleep backoff cooldown.
@@ -131,6 +132,10 @@ pub(super) struct ActiveSleep {
     warmth: RefCell<BTreeMap<String, Warmth>>,
     /// Per-plugin cached `(session_id, own_transcript_version, has_matching_code_block)`.
     code_block_cache: RefCell<BTreeMap<String, (String, u64, bool)>>,
+    /// Confirmed no-goal `(server_id, session_id)` state machine for dormant `goal`.
+    pub(super) goal_empty: RefCell<super::event_wakes::GoalDormancy>,
+    /// `(server_id, composer_directory)` scope for each plugin's retained model badges / Go usage.
+    pub(super) badge_scopes: RefCell<BTreeMap<String, (String, String)>>,
 }
 
 impl ActiveSleep {
@@ -155,12 +160,90 @@ impl ActiveSleep {
     pub(super) fn forget(&self, id: &str) {
         self.warmth.borrow_mut().remove(id);
         self.code_block_cache.borrow_mut().remove(id);
+        self.badge_scopes.borrow_mut().remove(id);
+        if id == "goal" {
+            let _ = self.goal_empty.borrow_mut().step(super::event_wakes::GoalEvent::Clear);
+        }
+    }
+
+    pub(crate) fn clear_badge_scope(&self, id: &str) {
+        self.badge_scopes.borrow_mut().remove(id);
     }
 
     fn reset_sweep(&self) {
         let mut phase = self.sweep.get();
         let _ = step_sweep(&mut phase, SweepEvent::Reset);
         self.sweep.set(phase);
+    }
+
+    pub(super) fn estimated_bytes(&self) -> usize {
+        let mut total = 0usize;
+        if let Ok(w) = self.warmth.try_borrow() {
+            total = total.saturating_add(w.len().saturating_mul(std::mem::size_of::<(String, Warmth)>()));
+            for id in w.keys() {
+                total = total.saturating_add(id.capacity());
+            }
+        }
+        if let Ok(cb) = self.code_block_cache.try_borrow() {
+            total = total.saturating_add(
+                cb.len().saturating_mul(std::mem::size_of::<(String, (String, u64, bool))>()),
+            );
+            for (id, (sid, _, _)) in cb.iter() {
+                total = total.saturating_add(id.capacity()).saturating_add(sid.capacity());
+            }
+        }
+        if let Ok(ge) = self.goal_empty.try_borrow() {
+            total = total.saturating_add(ge.estimated_bytes());
+        }
+        if let Ok(bs) = self.badge_scopes.try_borrow() {
+            total = total.saturating_add(super::event_wakes::badge_scopes_bytes(&bs));
+        }
+        total
+    }
+}
+
+impl super::dormant::Dormant {
+    /// Approximate heap bytes retained by dormant contribution records, sleeping plugin buffers,
+    /// catch-up event queues, warmth tables, and precompile metadata.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        use opencode_plugin_runtime::dormant::{Asleep, Wait, json_value_bytes};
+
+        let mut total = self
+            .records
+            .estimated_bytes()
+            .saturating_add(self.active.estimated_bytes())
+            .saturating_add(self.precompile.estimated_bytes())
+            .saturating_add(self.asleep.len().saturating_mul(std::mem::size_of::<(String, Asleep)>()))
+            .saturating_add(
+                self.catch_up
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(String, Vec<(String, String, serde_json::Value)>)>()),
+            )
+            .saturating_add(self.watchdog_retries.len().saturating_mul(std::mem::size_of::<(String, u8)>()));
+        for (id, asleep) in &self.asleep {
+            total = total.saturating_add(id.capacity()).saturating_add(asleep.estimated_bytes());
+        }
+        for (id, evs) in &self.catch_up {
+            total = total
+                .saturating_add(id.capacity())
+                .saturating_add(evs.capacity().saturating_mul(std::mem::size_of::<(String, String, serde_json::Value)>()));
+            for (srv, ty, data) in evs {
+                total = total
+                    .saturating_add(srv.capacity())
+                    .saturating_add(ty.capacity())
+                    .saturating_add(json_value_bytes(data));
+            }
+        }
+        if let Ok(asked) = self.asked.try_borrow() {
+            total = total.saturating_add(asked.capacity().saturating_mul(std::mem::size_of::<(String, Wait)>()));
+            for (id, _) in asked.iter() {
+                total = total.saturating_add(id.capacity());
+            }
+        }
+        for id in self.watchdog_retries.keys() {
+            total = total.saturating_add(id.capacity());
+        }
+        total
     }
 }
 
@@ -172,8 +255,13 @@ pub fn note_in_use(app: &App, id: &str) {
 }
 
 fn sleep_one(app: &mut App, i: usize, id: &str, record: Record, now: f64, reason: &str) {
+    // Only tear down the process-wide `app_half` when no other live window exists and nothing in
+    // `app_half` is busy; this window's private `window_half` VM can always sleep independently.
+    let stop_app = !app_half_busy(app, id);
     drive(app, i, LifeEvent::Sleep);
-    super::app_half::stop(id);
+    if stop_app {
+        super::app_half::stop(id);
+    }
     doze(app, i, record, false);
     rune::Tracked::untracked(&app.plugins).dormant.active.note_slept(id, now);
     eprintln!("plugins: {id} sleeps again ({reason})");
@@ -186,7 +274,6 @@ fn sleep_one(app: &mut App, i: usize, id: &str, record: Record, now: f64, reason
 pub(super) fn sleep_recorded(app: &mut App, id: &str) -> bool {
     if crate::flag("--plugins-eager")
         || crate::headless()
-        || app.any_other_live_window()
         || app.settings_open()
         || super::boot::background(id)
         || !rune::Tracked::untracked(&app.plugins).events.borrow().is_empty()
@@ -207,30 +294,33 @@ pub(super) fn sleep_recorded(app: &mut App, id: &str) -> bool {
     if busy(app, i, id) || shown_in_window(app, i, id, &record) {
         return false;
     }
+    let stop_app = !app_half_busy(app, id);
     drive(app, i, LifeEvent::Sleep);
-    super::app_half::stop(id);
+    if stop_app {
+        super::app_half::stop(id);
+    }
     doze(app, i, record, false);
     rune::Tracked::untracked(&app.plugins).dormant.active.forget(id);
     eprintln!("plugins: {id} sleeps again (recorded at boot)");
     true
 }
 
-/// A window at rest showing no session (`App::rest`): sleeps every non-busy, non-background
-/// bundled plugin using its recorded contributions so commands, keys, and menus stay listed.
-/// Skips whenever any other live window exists (main, popped-out Settings, or torn) because all
-/// windows share `app_half`.
+/// A window at rest showing no session (`App::rest`): sleeps every non-busy bundled plugin's
+/// private window half using its recorded contributions so commands, keys, and menus stay listed.
+/// Process-wide `app_half` VMs stay alive while another live window exists or while they hold
+/// active work (`app_half_busy`, including `pairing` holding `Power.KeepAwake`).
 pub fn sleep_unused(app: &mut App) {
     rune::Tracked::untracked(&app.plugins).dormant.active.reset_sweep();
-    if app.any_other_live_window() || app.settings_open() {
+    if app.settings_open() {
         return;
     }
     let now = *app.clock;
     let running: Vec<(usize, String)> = app.plugins.list.iter().enumerate()
-        .filter(|(_, p)| p.tier == Tier::Bundled && matches!(p.life, Life::Running(_)) && !super::boot::background(&p.manifest.id))
+        .filter(|(_, p)| p.tier == Tier::Bundled && matches!(p.life, Life::Running(_)))
         .map(|(i, p)| (i, p.manifest.id.clone()))
         .collect();
     for (i, id) in running {
-        if busy(app, i, &id) {
+        if busy(app, i, &id) || has_visible_titlebar_item(app, i, &id) {
             continue;
         }
         let p = &app.plugins.list[i];
@@ -238,11 +328,12 @@ pub fn sleep_unused(app: &mut App) {
         let Some(record) = app.plugins.dormant.record(&id, &hash) else { continue };
         sleep_one(app, i, &id, record, now, "nothing shows it");
     }
+    reclaim_orphaned_app_halves(app);
 }
 
 /// Runs at the end of `lifecycle::poll` (after server event delivery and `requests::carry_out`):
-/// at most once per [`ACTIVE_SWEEP_SECS`] with zero idle wakes, puts at most one unused, non-busy,
-/// cold (`>= COLD_AFTER_SECS`) bundled plugin VM back to sleep.
+/// at most once per [`ACTIVE_SWEEP_SECS`] with zero idle wakes, puts at most [`MAX_SLEEP_PER_SWEEP`]
+/// unused, non-busy, cold (`>= COLD_AFTER_SECS`) bundled plugin window half VM back to sleep.
 pub(crate) fn poll_active_sleep(app: &mut App, tx: &Tx) -> bool {
     if tx.input_waiting() || crate::launch::trace::held().is_some() {
         return false;
@@ -254,7 +345,6 @@ pub(crate) fn poll_active_sleep(app: &mut App, tx: &Tx) -> bool {
     plugins.dormant.active.sweep.set(phase);
     if !matches!(effect, SweepEffect::Check)
         || crate::headless()
-        || app.any_other_live_window()
         || app.settings_open()
         || !plugins.boot.later().is_empty()
         || !plugins.events.borrow().is_empty()
@@ -264,9 +354,9 @@ pub(crate) fn poll_active_sleep(app: &mut App, tx: &Tx) -> bool {
     plugins.dormant.active.code_block_cache.borrow_mut().retain(|id, _| plugins.list.iter().any(|p| p.manifest.id == *id));
     let mut warmth = plugins.dormant.active.warmth.borrow_mut();
     warmth.retain(|id, _| plugins.list.iter().any(|p| p.manifest.id == *id));
-    let mut coldest: Option<(usize, String, f64)> = None;
+    let mut eligible: Vec<(usize, String, f64)> = Vec::new();
     for (i, p) in plugins.list.iter().enumerate() {
-        if p.tier != Tier::Bundled || !matches!(p.life, Life::Running(_)) || super::boot::background(&p.manifest.id) {
+        if p.tier != Tier::Bundled || !matches!(p.life, Life::Running(_)) {
             continue;
         }
         let id = p.manifest.id.as_str();
@@ -279,18 +369,29 @@ pub(crate) fn poll_active_sleep(app: &mut App, tx: &Tx) -> bool {
         };
         let (next, eff) = step_warmth(warmth.get(id).copied(), ev);
         warmth.insert(id.to_owned(), next);
-        if let WarmthEffect::Eligible(since) = eff
-            && coldest.as_ref().is_none_or(|(_, _, best)| since < *best)
-        {
-            coldest = Some((i, id.to_owned(), since));
-        }
+        if let WarmthEffect::Eligible(since) = eff { eligible.push((i, id.to_owned(), since)); }
     }
     drop(warmth);
-    let Some((i, id, _)) = coldest else { return false };
-    let p = &app.plugins.list[i];
-    let Some(hash) = super::sources::files_hash(&id, &p.origin, p.tier) else { return false };
-    let Some(record) = app.plugins.dormant.record(&id, &hash) else { return false };
-    sleep_one(app, i, &id, record, now, "cold while active");
+    eligible.sort_by(|a, b| a.2.total_cmp(&b.2));
+    eligible.truncate(MAX_SLEEP_PER_SWEEP);
+    let mut slept = false;
+    for (i, id, _) in eligible {
+        let Some(p) = app.plugins.list.get(i).filter(|p| p.manifest.id == id && matches!(p.life, Life::Running(_))) else { continue };
+        if let Some(hash) = super::sources::files_hash(&id, &p.origin, p.tier)
+            && let Some(record) = app.plugins.dormant.record(&id, &hash)
+        {
+            if id == "goal" {
+                super::event_wakes::note_goal_slept(app);
+            }
+            sleep_one(app, i, &id, record, now, "cold while active");
+            slept = true;
+        }
+    }
+    let _ = super::precompile::evict_loaded(app);
+    let reclaimed = reclaim_orphaned_app_halves(app);
+    if !slept && !reclaimed {
+        return false;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     crate::purge_free_pages_soft();
     true
@@ -298,10 +399,6 @@ pub(crate) fn poll_active_sleep(app: &mut App, tx: &Tx) -> bool {
 
 fn slot_at(e: &Entry) -> Option<&str> {
     e.spec.get("at").and_then(serde_json::Value::as_str)
-}
-
-fn has_non_empty(record: &Record, kind: &str) -> bool {
-    record.window.get(kind).is_some_and(|es| !es.is_empty())
 }
 
 fn has_mobile_panel(record: &Record) -> bool {
@@ -338,22 +435,16 @@ fn session_has_code_block(app: &App, id: &str, session: &str, record: &Record) -
     found
 }
 
-/// Whether plugin `id` must stay awake for Console model-budget badges or OpenCode Go usage.
-/// Keeps `usage` awake whenever `model_badges` carries any Console budget with a remaining amount
-/// so live `session.execution.succeeded` updates preserve low-credit warnings (`opencode#66845`),
-/// while Go-only `go_usage` sleeps once the model picker closes (`pickers/workspace.rs`, woken via
-/// `Composer.PickerChanged` on reopen).
+/// Whether plugin `id` must stay awake for model-picker badges or OpenCode Go usage.
+/// Workspace-scoped `model_badges` and `go_usage` survive `LifeEvent::Sleep`, so `usage` sleeps
+/// once the Model Picker closes and wakes on `Composer.PickerChanged` or
+/// `session.execution.succeeded` (where startup `ensureLimitsForActiveModel()` refreshes Console
+/// models and catch-up `session.execution.succeeded` refreshes Go-only models).
 fn usage_badge_visible(app: &App, id: &str) -> bool {
     let plugins = rune::Tracked::untracked(&app.plugins);
-    let badges = plugins.model_badges.get(id).map(|(_, m)| m).filter(|m| !m.is_empty());
-    let has_go = plugins.go_usage.contains_key(id);
-    if badges.is_none() && !has_go {
-        return false;
-    }
-    if app.composer_ext.pickers.open() == Some(crate::pickers::Kind::Model) {
-        return true;
-    }
-    badges.is_some_and(|m| m.values().any(|(_, _, left)| left.is_some()))
+    let has_any = plugins.model_badges.get(id).is_some_and(|(_, m)| !m.is_empty())
+        || plugins.go_usage.contains_key(id);
+    has_any && app.composer_ext.pickers.open() == Some(crate::pickers::Kind::Model)
 }
 
 fn has_native_browser_tabs(app: &App, id: &str) -> bool {
@@ -369,9 +460,36 @@ fn has_native_browser_tabs(app: &App, id: &str) -> bool {
     }
 }
 
+/// Whether plugin `i` currently renders a visible titlebar item.
+/// Only `updater` has a hide-aware wake gate in `slots::titlebar_pills`, so hidden (`null`)
+/// `updater` items do not pin its window VM awake while any other titlebar-item plugin stays
+/// conservatively pinned to avoid sleep/wake ping-pong with `dormant::want`.
+fn has_visible_titlebar_item(app: &App, i: usize, id: &str) -> bool {
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    let p = &plugins.list[i];
+    let c = p.half.contribs.borrow();
+    if c.titlebar_items.is_empty() {
+        return false;
+    }
+    if id != "updater" {
+        return true;
+    }
+    if crate::updater::pending_version_untracked(app).is_some() {
+        return true;
+    }
+    let vm = p.half.adopted_vm.get();
+    let answers = plugins.titlebar_answers.borrow();
+    c.titlebar_items.iter().any(|item| {
+        answers
+            .iter()
+            .find(|(k, e)| *k == item.key && e.vm == vm)
+            .is_some_and(|(_, e)| e.value.is_some())
+    })
+}
+
 /// Whether plugin `id` is shown on or backing the active route right now.
 fn shown_in_window(app: &App, i: usize, id: &str, record: &Record) -> bool {
-    if !rune::Tracked::untracked(&app.plugins).list[i].half.contribs.borrow().titlebar_items.is_empty() {
+    if has_visible_titlebar_item(app, i, id) {
         return true;
     }
     if id == "debug"
@@ -390,7 +508,7 @@ fn shown_in_window(app: &App, i: usize, id: &str, record: &Record) -> bool {
         return true;
     }
     let slots = record.window.get("slots").map(Vec::as_slice).unwrap_or(&[]);
-    let own_slot = id != "perf" && id != "debug";
+    let own_slot = id != "debug";
     if own_slot
         && slots.iter().any(|e| {
             matches!(
@@ -409,7 +527,7 @@ fn shown_in_window(app: &App, i: usize, id: &str, record: &Record) -> bool {
             // (`bridge/contrib.rs`) and wake their owner on click, so only matching `code_blocks`
             // need a live VM while idle.
             if (own_slot && slots.iter().any(|e| !is_new_tab_slot(e)))
-                || has_non_empty(record, "composer_pills")
+                || super::event_wakes::has_visible_composer_pill(app, i, id, session, record)
                 || session_has_code_block(app, id, session, record)
                 || (shows_launchers(app, session) && launcher_needs(record))
             {
@@ -459,7 +577,145 @@ fn shown_in_window(app: &App, i: usize, id: &str, record: &Record) -> bool {
     }
 }
 
-/// Whether plugin `i` is doing something a stop would end.
+/// Whether server-source plugin `id` has remembered, currently listed, or pending servers.
+pub(super) fn source_active(id: &str) -> bool {
+    crate::plugin_host::server_sources::remembers(id)
+        || crate::plugin_host::server_sources::all().iter().any(|(p, _, _)| p == id)
+        || crate::plugin_host::server_sources::pending_sources().iter().any(|(p, _)| p == id)
+}
+
+/// Whether plugin `id`'s source `source` registers a `cover` handler (live, asleep, or via `record`).
+fn source_has_cover(app: &App, id: &str, source: &str, record: Option<&Record>) -> bool {
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    if let Some(p) = plugins.find(id).map(|i| &plugins.list[i]) && p.running() {
+        return p.half.contribs.borrow().server_sources.iter().any(|c| c.spec.id == source && c.f("cover").is_some());
+    }
+    let key = format!("{id}.{source}");
+    let rec = record.or_else(|| plugins.dormant.asleep.get(id).map(|a| &a.record));
+    rec.and_then(|r| r.window.get("server_sources"))
+        .is_some_and(|es| es.iter().any(|e| e.key == key && e.fns.iter().any(|f| f == "cover")))
+}
+
+/// Whether the active route (`Route::Session` / `Route::Draft`) is currently viewing a non-`Ready`
+/// server owned by plugin `id` whose source registers a `cover` renderer (keeping the cover and
+/// its per-visit `offered` state live without waking or pinning cover-less plugins such as `wsl`).
+pub(super) fn route_on_non_ready_server_cover(app: &App, id: &str, record: Option<&Record>) -> bool {
+    let server_key = match rune::Tracked::untracked(&app.route) {
+        crate::Route::Session { server, .. } => Some(server.as_str()),
+        crate::Route::Draft(tab_id) => rune::Tracked::untracked(&app.tabs)
+            .iter()
+            .find(|t| t.id == *tab_id)
+            .map(|t| t.server.as_str()),
+        crate::Route::Home | crate::Route::Automations => None,
+    };
+    let Some((owner, server_id)) = server_key.and_then(|k| k.split_once(':')) else {
+        return false;
+    };
+    owner == id
+        && crate::plugin_host::server_sources::all().into_iter().any(|(plugin, _, rec)| {
+            plugin == id
+                && rec.id == server_id
+                && rec.state != opencode_plugin_spec::ServerState::Ready
+                && source_has_cover(app, id, &rec.source, record)
+        })
+}
+
+/// Whether any server entry owned by plugin `id` is currently in a transitional `Starting` state.
+fn source_starting(id: &str) -> bool {
+    crate::plugin_host::server_sources::all().into_iter().any(|(plugin, _, rec)| {
+        plugin == id && rec.state == opencode_plugin_spec::ServerState::Starting
+    })
+}
+
+/// Whether plugin `id`'s running `app_half` has unsettled host async Promises in flight
+/// (transient connect/install/retry work, excluding long-lived `Process.Spawn` tunnels/sidecars).
+fn app_async_busy(id: &str) -> bool {
+    super::app_half::each(|a| (&*a.half.id == id).then(|| a.half.has_in_flight_async()))
+        .into_iter()
+        .any(|b| b)
+}
+
+/// Whether plugin `id`'s process-wide `app_half` must stay running even if this window's private
+/// `window_half` sleeps (another live window may share it, or it owns active server sources / I/O).
+fn app_half_busy(app: &App, id: &str) -> bool {
+    if app.any_other_live_window() {
+        return true;
+    }
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    let calls = plugins.mcp_calls.borrow();
+    let app_mcp_busy = !calls.is_empty()
+        && super::app_half::each(|a| {
+            (&*a.half.id == id).then(|| {
+                let c = a.half.contribs.borrow();
+                calls.values().any(|(call, _)| c.mcp_tools.iter().any(|t| t.spec.name == call.name))
+            })
+        })
+        .into_iter()
+        .any(|b| b);
+    drop(calls);
+    let app_has_source = super::app_half::each(|a| {
+        (&*a.half.id == id).then(|| !a.half.contribs.borrow().server_sources.is_empty())
+    })
+    .into_iter()
+    .any(|b| b);
+    // Keep macOS app-half menubar owners (e.g. `updater`'s Check for Updates…) alive so
+    // zero-window app menus stay intact even while the window half sleeps.
+    #[cfg(target_os = "macos")]
+    let app_has_menubar = super::app_half::each(|a| {
+        (&*a.half.id == id).then(|| !a.half.contribs.borrow().menubar_items.is_empty())
+    })
+    .into_iter()
+    .any(|b| b);
+    #[cfg(not(target_os = "macos"))]
+    let app_has_menubar = false;
+    app_mcp_busy || app_has_menubar || (app_has_source && source_active(id)) || app_io_busy(id)
+}
+
+/// Whether plugin `id`'s running `app_half` has active processes, sockets, watchers, held refs,
+/// or unsettled host async Promises in flight.
+fn app_io_busy(id: &str) -> bool {
+    super::app_half::each(|a| {
+        (&*a.half.id == id).then(|| {
+            a.half.procs.is_busy()
+                || a.half.sockets.is_busy()
+                || a.half.watchers.is_busy()
+                || !a.half.held.borrow().is_empty()
+                || a.half.has_in_flight_async()
+        })
+    })
+    .into_iter()
+    .any(|b| b)
+}
+
+/// When no sibling window remains, stops any running bundled `app_half` whose `window_half` is
+/// not active in this window (kept alive earlier for a sibling window) and is no longer busy.
+fn reclaim_orphaned_app_halves(app: &App) -> bool {
+    if app.any_other_live_window() {
+        return false;
+    }
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    let candidates: Vec<String> = super::app_half::each(|a| {
+        if a.half.tier != Tier::Bundled {
+            return None;
+        }
+        let id = &*a.half.id;
+        let active_in_window = plugins.find(id).is_some_and(|i| {
+            matches!(plugins.list[i].life, Life::Loading | Life::Running(_) | Life::Reloading(_))
+        });
+        (!active_in_window).then(|| id.to_owned())
+    });
+    let mut stopped = false;
+    for id in candidates {
+        if !app_half_busy(app, &id) {
+            super::app_half::stop(&id);
+            eprintln!("plugins: {id} app half stops (orphaned)");
+            stopped = true;
+        }
+    }
+    stopped
+}
+
+/// Whether plugin `i`'s private `window_half` VM is doing something a stop would end.
 fn busy(app: &App, i: usize, id: &str) -> bool {
     let plugins = rune::Tracked::untracked(&app.plugins);
     let half = &plugins.list[i].half;
@@ -482,42 +738,45 @@ fn busy(app: &App, i: usize, id: &str) -> bool {
                 crate::plugin_host::ui::inspector::InspectorState::Open(sess) if sess.plugin_id == id
             )
         });
-    let app_any = |f: &dyn Fn(&Contribs) -> bool| {
-        super::app_half::each(|a| (&*a.half.id == id).then(|| f(&a.half.contribs.borrow())))
-            .into_iter()
-            .any(|b| b)
-    };
     let calls = plugins.mcp_calls.borrow();
     let mcp_busy = !calls.is_empty() && {
-        let owns = |c: &Contribs| calls.values().any(|(call, _)| c.mcp_tools.iter().any(|t| t.spec.name == call.name));
-        owns(&half.contribs.borrow()) || app_any(&owns)
+        let c = half.contribs.borrow();
+        calls.values().any(|(call, _)| c.mcp_tools.iter().any(|t| t.spec.name == call.name))
     };
     drop(calls);
-    let has_source = !half.contribs.borrow().server_sources.is_empty()
-        || app_any(&|c| !c.server_sources.is_empty());
-    let source_busy = has_source
-        && (crate::plugin_host::server_sources::remembers(id)
-            || crate::plugin_host::server_sources::all().iter().any(|(p, _, _)| p == id)
-            || crate::plugin_host::server_sources::pending_sources().iter().any(|(p, _)| p == id));
-    let app_half_busy = super::app_half::each(|a| {
-        (&*a.half.id == id).then(|| {
-            a.half.procs.is_busy()
-                || a.half.sockets.is_busy()
-                || a.half.watchers.is_busy()
-                || !a.half.held.borrow().is_empty()
-                || a.half.has_in_flight_async()
-        })
-    })
-    .into_iter()
-    .any(|b| b);
+    // `server_sources::call` and `surfaces::server_cover` wake dormant window halves on demand, so
+    // a dual-half server-source plugin's window half stays awake only while Settings › Servers is
+    // open, the active route views a non-`Ready` server with a `cover` renderer, `app_half` has
+    // transient async work (not long-lived `Process.Spawn` tunnels/sidecars), or any entry is
+    // `Starting`. Window-only server-source plugins stay pinned whenever `source_active(id)`.
+    let has_server_source = !half.contribs.borrow().server_sources.is_empty();
+    let source_busy = has_server_source
+        && if plugins.list[i].manifest.app.is_some() {
+            (app.settings_open() && source_active(id))
+                || route_on_non_ready_server_cover(app, id, None)
+                || app_async_busy(id)
+                || source_starting(id)
+        } else {
+            source_active(id)
+        };
+    // `opencode_plugin_runtime::contracts::CONTRACTS` is thread-local: if this window's VM is the
+    // active provider of any `Kind::Window` contract (e.g. `review.*`, `browser.chrome`), keep it
+    // awake while another live window exists so sleeping it cannot withdraw a sibling window's
+    // contract. Non-provider VMs sleep freely because `lifecycle::stop` withdraws only `vm`.
+    let shared_window_contract_busy = app.any_other_live_window()
+        && half.adopted_vm.get().is_some_and(|vm| {
+            crate::plugin_host::services::store::owns_contract_from_vm(
+                id,
+                crate::plugin_host::plugin::Kind::Window,
+                vm,
+            )
+        });
     half.procs.is_busy()
         || half.sockets.is_busy()
         || half.watchers.is_busy()
         || !half.held.borrow().is_empty()
         || half.has_in_flight_async()
-        || app_half_busy
         || plugins.shared.audio.borrow().is_busy_for(id)
-        || (id == "perf" && crate::shell::perf::is_slot_open(app))
         || (id == "debug" && crate::plugin_host::services::diag::memory_log_active())
         || has_native_browser_tabs(app, id)
         || plugins.dialog.as_ref().is_some_and(|d| &*d.plugin == id)
@@ -526,6 +785,7 @@ fn busy(app: &App, i: usize, id: &str) -> bool {
         || inspector_open
         || mcp_busy
         || source_busy
+        || shared_window_contract_busy
         || crate::plugin_host::native::embeds::has_any(app, id)
         || crate::plugin_host::ui::prompt_dialog::is_open(app)
         || plugins.pending_requests.borrow().iter().any(|(p, _)| &**p == id)

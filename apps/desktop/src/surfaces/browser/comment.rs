@@ -387,7 +387,7 @@ fn step_field(app: &mut App, event: FieldEvent, tx: &mut Tx) -> bool {
 
 fn submit_overlay(app: &mut App, send: bool, tx: &mut Tx) {
     let prev = std::mem::take(&mut app.workspace_panes.browser.overlay.state);
-    let note = match prev {
+    let (note, from) = match prev {
         Overlay::Idle => return,
         Overlay::Commenting { tab_id, url, element, draft, .. } => {
             let live = app
@@ -396,15 +396,16 @@ fn submit_overlay(app: &mut App, send: bool, tx: &mut Tx) {
                 .host
                 .tab(tab_id)
                 .is_some_and(|t| t.url == url);
-            super::comment_describe::element_note(tab_id, &url, &element, live, draft.text.trim())
+            let src = if draft.text.trim().is_empty() { "browser-comment-editor" } else { "browser-comment-field" };
+            (super::comment_describe::element_note(tab_id, &url, &element, live, draft.text.trim()), src)
         }
         Overlay::Noting { tab_id, url, title, draft, .. } => {
-            super::comment_describe::page_note(tab_id, &url, &title, draft.text.trim())
+            (super::comment_describe::page_note(tab_id, &url, &title, draft.text.trim()), "browser-note-field")
         }
     };
     let key = app.quotes_mut().push(note);
     if send {
-        if app.send_comment(key, false, tx).is_some() {
+        if app.send_comment(key, false, Some(from), tx).is_some() {
             app.quotes_mut().remove(key);
         }
     } else if !session_view::style::touch_controls() {
@@ -608,7 +609,7 @@ pub fn view(s: &App, p: &Pal, tab_id: u64) -> Option<El> {
             if disabled {
                 action = action.opacity(0.5).focusable(false);
             } else {
-                action = action.on_press_tx(|app: &mut App, tx: &mut Tx| on_action_press(app, None, tx));
+                action = action.on_press(|app: &mut App, tx: &mut Tx| on_action_press(app, None, tx));
             }
 
             let input_row = row().w_full().gap(12.0).items_end().min_h(20.0).child(field_col).child(action);
@@ -706,7 +707,7 @@ pub fn view(s: &App, p: &Pal, tab_id: u64) -> Option<El> {
             let mentions = mention_rows::<App>(p, &field.mention, act);
             let field_col = col().w_full().gap(8.0).child(input).children(mentions);
 
-            let k = kit(p);
+            let k = &kit(p);
             let empty = draft.text.trim().is_empty();
             let alternate = field.alternate;
             let can_send = s.can_send_comment();
@@ -725,7 +726,7 @@ pub fn view(s: &App, p: &Pal, tab_id: u64) -> Option<El> {
             let submit_btn = crate::widgets::button(submit_label, rune_kit::ButtonVariant::Contrast)
                 .size(rune_kit::ButtonSize::Small)
                 .disabled(submit_disabled)
-                .on_press_tx(|app: &mut App, tx: &mut Tx| on_action_press(app, None, tx))
+                .on_press(|app: &mut App, tx: &mut Tx| on_action_press(app, None, tx))
                 .build(k)
                 .key("browser-note-submit")
                 .help(primary_label)

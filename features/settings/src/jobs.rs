@@ -4,7 +4,7 @@
 use opencode_i18n::t;
 use opencode_kit::client::{PluginEndpoint, Server};
 use opencode_kit::integration::location_query;
-use opencode_kit::model::{ConsoleMcp, PluginInfo, Project, SkillInfo, console_mcps, parse_project, plugin_labels};
+use opencode_kit::model::{ConsoleMcp, EnvSecretScope, EnvSecretSummary, PluginInfo, Project, SkillInfo, console_mcps, parse_project, plugin_labels};
 use opencode_kit::servers::ServerKey;
 use opencode_kit::wire_error::{WireError, WireKind};
 use opencode_search::query::percent_encode;
@@ -16,7 +16,8 @@ use crate::pages::extensions;
 use crate::pages::plugin_update;
 use crate::pages::project::Field as ProjectField;
 use crate::pages::project_extensions::{Lsp, SkillPairs, configured_lsps_entries};
-use crate::pages::models_title::extract_global_title_model;
+use crate::pages::roles::{Snapshot as AgentModelsSnapshot, extract_global_agent_models};
+use crate::pages::secrets;
 use crate::pages::servers::global_shell;
 use crate::pages::worktrees::{self, Inspection, Skip, Target};
 
@@ -100,13 +101,32 @@ pub enum SettingsRequest {
         key: ServerKey,
         active_dir: Option<String>,
     },
-    LoadTitleModel {
+    LoadAgentModels {
         key: ServerKey,
     },
-    SetTitleModel {
+    SetAgentModel {
         key: ServerKey,
+        agent_id: String,
         value: String,
         previous: String,
+    },
+    LoadSecrets {
+        server: ServerKey,
+    },
+    SaveSecret {
+        server: ServerKey,
+        rotate: bool,
+        name: String,
+        value: String,
+        scope: EnvSecretScope,
+        project_id: Option<String>,
+    },
+    RemoveSecret {
+        server: ServerKey,
+        key: String,
+        name: String,
+        scope: EnvSecretScope,
+        project_id: Option<String>,
     },
     InspectWorktree {
         attempt: u64,
@@ -213,14 +233,31 @@ pub enum SettingsReply {
         key: ServerKey,
         go: Option<opencode_ui::go_meter::GoUsage>,
     },
-    TitleModelLoaded {
+    AgentModelsLoaded {
         key: ServerKey,
-        current: Option<String>,
+        snapshot: Option<AgentModelsSnapshot>,
     },
-    TitleModelSaved {
+    AgentModelSaved {
         key: ServerKey,
+        agent_id: String,
         previous: String,
         failed: Option<WireError>,
+    },
+    SecretsLoaded {
+        server: ServerKey,
+        result: Result<Vec<EnvSecretSummary>, String>,
+    },
+    SecretSaved {
+        server: ServerKey,
+        rotate: bool,
+        name: String,
+        result: Result<(), String>,
+    },
+    SecretRemoved {
+        server: ServerKey,
+        key: String,
+        name: String,
+        result: Result<(), String>,
     },
     WorktreeInspected {
         attempt: u64,
@@ -248,6 +285,16 @@ fn load_plugins(srv: &Server, dir: Option<&str>) -> Result<Vec<PluginInfo>, ()> 
     }
 }
 
+fn load_skills(srv: &Server, dir: Option<&str>) -> Option<Vec<SkillInfo>> {
+    srv.list_skills(dir).ok().map(|ep| ep.into_option().unwrap_or_default())
+}
+
+fn patch_project(srv: &Server, id: &str, body: Value) -> Result<Option<Project>, WireError> {
+    let path = format!("/api/project/{}", percent_encode(id));
+    srv.write("PATCH", &path, Some(body))
+        .map(|v| parse_project(v.get("data").unwrap_or(&v)))
+}
+
 fn load_console_sources(srv: &Server, active_dir: Option<&str>) -> Result<Vec<ConsoleMcp>, ()> {
     let entries = match srv.config_entries(None) {
         Ok(PluginEndpoint::Supported(entries)) => entries,
@@ -271,17 +318,15 @@ pub fn execute_request(srv: &Server, request: SettingsRequest) -> SettingsReply 
         SettingsRequest::LoadExtensions { server, active_dir } => {
             let plugins = load_plugins(srv, None);
             // 503 until the server's plugins load; a list that still fails keeps the last one.
-            let skills = srv.list_skills(None).ok().map(|ep| ep.into_option().unwrap_or_default());
+            let skills = load_skills(srv, None);
             let sources = load_console_sources(srv, active_dir.as_deref());
             SettingsReply::ExtensionsLoaded { server, plugins, skills, sources }
         }
         SettingsRequest::ReloadPlugins { server } => {
-            let plugins = load_plugins(srv, None);
-            SettingsReply::PluginsReloaded { server, plugins }
+            SettingsReply::PluginsReloaded { server, plugins: load_plugins(srv, None) }
         }
         SettingsRequest::ReloadSkills { server } => {
-            let skills = srv.list_skills(None).ok().map(|ep| ep.into_option().unwrap_or_default());
-            SettingsReply::SkillsReloaded { server, skills }
+            SettingsReply::SkillsReloaded { server, skills: load_skills(srv, None) }
         }
         SettingsRequest::ReloadConsoleSources { server, active_dir } => {
             let sources = load_console_sources(srv, active_dir.as_deref());
@@ -308,9 +353,7 @@ pub fn execute_request(srv: &Server, request: SettingsRequest) -> SettingsReply 
                 (Ok(global), Ok(project)) => Ok((plugin_labels(&global), plugin_labels(&project))),
                 _ => Err(()),
             };
-            let global_skills = srv.list_skills(None).ok().map(|ep| ep.into_option().unwrap_or_default());
-            let project_skills = srv.list_skills(Some(&dir)).ok().map(|ep| ep.into_option().unwrap_or_default());
-            let skills = global_skills.zip(project_skills);
+            let skills = load_skills(srv, None).zip(load_skills(srv, Some(&dir)));
             let global_cfg = srv.config_entries(None);
             let project_cfg = srv.config_entries(Some(&dir));
             let lsps = match &project_cfg {
@@ -337,19 +380,10 @@ pub fn execute_request(srv: &Server, request: SettingsRequest) -> SettingsReply 
             SettingsReply::ProjectLocationChecked { dir, missing }
         }
         SettingsRequest::PatchProject { id, field, body } => {
-            let path = format!("/api/project/{}", percent_encode(&id));
-            let updated = srv
-                .write("PATCH", &path, Some(body))
-                .ok()
-                .and_then(|v| parse_project(v.get("data").unwrap_or(&v)));
-            SettingsReply::ProjectPatched { field, updated }
+            SettingsReply::ProjectPatched { field, updated: patch_project(srv, &id, body).ok().flatten() }
         }
         SettingsRequest::RenameProject { id, name } => {
-            let path = format!("/api/project/{}", percent_encode(&id));
-            let result = srv
-                .write("PATCH", &path, Some(json!({ "name": name })))
-                .map(|v| parse_project(v.get("data").unwrap_or(&v)));
-            SettingsReply::ProjectRenamed { result }
+            SettingsReply::ProjectRenamed { result: patch_project(srv, &id, json!({ "name": name })) }
         }
         SettingsRequest::DisconnectProvider { id, name } => {
             let result = srv.integration(&id, None).and_then(|i| {
@@ -412,16 +446,34 @@ pub fn execute_request(srv: &Server, request: SettingsRequest) -> SettingsReply 
             let go = srv.get(&path).ok().as_ref().and_then(opencode_ui::go_meter::parse_go_usage);
             SettingsReply::GoUsageLoaded { key, go }
         }
-        SettingsRequest::LoadTitleModel { key } => {
+        SettingsRequest::LoadAgentModels { key } => {
             let config = srv.get("/api/config").ok();
-            let current = config.as_ref().and_then(Value::as_array).map(|entries| extract_global_title_model(entries));
-            SettingsReply::TitleModelLoaded { key, current }
+            let snapshot = config
+                .as_ref()
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .map(extract_global_agent_models);
+            SettingsReply::AgentModelsLoaded { key, snapshot }
         }
-        SettingsRequest::SetTitleModel { key, value, previous } => {
+        SettingsRequest::SetAgentModel { key, agent_id, value, previous } => {
             let model = if value.is_empty() { Value::Null } else { Value::String(value) };
-            let body = json!({ "agents": { "title": { "model": model } } });
+            let mut agents = serde_json::Map::new();
+            agents.insert(agent_id.clone(), json!({ "model": model }));
+            let body = json!({ "agents": Value::Object(agents) });
             let failed = srv.write("PATCH", "/api/experimental/config", Some(body)).err();
-            SettingsReply::TitleModelSaved { key, previous, failed }
+            SettingsReply::AgentModelSaved { key, agent_id, previous, failed }
+        }
+        SettingsRequest::LoadSecrets { server } => {
+            let result = srv.list_secrets(None, None).map_err(|e| format_wire_error(&e));
+            SettingsReply::SecretsLoaded { server, result }
+        }
+        SettingsRequest::SaveSecret { server, rotate, name, value, scope, project_id } => {
+            let result = srv.set_secret(&name, &value, scope, project_id.as_deref()).map(|_| ()).map_err(|e| format_wire_error(&e));
+            SettingsReply::SecretSaved { server, rotate, name, result }
+        }
+        SettingsRequest::RemoveSecret { server, key, name, scope, project_id } => {
+            let result = srv.remove_secret(&name, scope, project_id.as_deref()).map_err(|e| format_wire_error(&e));
+            SettingsReply::SecretRemoved { server, key, name, result }
         }
         SettingsRequest::InspectWorktree { attempt, directory, project_worktree, active, linked } => {
             let inspection = worktrees::inspect_on_server(srv, &directory, &project_worktree, active.as_deref(), linked);
@@ -450,57 +502,50 @@ pub fn execute_request(srv: &Server, request: SettingsRequest) -> SettingsReply 
     }
 }
 
+fn check_extensions_server(host: &dyn SettingsHost, server: &ServerKey, tx: &mut Tx) -> bool {
+    tx.instant();
+    host.settings_pages().extensions.server == *server
+}
+
+fn apply_plugins_list(host: &mut dyn SettingsHost, plugins: Result<Vec<PluginInfo>, ()>, tx: &mut Tx) {
+    let flags = plugins.as_ref().ok().map(|list| plugin_update::package_flags(list));
+    host.settings_pages_mut().extensions.plugins = Some(plugins);
+    if let Some(outdated) = flags {
+        extensions::dispatch_update(host, plugin_update::Event::ListLoaded { outdated }, tx);
+    }
+}
+
 /// Applies a completed [`SettingsReply`] back onto `host` on the UI thread.
 pub fn apply_reply(host: &mut dyn SettingsHost, reply: SettingsReply, tx: &mut Tx) {
     match reply {
         SettingsReply::ExtensionsLoaded { server, plugins, skills, sources } => {
-            tx.instant();
-            if host.settings_pages().extensions.server != server {
+            if !check_extensions_server(host, &server, tx) {
                 return;
             }
-            let flags = plugins.as_ref().ok().map(|list| plugin_update::package_flags(list));
-            {
-                let ext = &mut host.settings_pages_mut().extensions;
-                ext.plugins = Some(plugins);
-                if skills.is_some() {
-                    ext.skills = skills;
-                }
-                ext.sources.apply(sources);
+            let ext = &mut host.settings_pages_mut().extensions;
+            if skills.is_some() {
+                ext.skills = skills;
             }
-            if let Some(outdated) = flags {
-                extensions::dispatch_update(host, plugin_update::Event::ListLoaded { outdated }, tx);
-            }
+            ext.sources.apply(sources);
+            apply_plugins_list(host, plugins, tx);
         }
         SettingsReply::PluginsReloaded { server, plugins } => {
-            tx.instant();
-            if host.settings_pages().extensions.server != server {
-                return;
-            }
-            let flags = plugins.as_ref().ok().map(|list| plugin_update::package_flags(list));
-            host.settings_pages_mut().extensions.plugins = Some(plugins);
-            if let Some(outdated) = flags {
-                extensions::dispatch_update(host, plugin_update::Event::ListLoaded { outdated }, tx);
+            if check_extensions_server(host, &server, tx) {
+                apply_plugins_list(host, plugins, tx);
             }
         }
         SettingsReply::SkillsReloaded { server, skills } => {
-            tx.instant();
-            if host.settings_pages().extensions.server != server {
-                return;
-            }
-            if skills.is_some() {
+            if check_extensions_server(host, &server, tx) && skills.is_some() {
                 host.settings_pages_mut().extensions.skills = skills;
             }
         }
         SettingsReply::ConsoleSourcesReloaded { server, sources } => {
-            tx.instant();
-            if host.settings_pages().extensions.server != server {
-                return;
+            if check_extensions_server(host, &server, tx) {
+                host.settings_pages_mut().extensions.sources.apply(sources);
             }
-            host.settings_pages_mut().extensions.sources.apply(sources);
         }
         SettingsReply::PluginCheckSettled { server, attempt, result } => {
-            tx.instant();
-            if host.settings_pages().extensions.server != server {
+            if !check_extensions_server(host, &server, tx) {
                 return;
             }
             let event = match result {
@@ -514,8 +559,7 @@ pub fn apply_reply(host: &mut dyn SettingsHost, reply: SettingsReply, tx: &mut T
             extensions::dispatch_update(host, event, tx);
         }
         SettingsReply::PluginUpdateSettled { server, id, result } => {
-            tx.instant();
-            if host.settings_pages().extensions.server != server {
+            if !check_extensions_server(host, &server, tx) {
                 return;
             }
             let event = match result {
@@ -608,19 +652,22 @@ pub fn apply_reply(host: &mut dyn SettingsHost, reply: SettingsReply, tx: &mut T
                 }
             }
         }
-        SettingsReply::TitleModelLoaded { key, current } => {
-            if let Some(current) = current {
+        SettingsReply::AgentModelsLoaded { key, snapshot } => {
+            if let Some(snapshot) = snapshot {
                 tx.instant();
-                host.settings_pages_mut().title_model.values.insert(key, current);
+                host.settings_pages_mut().roles.by_server.insert(key, snapshot);
             }
         }
-        SettingsReply::TitleModelSaved { key, previous, failed } => {
+        SettingsReply::AgentModelSaved { key, agent_id, previous, failed } => {
             if let Some(e) = failed {
                 tx.instant();
-                host.settings_pages_mut().title_model.values.insert(key, previous);
+                host.settings_pages_mut().roles.set_model(key, &agent_id, previous);
                 host.toast_failed_wire(t!("common.requestFailed").into(), &e);
             }
         }
+        SettingsReply::SecretsLoaded { server, result } => secrets::apply_loaded(host, server, result, tx),
+        SettingsReply::SecretSaved { server, rotate, name, result } => secrets::apply_saved(host, server, rotate, name, result, tx),
+        SettingsReply::SecretRemoved { server, key, name, result } => secrets::apply_removed(host, server, key, name, result, tx),
         SettingsReply::WorktreeInspected { attempt, inspection } => {
             tx.instant();
             worktrees::dispatch(

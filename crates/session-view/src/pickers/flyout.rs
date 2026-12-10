@@ -2,7 +2,7 @@
 //! `select-dialog.css:226-245`): Default and each of its efforts, the one it would run with
 //! checked, then Favorite (or Unfavorite) with its shortcut, then what the model is. Resting on
 //! the row opens it ([`super::hover`]); picking an effort picks the model with it. It appears at
-//! once, 160 pt wide, 6 pt past the row's end with its first option level with the row
+//! once, 160 pt wide, 6 pt past the dialog's edge (`LIST.inset + 6 pt` from the row's end) with its first option level with the row
 //! (`placeFlyout`, `select-dialog-machine.ts:348-359`).
 
 use opencode_kit::model::{effort_label, is_default_effort};
@@ -17,8 +17,10 @@ use crate::style::UI;
 
 /// `FLYOUT_WIDTH_PX`.
 const W: f32 = 160.0;
-/// `FLYOUT_GAP_PX`: from the row's end.
-const GAP: f32 = 6.0;
+/// Distance from the row's end to the flyout's near edge: clears the dialog's `LIST.inset`
+/// (6 pt) plus a 6 pt air gap so the two `0.5 pt` outer elevation rings never collide at
+/// `dialog.right` (intentionally fixes official `select-dialog-machine.ts` `FLYOUT_GAP_PX = 6`).
+const GAP: f32 = pop::LIST.inset + 6.0;
 /// The model stats that close it: 11 on 16 (`select-dialog.css:238-244`).
 const STATS: TextStyle = TextStyle::new(11.0, 440.0).lh(16.0);
 
@@ -54,7 +56,7 @@ pub fn active_option_key<S: PickerHost>(s: &S) -> Option<String> {
     let pk = s.pickers();
     let flyout = pk.hover.flyout_model().filter(|_| pk.open() == Some(Kind::Model))?;
     let i = pk.hover.option()?;
-    let model = pk.catalog.models.iter().find(|m| m.key == flyout)?;
+    let model = pk.catalog.models.iter().find(|m| m.key.as_ref() == flyout)?;
     Some(match i {
         0 => "effort-default".to_owned(),
         i => model.variants.get(i - 1).map_or_else(|| "effort-favorite".into(), |v| format!("effort-{v}")),
@@ -68,7 +70,7 @@ pub fn view<S: PickerHost>(s: &S, p: &Pal) -> Option<El> {
     if !s.picker_items().iter().any(|it| it.key == flyout) {
         return None;
     }
-    let model = pk.catalog.models.iter().find(|m| m.key == flyout)?;
+    let model = pk.catalog.models.iter().find(|m| m.key.as_ref() == flyout)?;
     let keyed = active_option_key(s);
     let lit = keyed.as_deref().or_else(|| pk.hover.lit());
     let now = s.model_effort(flyout).unwrap_or_default();
@@ -98,7 +100,7 @@ pub fn view<S: PickerHost>(s: &S, p: &Pal) -> Option<El> {
         s.model_flyout_dismissed(tx);
     }));
     list = list.child(separator(p, "details-separator"));
-    list = list.child(details(p, &model.group, pk.catalog.limits.get(&model.key).copied().unwrap_or(0), &model.inputs, model.tools));
+    list = list.child(details(p, model, pk.catalog.limits.get(&model.key).copied().unwrap_or(0)));
     let menu = super::hover::flyout::<S>(pop::surface::<S>(p, MENU, "effort-flyout", opencode_i18n::t!("ui.promptInput.chooseVariant")).w(W).child(list));
     let mut placed = menu.anchored("effort-anchor", Side::Right, Align::Start, GAP).anchored_round();
     // Match Official `placeFlyout` (`select-dialog-machine.ts:554-572`): keep full 160 pt width
@@ -156,7 +158,7 @@ fn item<S: PickerHost>(
             tx.instant();
             super::hover::option_hovered(s, &option, inside);
         })
-        .on_press_tx(press)
+        .on_press(press)
         .child(text(label.to_owned()).key("label").font(UI).color(p.text).grow(1.0).shrink().min_w(0.0).truncate())
         .child(end);
     if let Some(c) = checked {
@@ -165,9 +167,10 @@ fn item<S: PickerHost>(
     row().key(format!("{id}-inset")).w_full().px(MENU.inset).child(r)
 }
 
-/// `menu-v2-separator`: 1 pt across the whole flyout, 2 pt above and below.
+/// Full-width single-device-pixel hairline with 4 pt breathing room above and below so an
+/// adjacent hovered row's pill never visually doubles against a thick 1 pt bar.
 fn separator(p: &Pal, key: &str) -> El {
-    el().key(key.to_owned()).w_full().h(1.0).my(MENU.inset).fill(p.border_muted)
+    rune::hairline(p.border_muted).key(key.to_owned()).w_full().my(4.0)
 }
 
 /// Favorite's shortcut as Compact Square keycap chips.
@@ -178,15 +181,15 @@ fn keycaps(p: &Pal, lit: bool) -> El {
 
 /// `ModelDetails` compact and standalone (`details.tsx:150-172`): its provider and context
 /// window, then what it reads and whether it calls tools, 12 pt in, 8 above and below.
-fn details(p: &Pal, provider: &str, context: u64, inputs: &[String], tools: bool) -> El {
-    let summary = opencode_i18n::t!("model.details.summary", provider = provider, context = compact(context));
-    let abilities: Vec<&str> = inputs.iter().map(|i| match i.as_str() {
+fn details(p: &Pal, model: &super::Model, context: u64) -> El {
+    let summary = opencode_i18n::t!("model.details.summary", provider = &*model.group, context = compact(context));
+    let abilities: Vec<&str> = model.inputs.iter().map(|i| match i {
         "text" => opencode_i18n::t!("model.details.input.text"),
         "image" => opencode_i18n::t!("model.details.input.image"),
         "pdf" => opencode_i18n::t!("model.details.input.pdf"),
         "audio" => opencode_i18n::t!("model.details.input.audio"),
         _ => opencode_i18n::t!("model.details.input.video"),
-    }).chain(tools.then(|| opencode_i18n::t!("model.details.tools"))).collect();
+    }).chain(model.tools.then(|| opencode_i18n::t!("model.details.tools"))).collect();
     // `select-dialog.css:229-231` (`padding: 2px` on `[data-scrollable]`) + `details.tsx:151` (`px-3 py-2`).
     col().key("effort-details").w_full().px(12.0 + MENU.inset).py(8.0)
         .child(text(summary).key("summary").font(STATS).color(p.muted).wrap())

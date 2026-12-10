@@ -27,7 +27,7 @@ pub(super) fn in_slot(what: El) -> El {
 pub(crate) fn status_mark(p: &Pal, status: TabItemStatus) -> El {
     use session_view::style::{DOT, Dot, status_dot};
     match status {
-        TabItemStatus::Busy => session_view::style::tab_busy_glyph(crate::palette::kit(p), 14.0),
+        TabItemStatus::Busy => session_view::style::tab_busy_glyph(&crate::palette::kit(p), 14.0),
         TabItemStatus::Attention => status_dot(p, Dot::Attention, DOT),
         TabItemStatus::Unread => status_dot(p, Dot::Unread, DOT),
         TabItemStatus::Failed => status_dot(p, Dot::Failed, DOT),
@@ -66,7 +66,7 @@ fn build_pill(
     let active = !s.settings_open() && s.current_tab().as_deref() == Some(uid.as_str());
     let picked = st.selection.contains(&uid);
     let raw_mark = crate::view::tab_strip::status(s, t);
-    let muted = !draft && s.project_navigation() && crate::session_menu::preferences::muted(&t.server, &t.id) && raw_mark != Some(TabItemStatus::Busy);
+    let muted = !draft && crate::session_menu::preferences::muted(&t.server, &t.id) && raw_mark != Some(TabItemStatus::Busy);
     let mark = if muted { None } else { raw_mark };
     let shortcut = nav_order.iter().take(9).position(|u| u == &uid).map(|i| i + 1);
     let avatar = match (draft, shortcut) {
@@ -91,7 +91,7 @@ fn build_pill(
                 .h_full()
                 .center_y()
                 .mr(END_CLEAR)
-                .clip_fade_linear(0.0, 0.0, TITLE_FADE, 0.0)
+                .clip_fade_x_linear(0.0, TITLE_FADE)
                 .child(label.truncate_fade_width(0.0).mr(-END_CLEAR))
         }
         None if preview_only => {
@@ -105,7 +105,7 @@ fn build_pill(
                 .key("emph")
                 .pin(Some(0.0), Some(0.0), Some(END_CLEAR), Some(0.0))
                 .center_y()
-                .clip_fade_linear(0.0, 0.0, TITLE_FADE, 0.0)
+                .clip_fade_x_linear(0.0, TITLE_FADE)
                 .child(make().truncate_fade_width(0.0).mr(-END_CLEAR))
                 .group_opacity(0.0, 1.0);
             el().key("title").grow(1.0).shrink().min_w(0.0).h_full().child(rest).child(hov)
@@ -145,7 +145,7 @@ fn build_pill(
                 .focus_inset(p)
                 .hover(p.hover)
                 .press(p.pressed)
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| s.close_tab(&close_uid, tx))
+                .on_press(move |s: &mut App, tx: &mut Tx| s.close_tab_animated(&close_uid, tx))
                 .child(icon(&ic::XMARK_SMALL, 14.0).color(p.icon_muted));
             Some(cut(el().key("tail")
                 .pin(None, Some((super::ROW_H - SLOT) * 0.5), Some(SLOT_END), None)
@@ -163,15 +163,23 @@ fn build_pill(
     } else {
         Color::TRANSPARENT
     };
+    let (pad_l, pad_r) = super::look::row_pad_x(place.style, place.in_section);
+    let radius = super::look::row_radius(place.style, place.in_section);
+    let base_fill = if !lifted && !place.over && super::look::row_transparent_base(place.style, place.in_section) {
+        Color::TRANSPARENT
+    } else {
+        p.bg_deep
+    };
     let selection_ring = if p.forced { p.text } else { p.q.border_strong };
     let mut pill = row()
         .w_full()
         .h(super::ROW_H)
-        .px(8.0)
+        .pl(pad_l)
+        .pr(pad_r)
         .gap(8.0)
         .center_y()
-        .radius(6.0)
-        .fill(p.bg_deep)
+        .radius(radius)
+        .fill(base_fill)
         .child(super::look::wash(s, p, fill, picked && !lifted, place))
         .children(super::look::tick(s, p, picked && !active))
         .child(el().size(16.0, 16.0).center().a11y_hidden().child(avatar))
@@ -253,16 +261,14 @@ pub(super) fn tab_row(s: &App, p: &Pal, t: &crate::tabs::Tab, index: usize, nav_
         });
     if !built.is_editing {
         r = r
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| sec::press(s, &press_uid, tx))
-            .closable_tab(move |s: &mut App, tx: &mut Tx| s.close_tab(&middle_uid, tx))
+            .on_press(move |s: &mut App, tx: &mut Tx| sec::press(s, &press_uid, tx))
+            .closable_tab(move |s: &mut App, tx: &mut Tx| s.close_tab_animated(&middle_uid, tx))
             .on_double_press(move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.begin_rename(&target);
             })
             .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
-                if inside {
-                    s.prefetch_session(&hover_uid);
-                }
+                s.hover_prefetch(&hover_uid, inside, tx);
                 s.preview_hover_at(&hover_uid, &hover_anchor, inside, tx);
             })
             .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| sec::tab_drag(s, &drag_uid, index, d, tx))
@@ -274,6 +280,7 @@ pub(super) fn tab_row(s: &App, p: &Pal, t: &crate::tabs::Tab, index: usize, nav_
         .h(super::SLOT_H)
         .py(super::REACH)
         .motion(super::GLIDE)
+        .transition(super::tab_transition(*s.appearance_state.reduced_motion))
         .matched(format!("{}-{uid}", crate::view::tab_strip::MATCHED))
         .child(r);
     if built.muted {
