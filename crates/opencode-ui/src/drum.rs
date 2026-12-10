@@ -87,6 +87,17 @@ fn prefix_related(old: &str, new: &str) -> bool {
     !a.is_empty() && !b.is_empty() && (a.starts_with(b) || b.starts_with(a))
 }
 
+/// True when drum `key` already showed non-empty words before this commit and is now rolling
+/// vertically to a non-prefix `next_text` (e.g. `Working -> Thinking`).
+pub fn is_rolling_to(key: &str, next_text: &str) -> bool {
+    DRUMS.with(|cell| {
+        let store = cell.borrow();
+        let Some(mem) = store.drums.get(key) else { return false };
+        let prev = rune::memo::snapshot(key, mem);
+        prev.seen && !prev.text.is_empty() && prev.text != next_text && !prefix_related(&prev.text, next_text)
+    })
+}
+
 /// Linear-masked vertical word drum builder.
 type FaceFn<'a> = &'a dyn Fn(&str, bool) -> El;
 type MeasureFn<'a> = &'a dyn Fn(&str) -> f32;
@@ -353,6 +364,9 @@ impl<'a> Drum<'a> {
             .clip_fade_linear(0.0, pad_y, edge_x, pad_y)
             .child(strip);
 
+        if self.delay > 0.0 {
+            slot = slot.frame_motion(Anim::from(SLIDE).delay(self.delay));
+        }
         if self.shrink {
             slot = slot.shrink().min_w(0.0);
         }

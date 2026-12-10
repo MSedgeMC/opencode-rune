@@ -103,7 +103,9 @@ pub(super) fn relabel_band<S: TimelineHost>(
     };
     let target = band_of(s, new);
     if !(0.005..0.995).contains(&p) {
-        return Relabel::Steady;
+        // Re-anchor `since = clock` cleanly at off-screen phase 0 so a width/period change near a
+        // pass boundary never jumps `(clock - since) / new_period mod 1` into the label interior.
+        return Relabel::Finishing { band: target, phase_at: 0.0, at: clock, end: clock };
     }
     let v_target = ((target.x1 - target.x0).abs() / target.period.max(1e-3) as f32).max(20.0);
     let ltr = target.x1 >= target.x0;
@@ -168,13 +170,13 @@ pub(super) fn label_str<S: TimelineHost>(
         }
     };
     if !is_live {
-        if let Some(out_sheen) = sheen_outgoing(words, UI, lit, b, w, cur_phase) {
+        if let Some(out_sheen) = sheen_outgoing(words, font, lit, b, w, cur_phase) {
             return base.child(out_sheen);
         }
         return base;
     }
     let run = Run { since: clock - f64::from(cur_phase) * b.period, now: clock };
-    base.child(sheen(run, words, UI, lit, b))
+    base.child(sheen(run, words, font, lit, b))
 }
 
 /// Another running label in the Working label's light (Desktop's `TextShimmer`).
@@ -196,19 +198,31 @@ fn sweep(run: Run, words: &str, font: TextStyle, base: El, lit: Color, b: Band) 
 
 fn sheen(run: Run, words: &str, font: TextStyle, lit: Color, b: Band) -> El {
     let w = b.width;
+    let (a, c) = (b.x0 / w, b.x1 / w);
     let delay = run.delay(b.period);
-    let spec = |a: f32, c: f32| LoopSpec {
+    let spec = |x0: f32, x1: f32| LoopSpec {
         delay,
-        ..LoopSpec::slide(b.period, [a, 0.0], [c, 0.0]).easing(Easing::LINEAR).fps(SHEEN_FPS)
+        ..LoopSpec::slide(b.period, [x0, 0.0], [x1, 0.0]).easing(Easing::LINEAR).fps(SHEEN_FPS)
     };
     let copy = el()
         .key("lit")
         .absolute(0.0, 0.0)
         .w(w)
         .h_full()
-        .looping(spec(-b.x0 / w, -b.x1 / w))
-        .child(text(words.to_owned()).font(font).color(lit).absolute(0.0, 0.0));
-    el().key("sheen").absolute(0.0, 0.0).w(w).h_full().clip_fade_x(b.soft).looping(spec(b.x0 / w, b.x1 / w)).child(copy)
+        .transition(rune::Transition::none())
+        .instant_changes()
+        .looping(spec(-a, -c))
+        .child(text(words.to_owned()).key("a").font(font).color(lit).absolute(0.0, 0.0));
+    el()
+        .key("sheen")
+        .absolute(0.0, 0.0)
+        .w(w)
+        .h_full()
+        .clip_fade_x(b.soft)
+        .transition(rune::Transition::none())
+        .instant_changes()
+        .looping(spec(a, c))
+        .child(copy)
 }
 
 /// Finite one-shot glide carrying an active shimmer band cleanly off an outgoing drum face (`!is_live`)
@@ -227,15 +241,18 @@ fn sheen_outgoing(words: &str, font: TextStyle, lit: Color, b: Band, word_w: f32
         let end = -bw;
         (end, (f64::from(here - end) / (-vel).max(20.0)).max(0.04))
     };
-    let spec = |a: f32, c: f32| LoopSpec::slide(dur, [a, 0.0], [c, 0.0]).easing(Easing::LINEAR).fps(SHEEN_FPS);
+    let (a, c) = (here / bw, end_x / bw);
+    let spec = |x0: f32, x1: f32| LoopSpec::slide(dur, [x0, 0.0], [x1, 0.0]).easing(Easing::LINEAR).fps(SHEEN_FPS);
     let copy = el()
         .key("lit")
         .absolute(0.0, 0.0)
         .w(bw)
         .h_full()
-        .looping(spec(-here / bw, -end_x / bw))
+        .transition(rune::Transition::none())
+        .instant_changes()
+        .looping(spec(-a, -c))
         .loop_times(1)
-        .child(text(words.to_owned()).font(font).color(lit).absolute(0.0, 0.0));
+        .child(text(words.to_owned()).key("a").font(font).color(lit).absolute(0.0, 0.0));
     Some(
         el()
             .key("sheen")
@@ -243,7 +260,9 @@ fn sheen_outgoing(words: &str, font: TextStyle, lit: Color, b: Band, word_w: f32
             .w(bw)
             .h_full()
             .clip_fade_x(b.soft)
-            .looping(spec(here / bw, end_x / bw))
+            .transition(rune::Transition::none())
+            .instant_changes()
+            .looping(spec(a, c))
             .loop_times(1)
             .child(copy),
     )

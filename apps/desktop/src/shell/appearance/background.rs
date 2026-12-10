@@ -32,7 +32,7 @@ const HINT_DELAY_MS: i64 = 1000;
 const FADE_IN: f32 = 0.16;
 const FADE_OUT: f32 = 0.22;
 /// Subtle directional slide distance (points) emerging rightward beside the status words.
-const SLIDE_X: f32 = 6.0;
+const SLIDE_X: f32 = 4.0;
 /// Soft trailing linear-mask feather width (points) sweeping across `Move to background ⌃B`.
 const REVEAL_FEATHER: f32 = 18.0;
 

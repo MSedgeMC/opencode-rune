@@ -88,11 +88,21 @@ impl Shown {
     }
 
     fn update_thinking(self, seen: Option<String>, now: f64, settle: f64) -> (Self, bool) {
-        let Shown::Thinking { heading: old, heading_since, .. } = self else {
+        let Shown::Thinking { heading: old, heading_since, next_heading_at } = self else {
             return (self, false);
         };
         let Some(seen) = seen else {
-            return (Shown::Thinking { heading: old, heading_since, next_heading_at: None }, false);
+            if old.is_none() {
+                return (Shown::Thinking { heading: None, heading_since: None, next_heading_at: None }, false);
+            }
+            let due = next_heading_at
+                .unwrap_or(now + settle)
+                .max(heading_since.map_or(now, |at| at + settle));
+            return if now + 1e-6 >= due {
+                (Shown::Thinking { heading: None, heading_since: None, next_heading_at: None }, true)
+            } else {
+                (Shown::Thinking { heading: old, heading_since, next_heading_at: Some(due) }, false)
+            };
         };
         if old.as_deref() == Some(seen.as_str()) {
             return (Shown::Thinking { heading: old, heading_since, next_heading_at: None }, false);

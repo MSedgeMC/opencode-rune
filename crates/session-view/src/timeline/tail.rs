@@ -532,9 +532,9 @@ pub fn settled_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, reply: Opti
         .hover_group_focus()
         .hover_motion(INSTANT, INSTANT)
         .children(turn_media)
-        // Under `lane`, as `turn_tail` holds it (`wrap_tail`), so sealing a run's tail into
-        // this footer keeps the lane and its Copy row at rest with zero re-fade.
-        .child(col().key("lane").w_full().frame_motion(INSTANT).child(footer))
+        // Under `lane`, as `turn_tail` holds it (`wrap_tail`), matching `TurnTail`'s `LANE` floor
+        // so sealing a turn when the next prompt lands causes 0.00 pt height collapse.
+        .child(col().key("lane").w_full().min_h(crate::working::LANE).frame_motion(INSTANT).child(footer))
         .children((!plugin_footer.is_empty()).then(|| col().key("plugin-message-footer").w_full().mt(4.0).gap(4.0).children(plugin_footer)))
 }
 
@@ -655,6 +655,14 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
     // `interactive_toggle` while `Steady` holds `Thinking <heading>` never widens the
     // linear mask ahead of `Drum`'s width spring and dips into the last glyphs.
     let edge_x = 6.0;
+    // Stagger the heading by 30 ms only when entering alongside a `Working -> Thinking` drum
+    // roll; subsequent heading updates while already `Thinking` roll immediately in lockstep.
+    let entering_thinking = !reduced
+        && !heading_text.is_empty()
+        && fades.is_some()
+        && shown_words == opencode_i18n::t!("ui.sessionTurn.status.thinking")
+        && opencode_ui::drum::is_rolling_to(&format!("status/{turn_key}"), shown_words);
+    let heading_delay = if entering_thinking { crate::working::HEADING_STAGGER } else { 0.0 };
     // Always keep the heading drum mounted while the lane draws so opening/closing glides
     // smoothly with its own 8 pt leading pad instead of popping or leaving a dangling gap.
     let heading_el = crate::working::heading_row_edge(
@@ -663,7 +671,7 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
         &heading_key,
         &heading_text,
         8.0,
-        crate::working::HEADING_STAGGER,
+        heading_delay,
         edge_x,
     )
     .key("thought-heading");

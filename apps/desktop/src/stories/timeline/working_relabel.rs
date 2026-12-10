@@ -1,17 +1,19 @@
 //! The storybook's Working relabel story (Timeline › Working relabel): a run whose status line
 //! changes words over and over, Working to "Waiting for shell" and back as shell calls come and
-//! go, so the sweep of light can be watched crossing every change. It should run on without a
-//! gap or a sideways jump. Recorded headless with
-//! `--playground 'Timeline/Working relabel' --video out.mp4` (add `--reduced-motion` for the
-//! still label).
+//! go, so the sweep of light can be watched crossing every change. The `Pass edge` variant
+//! relabels right at shimmer phases `0.997` and `0.003` (including shared-stem `Waiting for
+//! subagent` <-> `Waiting for subagents` extensions) to verify zero mid-word band teleports.
+//! Recorded headless with `--playground 'Timeline/Working relabel' --video out.mp4` (add
+//! `--reduced-motion` for the still label).
 
 use rune::Play;
 use serde_json::{Value, json};
 
 use crate::App;
-use crate::stories::{Story, Trigger, replay, sid};
+use crate::stories::{Story, Trigger, emit, replay, sid};
 
 const KEYS: &[Trigger] = &[replay(open)];
+const VARIANTS: &[(&str, usize)] = &[("Shell calls", 0), ("Pass edge", 1)];
 
 const STEP: &str = "msg_zzzzrelabel_a";
 
@@ -46,10 +48,40 @@ fn events() -> Vec<(f64, &'static str, Value)> {
     v
 }
 
-fn open(s: &mut App, _: &mut Play<App>) {
+fn set_label(label: &'static str) -> rune::Step<App> {
+    match label {
+        "Waiting for subagent" => |s, _| s.timeline_fx.working.relabel("Waiting for subagent", *s.clock),
+        "Waiting for subagents" => |s, _| s.timeline_fx.working.relabel("Waiting for subagents", *s.clock),
+        _ => |s, _| s.timeline_fx.working.relabel("Working", *s.clock),
+    }
+}
+
+fn finish_edge(s: &mut App, tx: &mut Play<App>) {
+    emit(s, "session.step.ended", on(json!({ "finish": "stop" })), tx);
+    emit(s, "session.execution.succeeded", json!({}), tx);
+}
+
+fn open(s: &mut App, tx: &mut Play<App>) {
     s.finish_stream();
     let id = sid(s);
     s.running.insert(id.clone());
+    if *s.fixture_run.variant == 1 {
+        s.timeline_fx.working.relabel("Working", *s.clock);
+        emit(s, "session.execution.started", on(json!({})), tx);
+        emit(s, "session.step.started", on(json!({ "agent": "build", "model": { "id": "claude-opus-5-5", "providerID": "anthropic" } })), tx);
+        let period = |w: &str| session_view::working::band(s, session_view::working::width(w)).period;
+        let (pw, ps1, ps2) = (period("Working"), period("Waiting for subagent"), period("Waiting for subagents"));
+        let t1 = pw * 0.997;
+        let t2 = t1 + ps1 * 1.003;
+        let t3 = t2 + ps2 * 0.997;
+        let t4 = t3 + ps1 * 1.003;
+        tx.after(t1, set_label("Waiting for subagent"));
+        tx.after(t2, set_label("Waiting for subagents"));
+        tx.after(t3, set_label("Waiting for subagent"));
+        tx.after(t4, set_label("Working"));
+        tx.after(t4 + pw * 1.2, finish_edge);
+        return;
+    }
     let at = *s.clock + 0.3;
     for (t, ty, mut d) in events() {
         d["sessionID"] = id.clone().into();
@@ -59,5 +91,5 @@ fn open(s: &mut App, _: &mut Play<App>) {
 }
 
 rune_register::register!(crate::stories::STORY_LIST: Story = [
-    Story::session("Timeline/Working relabel", KEYS),
+    Story::session("Timeline/Working relabel", KEYS).variants(VARIANTS),
 ]);

@@ -510,7 +510,11 @@ fn eval_sync<S: TimelineHost>(
         Some(Relabel::Steady)
     } else {
         match (&w.shown, words) {
-            (Some((a, old)), Some((b, new))) if a == b && old != &new => Some(relabeled(s, w, b, old, new, anim_t)),
+            (Some((a, old)), Some((b, new)))
+                if a == b && (old != &new || (width(old) - width(new)).abs() > 1e-3) =>
+            {
+                Some(relabeled(s, w, b, old, new, anim_t))
+            }
             _ => None,
         }
     };
@@ -740,10 +744,11 @@ pub fn row<S: TimelineHost>(s: &S, p: &Pal, session: &str, live: bool, words: &'
         let w = rune::text::measure(words, &[], font, None).0;
         return rune::row().w(w).h(LINE).center_y().child(label_str(s, p, session, live, true, words));
     };
-    // Only the live face sweeps: it keeps one node across new words, so the light carries on
-    // over them. A face rolling out is a fresh node whose loops would only wait unseen.
+    // Only the live face sweeps: it keeps one node across new words (including shared-stem
+    // extensions like `Waiting for subagent` <-> `Waiting for subagents`), so the light carries on.
     opencode_ui::drum::Drum::new(format!("status/{key}"), words, font, p.muted)
         .pad_y((H - LINE) / 2.0)
+        .extend(true)
         .reduced(s.reduced_motion())
         .face(&|w, is_live| label_str(s, p, session, live, is_live, w))
         .build()
