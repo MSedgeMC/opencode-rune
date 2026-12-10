@@ -122,7 +122,6 @@ pub(super) struct TimelineRowCtx {
     pub(super) sources_icons: bool,
     pub(super) media_cfg: u64,
     pub(super) narrow: bool,
-    pub(super) divider_gap_bits: u32,
     pub(super) fade: f32,
     pub(super) latest_copy: Option<usize>,
     pub(super) last_text_part: Option<(usize, usize)>,
@@ -184,7 +183,6 @@ impl TimelineRowCtx {
         let sources_icons = k.get(&crate::knobs::SOURCES_ICONS) > 0.5;
         let media_cfg = crate::media::Config::read(s.transcript_media(), k).stamp();
         let narrow = crate::style::narrow();
-        let divider_gap_bits = k.get(&crate::compaction::DIVIDER_GAP).to_bits();
         let last_text_part = t.and_then(super::parts::last_text_part);
         let highlighted_row = s.timeline_highlighted_row(session).map(Box::from);
         let has_more_above = s.more_above(session);
@@ -204,7 +202,7 @@ impl TimelineRowCtx {
             tile_knobs,
             experiments_ver,
             [fold_user, assistive, springing, sources_enabled, sources_icons, narrow, has_more_above],
-            [divider_gap_bits, fade.to_bits()],
+            fade.to_bits(),
             (dynamic_hash, media_cfg),
         )
             .hash(&mut h);
@@ -230,7 +228,6 @@ impl TimelineRowCtx {
             sources_icons,
             media_cfg,
             narrow,
-            divider_gap_bits,
             fade,
             latest_copy,
             last_text_part,

@@ -220,7 +220,7 @@ fn playground_enabled() -> bool {
 /// Whether this launch needs the collected scene/story tables (`--scene`, `--list-scenes`,
 /// `--playground`, `--plan`, or an enabled storybook). Normal windowed release launches skip
 /// allocating `STORY_LIST`, `SCENE_LIST`, and boxed storybook closures at boot.
-fn scenes_needed() -> bool {
+pub(crate) fn scenes_needed() -> bool {
     if playground_enabled() {
         return true;
     }
