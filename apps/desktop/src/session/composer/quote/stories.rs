@@ -76,6 +76,5 @@ fn back(s: &mut App, tx: &mut Tx) {
 rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
     crate::stories::Story::session("Timeline/Quote", KEYS),
     crate::stories::Story::session("Timeline/Quote scrolls away", AWAY_KEYS)
-        .knobs(&[crate::quote::place::GROUP])
         .variants(&[("Top", 0), ("Bottom", 1)]),
 ]);

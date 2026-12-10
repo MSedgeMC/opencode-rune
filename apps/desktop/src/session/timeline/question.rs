@@ -7,8 +7,8 @@ use rune::{KeyEvent, Play, Transition, Tx};
 use rune_knobs::Knobs;
 use serde_json::Value;
 
+use crate::App;
 use crate::stories::{Trigger, emit, replay};
-use crate::{App, knobs};
 
 pub(crate) static QUESTION: opencode_kernel::Slot<Dock> = opencode_kernel::Slot::new();
 
@@ -132,7 +132,7 @@ rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
 ]);
 
 rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
-    crate::stories::Story::session("Question dock/Long question", LONG_KEYS).knobs(&[knobs::QUESTION_DOCK]),
+    crate::stories::Story::session("Question dock/Long question", LONG_KEYS),
 ]);
 
 const LONG_KEYS: &[Trigger] = &[

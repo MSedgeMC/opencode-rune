@@ -4,16 +4,11 @@
 //! renames back and forth.
 
 use rune::Play;
-use rune_knobs::{Group, Preset};
 
 use crate::stories::{Trigger, replay};
 use crate::{App, Route};
 
-pub use session_view::title::{TITLE_CHANGE, TITLE_SPEED, title};
-
-const PRESETS: &[Preset] = &[Preset { name: "Instant", values: &[("Title change", 0.0)] }];
-
-pub const TITLE: Group = Group::new("Header", "crumbs", &[TITLE_CHANGE, TITLE_SPEED]).presets(PRESETS);
+pub use session_view::title::title;
 
 const FIRST: &str = "New session";
 const RENAMED: &str = "Add dark mode to the settings page";
@@ -45,6 +40,5 @@ fn set(s: &mut App, to: &str) {
 }
 
 rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
-    crate::stories::Story { path: "Header/Title change", scene: |s| crate::stories::stage(s, crate::stories::header_view), knobs: &[TITLE], keys: KEYS, variants: &[] },
+    crate::stories::Story { path: "Header/Title change", scene: |s| crate::stories::stage(s, crate::stories::header_view), knobs: &[], keys: KEYS, variants: &[] },
 ]);
-

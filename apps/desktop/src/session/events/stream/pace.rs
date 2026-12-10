@@ -4,7 +4,6 @@
 //! and no `**`, `` ` `` or half-written link should show while it does.
 
 use rune::Play;
-use rune_knobs::{Group, Knob};
 use serde_json::{Value, json};
 
 use crate::App;
@@ -12,9 +11,8 @@ use crate::stories::{Story, Trigger, replay, sid};
 
 pub const REPLY: &str = "The reconnect jitter comes from **two retries racing** after a drop: the socket's own `onclose` handler and the [health check](https://example.com/health) both call `reconnect()`, so a short blip schedules two attempts a few milliseconds apart. Whichever lands second sees a half-open socket, gives up, and backs off for the full 30 s.\n\nThe fix is one guard in `net/backoff.ts`: keep a single pending attempt and let later callers *join* it instead of starting their own. I added a test that drops the socket twice in a row and checks that only one attempt runs, and **all 14 unit tests pass**.";
 
-pub const SPEED: Knob = Knob::new("Stream speed", 1.0, 60.0, 3.3).step(0.1).label("Words a second").about("Words a second a steady reply streams");
-
-pub const GROUP: Group = Group::new("Stream", "stream", &[SPEED]).under("Timeline");
+/// Words a second a steady reply streams.
+pub const SPEED: f64 = 3.3;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Pace {
@@ -95,7 +93,7 @@ fn open(s: &mut App, _: &mut Play<App>) {
         1 => Pace::Steady(20.0),
         2 => Pace::Burst,
         3 => Pace::Bursty,
-        _ => Pace::Steady(f64::from(s.diag.knobs.get(&SPEED))),
+        _ => Pace::Steady(SPEED),
     };
     queue(s, &id, "msg_zzstreampace", pace, usize::MAX);
 }
@@ -103,4 +101,4 @@ fn open(s: &mut App, _: &mut Play<App>) {
 const KEYS: &[Trigger] = &[replay(open)];
 const VARIANTS: &[(&str, usize)] = &[("Steady", 0), ("Medium", 1), ("Fast", 2), ("Bursty", 3)];
 
-rune_register::register!(crate::stories::STORY_LIST: Story = [Story::session("Stream/Text speed", KEYS).knobs(&[GROUP]).variants(VARIANTS)]);
+rune_register::register!(crate::stories::STORY_LIST: Story = [Story::session("Stream/Text speed", KEYS).variants(VARIANTS)]);

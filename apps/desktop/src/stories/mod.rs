@@ -160,7 +160,7 @@ register!(STORY_LIST: Story = [
     Story::session("Timeline/Subagent", SUBAGENT_KEYS).knobs(SUBAGENT_KNOBS),
     Story::session("Timeline/Images", IMAGE_KEYS).knobs(IMAGE_KNOBS),
     Story::session("Timeline/Turn actions", TURN_KEYS).knobs(ACTIONS_KNOBS),
-    Story::session("Timeline/Copy tick", COPY_KEYS).knobs(&[crate::copied::GROUP]),
+    Story::session("Timeline/Copy tick", COPY_KEYS),
 ]);
 
 /// Every story, in the storybook's order.
