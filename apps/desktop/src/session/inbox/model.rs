@@ -250,7 +250,7 @@ impl App {
         top.sort_unstable_by_key(|(at, _)| *at);
         // An automation's sessions (Flow's) stay out of it; the open one still shows, as `current`.
         let rest: Vec<Entry<'_>> = list.iter().filter(|e| rank(e).is_none() && !crate::view::is_automation(&e.session.title)).copied().collect();
-        let active = || rest.iter().filter(|e| e.session.archived.is_none()).copied();
+        let active = || rest.iter().filter(|e| !e.session.is_archived()).copied();
         // An archived session that asks for something joins Needs attention until it's answered,
         // then goes back to Archived (`inbox.tsx` `sections`, opencode#66327).
         let mut needs: Vec<_> = rest.iter().filter(|e| e.waiting()).copied().collect();
@@ -283,12 +283,12 @@ impl App {
             let start = |e: &Entry<'_>| working_since(e.session).unwrap_or(i64::MAX);
             start(a).cmp(&start(b)).then_with(|| a.session.id.cmp(&b.session.id))
         });
-        let mut filed: Vec<_> = rest.iter().filter(|e| e.session.archived.is_some() && !e.waiting() && (self.inbox_selected(e) || super::cutoff::archived_passes(e.session, super::cutoff::for_server(self, e.server)))).copied().collect();
+        let mut filed: Vec<_> = rest.iter().filter(|e| e.session.is_archived() && !e.waiting() && (self.inbox_selected(e) || super::cutoff::archived_passes(e.session, super::cutoff::for_server(self, e.server)))).copied().collect();
         filed.sort_unstable_by(|a, b| {
             b.session
-                .archived
+                .archived()
                 .unwrap_or(0)
-                .cmp(&a.session.archived.unwrap_or(0))
+                .cmp(&a.session.archived().unwrap_or(0))
                 .then_with(|| b.active_ms.cmp(&a.active_ms))
                 .then_with(|| a.server.cmp(b.server))
                 .then_with(|| a.session.id.cmp(&b.session.id))
@@ -518,7 +518,7 @@ impl SidebarInboxState {
             server.hash(h);
             rows.len().hash(h);
             for r in rows {
-                (&r.session.id, &r.session.title, r.session.updated, r.session.archived, r.status, r.since).hash(h);
+                (&r.session.id, &r.session.title, r.session.updated, r.session.archived(), r.status, r.since).hash(h);
             }
         }
     }
@@ -685,7 +685,7 @@ fn load_archived(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         return match archive.fetch.step(ArchivedEvent::Landed { result, now }) {
             Some(ArchivedEffect::Loaded { list, started_ms }) => {
                 // Keep sessions archived locally while the read ran ahead of the fresh server page.
-                let mut next: Vec<SessionInfo> = archive.list.drain(..).filter(|a| a.archived.is_some_and(|t| t >= started_ms) && !list.iter().any(|r| r.id == a.id)).collect();
+                let mut next: Vec<SessionInfo> = archive.list.drain(..).filter(|a| a.archived().is_some_and(|t| t >= started_ms) && !list.iter().any(|r| r.id == a.id)).collect();
                 next.extend(list);
                 archive.list = next;
                 true
@@ -731,6 +731,21 @@ pub(crate) fn retry_failed_archived(s: &mut App) {
 
 pub(crate) use super::snap::project_heap_bytes;
 pub use super::snap::snap;
+
+/// Non-swapping tri-state readiness check for parked-server archived-root fetches (`load_archived`).
+pub(crate) fn parked_archived_readiness(
+    s: &App, key: &ServerKey, source: &Source, now: f64, now_inst: rune::time::Instant,
+) -> crate::tick::ParkedReadiness {
+    use crate::tick::ParkedReadiness as R;
+    if !needs_archived(s) { return R::Idle; }
+    let live = matches!(source, Source::Live { requests: Some(_), .. });
+    match s.sidebar_inbox.archives.get(key).map(|a| &a.fetch) {
+        Some(ArchivedFetch::Loading { landed, .. }) if landed.lock().unwrap_or_else(|e| e.into_inner()).is_some() => R::ReadyNow,
+        Some(ArchivedFetch::Retrying { due, .. }) if live => R::from_clock_due(*due, now, now_inst),
+        None | Some(ArchivedFetch::Idle) if live => R::ReadyNow,
+        _ => R::Idle,
+    }
+}
 
 /// `runtime::poll`, for a server the window isn't checked out on: branches and archived roots load.
 pub fn poll_branches(s: &mut App, now: f64, tx: &mut Tx) -> bool {
