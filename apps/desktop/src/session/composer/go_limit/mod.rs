@@ -25,6 +25,7 @@ use serde_json::Value;
 use crate::pickers::PickerHost as _;
 use crate::{App, Route};
 
+pub(crate) use scenes::{go_access_error, go_limit_error};
 pub(crate) use view::tray;
 
 /// Window in which a refused step loaded from history still opens the tray once
@@ -110,7 +111,7 @@ pub fn step(state: &mut State, event: Event) -> bool {
             *state = next;
             true
         }
-        Event::StepStarted { session_id } => match state {
+        Event::StepStarted { session_id } | Event::SessionDeleted { session_id } => match state {
             State::Shown(shown) if shown.session_id == session_id => {
                 *state = State::Hidden;
                 true
@@ -131,13 +132,6 @@ pub fn step(state: &mut State, event: Event) -> bool {
                 }
                 _ => false,
             },
-            _ => false,
-        },
-        Event::SessionDeleted { session_id } => match state {
-            State::Shown(shown) if shown.session_id == session_id => {
-                *state = State::Hidden;
-                true
-            }
             _ => false,
         },
         Event::Dismiss => {
@@ -220,21 +214,11 @@ fn decode_next(ty: &str, status: Option<u16>, body: Option<&str>) -> Option<GoNe
 
     if ty == "provider.go-limit" {
         let window = refusal.limit_name.as_deref().and_then(GoWindow::from_limit_name);
-        if !actions.is_empty() {
-            return Some(GoNext {
-                kind: GoNextKind::Limit { window, admin_only: false },
-                product_teams,
-                actions,
-            });
+        let admin_only = actions.is_empty();
+        if admin_only && (refusal.workspace.is_none() || raw_action) {
+            return None;
         }
-        if refusal.workspace.is_some() && !raw_action {
-            return Some(GoNext {
-                kind: GoNextKind::Limit { window, admin_only: true },
-                product_teams,
-                actions,
-            });
-        }
-        return None;
+        return Some(GoNext { kind: GoNextKind::Limit { window, admin_only }, product_teams, actions });
     }
 
     if actions.is_empty() {

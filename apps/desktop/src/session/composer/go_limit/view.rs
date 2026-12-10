@@ -117,16 +117,12 @@ fn small_button(p: &Pal, key: String, label: String, contrast: bool) -> El {
         .px(if contrast { 8.0 } else { 6.0 })
         .center()
         .radius(4.0);
-    if contrast {
-        submit_surface(base, p, true)
-            .focus_inset(p)
-            .child(text(label).font(UI_MED.features("\"tnum\"")).color(p.q.submit_text))
+    let (styled, color) = if contrast {
+        (submit_surface(base, p, true), p.q.submit_text)
     } else {
-        base.hover(p.hover)
-            .press(p.pressed)
-            .focus_inset(p)
-            .child(text(label).font(UI_MED.features("\"tnum\"")).color(p.faint))
-    }
+        (base.hover(p.hover).press(p.pressed), p.faint)
+    };
+    styled.focus_inset(p).child(text(label).font(UI_MED.features("\"tnum\"")).color(color))
 }
 
 /// Renders `SessionGoLimitTray` (`go-limit-tray.tsx:274-345`) when active for `session_id`.
@@ -139,27 +135,21 @@ pub(crate) fn tray(s: &App, p: &Pal, session_id: &str) -> Option<El> {
     let has_free = has_free_model(s);
     let reset = format_reset(current.reset_at, s.now_minute_ms());
 
+    let link_btn = |key: String, label: String, url: String, contrast: bool| {
+        small_button(p, key, label, contrast).on_press(move |_: &mut App, tx: &mut Tx| {
+            crate::open_in::open_external(tx, &url);
+        })
+    };
     let mut action_els: Vec<El> = Vec::new();
     match &current.next {
         Some(next) => {
             for (index, action) in next.actions.iter().enumerate() {
                 let label = action_label(action.kind, next.product_teams);
-                let url = action.url.clone();
-                let btn = small_button(p, format!("session-go-next-{index}"), label, index == 0 && !has_free)
-                    .on_press(move |_: &mut App, tx: &mut Tx| {
-                        crate::open_in::open_external(tx, &url);
-                    });
-                action_els.push(btn);
+                action_els.push(link_btn(format!("session-go-next-{index}"), label, action.url.clone(), index == 0 && !has_free));
             }
         }
         None => {
-            let label = t!("session.goLimit.extraUsage").to_owned();
-            let url = current.link.clone();
-            let btn = small_button(p, "session-go-limit-extra-usage".to_owned(), label, !has_free)
-                .on_press(move |_: &mut App, tx: &mut Tx| {
-                    crate::open_in::open_external(tx, &url);
-                });
-            action_els.push(btn);
+            action_els.push(link_btn("session-go-limit-extra-usage".to_owned(), t!("session.goLimit.extraUsage").to_owned(), current.link.clone(), !has_free));
         }
     }
     if has_free {
