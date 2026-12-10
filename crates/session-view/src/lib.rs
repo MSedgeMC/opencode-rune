@@ -575,12 +575,6 @@ pub trait TimelineHost: Sized + 'static {
     fn full_codemode(&self, _session: &str) -> bool {
         false
     }
-    /// The server's `go_notices` flag (`GET /api/experimental/flag`, `opencode#68526`, `#69590`):
-    /// turns OpenCode Go refusals with a Console step into status lines and names the Go limit
-    /// window alongside the Use balance and Go Plus upgrade links.
-    fn go_notices(&self, _session: &str) -> bool {
-        false
-    }
     /// Settings › Experimental › New Code Mode timeline (`opencode#67515`): flatten Code Mode
     /// `execute` scripts into native timeline rows even when `full_codemode` is enabled.
     fn flatten_code_mode(&self) -> bool {

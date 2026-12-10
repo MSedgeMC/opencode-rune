@@ -1,9 +1,9 @@
 //! OpenCode Go usage-limit & subscription-standing tray (`packages/app/src/session/composer/go-limit-tray.tsx`,
-//! `anomalyco/opencode#68526`, `#69590`).
+//! `anomalyco/opencode#68526`, `#69590`, `#69619`).
 //!
 //! A tray that sits above and tucks under the session composer (like the queue tray) when an
-//! OpenCode Go subscriber hits a usage limit — or, under the server `go_notices` flag, when Go
-//! refuses for its subscription standing (`ended`, `lapsed`, `paused`) or an empty balance (`402`).
+//! OpenCode Go subscriber hits a usage limit, when Go refuses for its subscription standing
+//! (`ended`, `lapsed`, `paused`), or on an empty balance (`402`).
 //!
 //! State lives in an explicit per-window state machine (`State::Hidden` | `State::Shown`) stored in
 //! `App::kernel.slots`.
@@ -50,7 +50,7 @@ pub enum GoNextKind {
     AccessPaused { resumes_at: Option<i64> },
 }
 
-/// With `go_notices`: what OpenCode Console's refusal metadata says, and the steps it offers.
+/// What OpenCode Console's refusal metadata says, and the steps it offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GoNext {
     pub kind: GoNextKind,
@@ -189,8 +189,8 @@ fn model_key_for(s: &App, session_id: &str) -> Option<String> {
     None
 }
 
-/// Decodes the structured `go_notices` notice from a `session.step.failed` error
-/// (`next()` in `packages/app/src/session/composer/go-limit-tray.tsx:138-224`).
+/// Decodes the structured Go notice from a `session.step.failed` error
+/// (`next()` in `packages/app/src/session/composer/go-limit-tray.tsx:136-216`).
 fn decode_next(ty: &str, status: Option<u16>, body: Option<&str>) -> Option<GoNext> {
     let refusal = decode_go_refusal(body)?;
     let product_teams = refusal.product.as_deref() == Some("go-teams");
@@ -293,8 +293,7 @@ fn show_failure(s: &mut App, session_id: &str, f: FailureRef<'_>) -> bool {
     if !f.assistant_id.is_empty() && !claim_tray(s, session_id, f.assistant_id, f.created_ms) {
         return false;
     }
-    let go_notices = crate::session::meta::flags::go_notices(s, session_id);
-    let next = go_notices.then(|| decode_next(f.ty, f.status, f.body)).flatten();
+    let next = decode_next(f.ty, f.status, f.body);
     if f.ty != "provider.go-limit" && next.is_none() {
         return false;
     }

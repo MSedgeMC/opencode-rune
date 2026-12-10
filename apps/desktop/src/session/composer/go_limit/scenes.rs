@@ -14,7 +14,7 @@ fn go_action(kind: &str, path: &str) -> Value {
     json!({ "kind": kind, "url": format!("{GO_CONSOLE_URL}{path}") })
 }
 
-/// Fixture `provider.go-access` (`403`) step error payload with structured `go_notices` metadata.
+/// Fixture `provider.go-access` (`403`) step error payload with structured Go notice metadata.
 pub(crate) fn go_access_error(
     reason: &str,
     product: Option<&str>,
@@ -32,7 +32,7 @@ pub(crate) fn go_access_error(
     json!({ "type": "provider.go-access", "message": GO_ACCESS_MSG, "status": 403, "response": { "body": body } })
 }
 
-/// Fixture `provider.go-limit` (`429`) step error payload with structured `go_notices` metadata.
+/// Fixture `provider.go-limit` (`429`) step error payload with structured Go notice metadata.
 pub(crate) fn go_limit_error(
     limit_name: &str,
     message: &str,
@@ -55,12 +55,10 @@ pub(crate) fn go_limit_error(
     json!({ "type": "provider.go-limit", "message": message, "status": 429, "retryAfterMs": 3_600_000, "response": { "body": body } })
 }
 
-fn seed_scene(s: &mut App, go_notices: bool, error: Value) {
+fn seed_scene(s: &mut App, error: Value) {
     s.kernel.slots.get_mut(&GO_LIMIT).handled.clear();
     crate::scenes::open_settled(s);
     let Route::Session { id, .. } = (*s.route).clone() else { return };
-    let dir = s.session(&id).map(|i| i.directory.clone()).filter(|d| !d.is_empty());
-    crate::session::meta::flags::set_fixture(s, dir, "go_notices", go_notices);
     let now = *s.now_ms;
     s.apply_event("session.prompted", &json!({ "sessionID": id, "messageID": "msg_go_scene_user", "text": "Refactor the parser", "eventCreated": now }));
     s.apply_event("session.step.started", &json!({ "sessionID": id, "assistantMessageID": "msg_go_scene", "eventCreated": now + 1 }));
@@ -70,12 +68,12 @@ fn seed_scene(s: &mut App, go_notices: bool, error: Value) {
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     ("go-limit", |s| {
         let body = json!({ "metadata": { "workspace": "wrk_go", "limitName": "5 hour" } }).to_string();
-        seed_scene(s, false, json!({ "type": "provider.go-limit", "message": "OpenCode Go 5 hour usage limit reached.", "status": 429, "retryAfterMs": 3_600_000, "response": { "body": body } }));
+        seed_scene(s, json!({ "type": "provider.go-limit", "message": "OpenCode Go 5 hour usage limit reached.", "status": 429, "retryAfterMs": 3_600_000, "response": { "body": body } }));
     }),
-    ("go-notices-ended", |s| seed_scene(s, true, go_access_error("ended", None, None, ("renew", "/go?comeback=1")))),
-    ("go-notices-limit", |s| seed_scene(s, true, go_limit_error("5 hour", "OpenCode Go 5 hour usage limit reached.", Some(("extra_usage", "/go?use_balance=1")), Some(("upgrade", "/go?upgrade=1"))))),
-    ("go-notices-lapsed", |s| seed_scene(s, true, go_access_error("lapsed", None, None, ("pay", "/go?pay=next-month")))),
-    ("go-notices-member", |s| seed_scene(s, true, go_limit_error("monthly", "OpenCode Go monthly usage limit reached.", None, None))),
+    ("go-notices-ended", |s| seed_scene(s, go_access_error("ended", None, None, ("renew", "/go?comeback=1")))),
+    ("go-notices-limit", |s| seed_scene(s, go_limit_error("5 hour", "OpenCode Go 5 hour usage limit reached.", Some(("extra_usage", "/go?use_balance=1")), Some(("upgrade", "/go?upgrade=1"))))),
+    ("go-notices-lapsed", |s| seed_scene(s, go_access_error("lapsed", None, None, ("pay", "/go?pay=next-month")))),
+    ("go-notices-member", |s| seed_scene(s, go_limit_error("monthly", "OpenCode Go monthly usage limit reached.", None, None))),
     ("go-notices-balance", |s| {
         let body = json!({
             "type": "error",
@@ -83,6 +81,6 @@ rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
             "metadata": { "workspace": "wrk_go", "source": "go_balance", "action": go_action("add_balance", "/billing?credits=1") },
         })
         .to_string();
-        seed_scene(s, true, json!({ "type": "provider.quota", "message": "Your OpenCode Go limit is used up.", "status": 402, "response": { "body": body } }));
+        seed_scene(s, json!({ "type": "provider.quota", "message": "Your OpenCode Go limit is used up.", "status": 402, "response": { "body": body } }));
     }),
 ]);
