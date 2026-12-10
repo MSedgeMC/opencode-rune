@@ -101,7 +101,7 @@ pub(crate) fn pane_box<H: PanelsHost + 'static>(
                 super::strip::compact_side_bar(host, p, pane, &entries, active)
             } else {
                 let new_id = shown_new.map(|n| n.id.as_str());
-                let size = (&reg.session_id, bar_w);
+                let size = (reg.session_id.as_str(), bar_w);
                 tab_bar(host, p, pane, size, &entries, active, preview_key, new_id, &live_new, reserve_toggle, compact_bar)
             }
         })
