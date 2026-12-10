@@ -1,15 +1,16 @@
 # Written by scripts/guardrails/engine-revision.mjs --write: the engine's inputs at this ENGINE_REVISION.
 # Inputs: apps/browser-engine, crates/browser-policy, crates/browser-pane/src/device.rs
-# same-revision: CEF 156.0.31 (Magnetite codec build) at the same engine protocol revision; revision 40 is not published for 156.0.31 and a newer CEF at the same revision is an update (installer.rs)
+# same-revision: CEF 156.0.31 (Magnetite 156.0.31-19) and apps/browser-engine/scripts/bump-cef.sh at the same engine protocol revision 40; a newer CEF at the same revision is an update (installer.rs)
 revision 40
 89859544602ee7a4df194788ddbead4d144b30df apps/browser-engine/Cargo.lock
 30fd892ce58edfcfe32baf0b2fe20941805c24c4 apps/browser-engine/Cargo.toml
 528bfc2bc7bfcd5183505505f91f9750e57e325b apps/browser-engine/build.rs
 a3defc5f8cfad8908ac2e1962ed06586ca21e7ae apps/browser-engine/entitlements.plist
-f5d3ac3ecce83b095068040df9df850395d49af4 apps/browser-engine/scripts/install-local.sh
-b3cd1a8c1f75cb16819e5d217328abed1147c77b apps/browser-engine/scripts/package-linux.sh
-c27b5f465a92ede0e452e6ffd5994ec03632fdf6 apps/browser-engine/scripts/package-release.sh
-f58e4513f54bb949ff39df8db2a731bdb79245b8 apps/browser-engine/scripts/package-windows.ps1
+96b6aefeb268d05633a41a523a3f7fa06bb55112 apps/browser-engine/scripts/bump-cef.sh
+e966ff38c57e8f381c3eee9cd4e459bb358db646 apps/browser-engine/scripts/install-local.sh
+c40893bab9163d7c11f4f1696673be5ee2667c72 apps/browser-engine/scripts/package-linux.sh
+9c1f9bcb3dc5bd5e84b568c9a181e625590aeb48 apps/browser-engine/scripts/package-release.sh
+dd8c86684c86b7e37cc7a2022587da47ed8fc699 apps/browser-engine/scripts/package-windows.ps1
 8aece42a321c1111250fd4792fe938853f8cca63 apps/browser-engine/scripts/serve.ts
 ca1eb1771d3fa17ab0fdf8c400ea1ac0abd3c81a apps/browser-engine/src/agent.rs
 dd3064014c9a9eddda7f7f3faaa7ced684ace92e apps/browser-engine/src/bin/opencode_browser_engine_helper.rs

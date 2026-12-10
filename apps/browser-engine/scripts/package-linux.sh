@@ -11,6 +11,8 @@
 # CEF is the Magnetite prebuilt minimal distribution with the proprietary codecs (H.264, AAC,
 # HEVC) the official builds leave out, fetched once and checked against the SHA-256 pinned below;
 # cef-dll-sys in Cargo.lock must name the same CEF build. CEF_DIST_BASE_URL overrides the release.
+# Bump the pin with apps/browser-engine/scripts/bump-cef.sh <magnetite-release-tag>; it verifies
+# every archive's SHA-256 and provenance, and updates these pins.
 set -euo pipefail
 
 engine=$(cd "$(dirname "$0")/.." && pwd)

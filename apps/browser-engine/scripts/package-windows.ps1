@@ -33,6 +33,8 @@ if (-not $Out) { $Out = Join-Path $TargetDir 'package' }
 # CEF archives: the Magnetite release carries the proprietary codecs (H.264, AAC, HEVC) the
 # official builds leave out; it publishes no windows-arm64 build, so that target keeps the stock
 # Spotify build, without them. CEF_DIST_BASE_URL overrides the Magnetite release.
+# Bump the pin with apps/browser-engine/scripts/bump-cef.sh <magnetite-release-tag>; it verifies
+# every archive's SHA-256 and provenance, and updates these pins.
 $CefDistBaseUrl = if ($env:CEF_DIST_BASE_URL) { $env:CEF_DIST_BASE_URL } else { 'https://github.com/magnetite-browser/magnetite-cef/releases/download/156.0.31-19' }
 $Targets = @{
   x64   = @{ Platform = 'windows64'; Dir = 'cef_windows_x86_64'; Triple = 'x86_64-pc-windows-msvc'; Sha256 = '43488fe9b72f25f2d0a22f30d5210f62c07250f5f0954b322d289fa82ff88497'; CefVersion = '156.0.31+ge603d97+chromium-156.0.8078.146'; BaseUrl = $CefDistBaseUrl }
