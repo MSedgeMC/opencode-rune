@@ -23,6 +23,7 @@ mod execute;
 mod files;
 mod lists;
 mod log;
+pub mod media;
 pub mod script;
 pub mod secret;
 pub(crate) mod plain;
@@ -250,6 +251,7 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
             let opens = !busy(c.status, cx.live) && (out.len() > 8192 || !plain::urls(out).is_empty());
             Display::of(s, cx, c, opens).open()
         }
+        name if media::media_tool(name).is_some() => media::shows_body(s, cx, c),
         name if crate::turns::codemode::split_tool_namespace(name).is_some() => {
             let sum = c.summary();
             let opens = codemode::mcp_expandable(s, cx.session, sum, name, sum.repeat_count());
@@ -303,6 +305,7 @@ pub fn view_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_chang
             "webfetch" => lists::webfetch(s, p, cx, c),
             "websearch" => lists::websearch(s, p, cx, c),
             "skill" => lists::skill_group(s, p, cx, &[*c]),
+            name if media::media_tool(name).is_some() => media::tool(s, p, cx, c),
             name if crate::turns::codemode::split_tool_namespace(name).is_some() => codemode::mcp_tool(s, p, cx, c),
             _ => lists::generic(s, p, cx, c),
         }
@@ -348,8 +351,9 @@ pub(super) fn cached_tag<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call
 
 fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_changes: bool, tag: u8, build: impl FnOnce() -> El) -> El {
     let Some(first) = calls.first() else { return col() };
-    // Busy tool shimmers stay animated under reduced motion (`opencode#67976`).
-    if calls.iter().any(|c| busy(c.status, cx.live)) {
+    // Busy tool shimmers stay animated under reduced motion (`opencode#67976`), and media tool rows
+    // reflect live image decode, video/audio playback, and prose dedup state.
+    if calls.iter().any(|c| busy(c.status, cx.live) || media::media_tool(c.name).is_some()) {
         return build();
     }
     let mut h = std::hash::DefaultHasher::new();

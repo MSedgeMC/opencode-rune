@@ -252,7 +252,10 @@ pub fn calls<S: TimelineHost>(
         Calls::Files => col(),
         Calls::One => {
             let files = steps[0].tool_ref().map_or(&[][..], |t| t.files);
-            let gal = if s.transcript_media() && !files.is_empty() {
+            let skip_files = crate::tools::media::own_media(first.name, first.status, first.payload);
+            let gal = if skip_files {
+                None
+            } else if s.transcript_media() && !files.is_empty() {
                 let cfg = crate::media::Config::read(true, s.knobs());
                 let turn_named = if cfg.dedupe == crate::media::Dedupe::Reply || cfg.strip == crate::media::Strip::Named {
                     s.with_transcript(session, |t| {
