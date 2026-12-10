@@ -201,6 +201,11 @@ pub fn with_scheme(input: &str) -> String {
     if is_port_shorthand(value) {
         return format!("http://localhost{value}");
     }
+    // A protocol-relative address (`//host/path`) takes `https` and keeps its authority
+    // (`policy.ts:86-95`); `https:////host` would name no host at all.
+    if value.starts_with("//") {
+        return format!("https:{value}");
+    }
     if has_scheme_slash_slash(value) || has_opaque_scheme(value) {
         return value.to_owned();
     }
@@ -285,6 +290,10 @@ pub fn searches(input: &str) -> bool {
         return false;
     }
     if !value.chars().any(char::is_whitespace) && has_opaque_scheme(value) {
+        return false;
+    }
+    // `//host` is an address, not a search (`address.ts:23-38`); the scheme is added on open.
+    if value.starts_with("//") {
         return false;
     }
     if let Some((scheme, rest)) = split_scheme_slash_slash(value) {
