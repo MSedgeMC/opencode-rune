@@ -41,22 +41,21 @@ pub const FOLD_TRAVEL_CAP: Knob = Knob::new("End sweep cap", 200.0, 2000.0, 1000
 
 pub const GROUP: Group = Group::new("Tool groups", "tool-groups", &[FOLD_SPEED, FOLD_FEATHER, FOLD_MOTION, FOLD_TRAVEL_CAP]).under("Timeline");
 
+const TAIL_FEATHER_SETTLE: f64 = 0.12;
+
 /// One disclosure the reader toggled.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Disclosure {
     /// `status: "open"`, touched.
     Open,
+    /// Post-settle top-feather ease-out (`ratio` `255 -> 0` over `0.12 s`) after `OpeningTail`.
+    SettlingTail { ratio: u8, until: f64 },
     /// A tall tool group rising open at the timeline's pinned end: only its trailing rows
-    /// (`items[skip..]`, roughly one viewport tall) mount while the row rises smoothly to the top
-    /// with the bottom pinned in place. At `until` on the app clock it settles to
-    /// [`Disclosure::Open`] and prepends the earlier rows offscreen above the sticky header with
-    /// zero movement on screen.
+    /// (`items[skip..]`) mount while rising, then prepend earlier rows above the sticky header.
     OpeningTail { until: f64, skip: usize },
     /// `status: "closed"`, touched: shut where its default shows it open.
     Shut,
-    /// A fold springing shut: what it showed stays mounted under the row's clip until `until`
-    /// on the app clock (preserving any staged `skip` so mid-open retargets never mount withheld
-    /// leading rows while closing), then it follows its default.
+    /// A fold springing shut: keeps what it showed mounted under the row's clip until `until`.
     Shutting { until: f64, default_open: bool, skip: usize },
 }
 
@@ -64,12 +63,12 @@ impl Disclosure {
     /// Whether this disclosure currently shows as open (including a staged pinned-end rise).
     #[inline]
     pub fn is_open(self) -> bool {
-        matches!(self, Disclosure::Open | Disclosure::OpeningTail { .. })
+        matches!(self, Disclosure::Open | Disclosure::SettlingTail { .. } | Disclosure::OpeningTail { .. })
     }
 
     fn due(self) -> Option<f64> {
         match self {
-            Disclosure::OpeningTail { until, .. } | Disclosure::Shutting { until, .. } => Some(until),
+            Disclosure::OpeningTail { until, .. } | Disclosure::SettlingTail { until, .. } | Disclosure::Shutting { until, .. } => Some(until),
             Disclosure::Open | Disclosure::Shut => None,
         }
     }
@@ -127,22 +126,13 @@ impl Disclosures {
     /// One transition of disclosure `key`.
     pub fn step(&mut self, key: &str, event: Event) -> Effects<Effect> {
         match event {
-            Event::Open => {
-                self.0.insert(key.to_owned(), Disclosure::Open);
-                Effects::none()
-            }
+            Event::Open => { self.0.insert(key.to_owned(), Disclosure::Open); Effects::none() }
             Event::OpenTail { until, skip } => {
                 self.0.insert(key.to_owned(), Disclosure::OpeningTail { until, skip });
                 Effects::one(Effect::WakeAt(until))
             }
-            Event::Shut { default_open: true } => {
-                self.0.insert(key.to_owned(), Disclosure::Shut);
-                Effects::none()
-            }
-            Event::Shut { default_open: false } | Event::Forget => {
-                self.0.remove(key);
-                Effects::none()
-            }
+            Event::Shut { default_open: true } => { self.0.insert(key.to_owned(), Disclosure::Shut); Effects::none() }
+            Event::Shut { default_open: false } | Event::Forget => { self.0.remove(key); Effects::none() }
             Event::Fold { until, default_open } => {
                 let skip = match self.0.get(key) {
                     Some(Disclosure::OpeningTail { skip, .. } | Disclosure::Shutting { skip, .. }) => *skip,
@@ -153,39 +143,42 @@ impl Disclosures {
             }
             Event::Tick { now } => {
                 let mut effects = Effects::none();
-                let settled_opens: Vec<(String, usize)> = self
-                    .0
-                    .iter()
-                    .filter_map(|(k, d)| match d {
-                        Disclosure::OpeningTail { until, skip } if *until <= now + 1e-9 => Some((k.clone(), *skip)),
-                        _ => None,
-                    })
-                    .collect();
-                for (k, skip) in settled_opens {
-                    self.0.insert(k.clone(), Disclosure::Open);
-                    if skip > 0 {
-                        effects.push(Effect::SettleTail(k));
+                let mut frame_wake: Option<f64> = None;
+                let keys: Vec<String> = self.0.keys().cloned().collect();
+                for k in keys {
+                    match self.0.get(&k).copied() {
+                        Some(Disclosure::OpeningTail { until, skip }) if until <= now + 1e-9 => {
+                            if skip > 0 {
+                                let end = now + TAIL_FEATHER_SETTLE;
+                                self.0.insert(k.clone(), Disclosure::SettlingTail { ratio: 255, until: end });
+                                frame_wake = Some(frame_wake.map_or(end, |w| w.min(end)).min(now + 1.0 / 120.0));
+                                effects.push(Effect::SettleTail(k));
+                            } else {
+                                self.0.insert(k, Disclosure::Open);
+                            }
+                        }
+                        Some(Disclosure::SettlingTail { until, .. }) => {
+                            if until <= now + 1e-9 {
+                                self.0.insert(k, Disclosure::Open);
+                            } else {
+                                let ratio = (((until - now) / TAIL_FEATHER_SETTLE).clamp(0.0, 1.0) * 255.0).round() as u8;
+                                if ratio == 0 {
+                                    self.0.insert(k, Disclosure::Open);
+                                } else {
+                                    self.0.insert(k, Disclosure::SettlingTail { ratio, until });
+                                    let next = (now + 1.0 / 120.0).min(until);
+                                    frame_wake = Some(frame_wake.map_or(next, |w| w.min(next)));
+                                }
+                            }
+                        }
+                        Some(Disclosure::Shutting { until, default_open, .. }) if until <= now + 1e-9 => {
+                            // A fold the reader shut follows its default again; default-open stays Shut.
+                            if default_open { self.0.insert(k, Disclosure::Shut); } else { self.0.remove(&k); }
+                        }
+                        _ => {}
                     }
                 }
-                // A fold the reader shut follows its default (shut) again; one that shut a
-                // disclosure showing open untouched stays the reader's shut, so it does not
-                // spring back open a fifth of a second later.
-                let landed: Vec<(String, bool)> = self
-                    .0
-                    .iter()
-                    .filter_map(|(k, d)| match d {
-                        Disclosure::Shutting { until, default_open, .. } if *until <= now + 1e-9 => Some((k.clone(), *default_open)),
-                        _ => None,
-                    })
-                    .collect();
-                for (k, default_open) in landed {
-                    if default_open {
-                        self.0.insert(k, Disclosure::Shut);
-                    } else {
-                        self.0.remove(&k);
-                    }
-                }
-                if let Some(due) = self.next_due() {
+                if let Some(due) = [frame_wake, self.next_due()].into_iter().flatten().reduce(f64::min) {
                     effects.push(Effect::WakeAt(due));
                 }
                 effects
@@ -193,14 +186,10 @@ impl Disclosures {
         }
     }
 
-    pub fn get(&self, key: &str) -> Option<Disclosure> {
-        self.0.get(key).copied()
-    }
+    pub fn get(&self, key: &str) -> Option<Disclosure> { self.0.get(key).copied() }
 
     /// Allocation-free lookup for a key formed by concatenating `prefix` and `suffix`.
-    pub fn get_prefixed(&self, prefix: &str, suffix: &str) -> Option<Disclosure> {
-        self.get_parts(prefix, suffix, "")
-    }
+    pub fn get_prefixed(&self, prefix: &str, suffix: &str) -> Option<Disclosure> { self.get_parts(prefix, suffix, "") }
 
     /// Allocation-free lookup for a key formed by concatenating `a`, `b`, and `c`.
     pub fn get_parts(&self, a: &str, b: &str, c: &str) -> Option<Disclosure> {
@@ -239,20 +228,31 @@ impl Disclosures {
         }
     }
 
-    /// True when no disclosures have been toggled in any state.
-    #[inline]
-    pub fn none_touched(&self) -> bool {
-        self.0.is_empty()
+    /// Quantized `0..=255` top-feather scale for `key` across `OpeningTail` and `SettlingTail`.
+    pub fn tail_feather_scale(&self, key: &str) -> u8 {
+        match self.get(key) {
+            Some(Disclosure::OpeningTail { skip: 1.., .. } | Disclosure::Shutting { skip: 1.., .. }) => 255,
+            Some(Disclosure::SettlingTail { ratio, .. }) => ratio,
+            _ => 0,
+        }
     }
 
-    /// Single-pass order-independent stamp of all touched disclosures (including staged `skip`).
+    /// True when no disclosures have been toggled in any state.
+    #[inline]
+    pub fn none_touched(&self) -> bool { self.0.is_empty() }
+
+    /// Single-pass order-independent stamp of all touched disclosures (including staged `skip` / `ratio`).
     pub(crate) fn all_stamp(&self) -> u64 {
         if self.0.is_empty() { return 0; }
         use std::hash::{DefaultHasher, Hash, Hasher};
         let sum = self.0.iter().fold(0u64, |acc, (k, d)| {
             let mut h = DefaultHasher::new();
-            let skip = match d { Disclosure::OpeningTail { skip, .. } | Disclosure::Shutting { skip, .. } => *skip, _ => 0 };
-            (k, std::mem::discriminant(d), skip).hash(&mut h);
+            let aux = match d {
+                Disclosure::OpeningTail { skip, .. } | Disclosure::Shutting { skip, .. } => (*skip, 255u8),
+                Disclosure::SettlingTail { ratio, .. } => (0, *ratio),
+                Disclosure::Open | Disclosure::Shut => (0, 0),
+            };
+            (k, std::mem::discriminant(d), aux).hash(&mut h);
             acc.wrapping_add(h.finish())
         });
         let mut h = DefaultHasher::new(); (self.0.len(), sum).hash(&mut h); h.finish()
@@ -276,14 +276,10 @@ impl Disclosures {
 
     /// True when any key starting with `a + b + c` is currently springing shut.
     pub fn any_shutting_parts(&self, a: &str, b: &str, c: &str) -> bool {
-        !self.0.is_empty()
-            && self.0.iter().any(|(key, state)| {
-                matches!(state, Disclosure::Shutting { .. })
-                    && key
-                        .strip_prefix(a)
-                        .and_then(|r| r.strip_prefix(b))
-                        .is_some_and(|r| r.starts_with(c))
-            })
+        !self.0.is_empty() && self.0.iter().any(|(key, state)| {
+            matches!(state, Disclosure::Shutting { .. })
+                && key.strip_prefix(a).and_then(|r| r.strip_prefix(b)).is_some_and(|r| r.starts_with(c))
+        })
     }
 
     /// Live progress (`0.0` open, `1.0` folded shut) and vertical expand travel offset tracks
@@ -396,10 +392,7 @@ impl Disclosures {
     pub fn clear(&mut self) {
         self.0.clear();
         let mut store = self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for entry in store.entries.values() {
-            entry.progress.snap(1.0);
-            entry.offset.snap([0.0, 0.0]);
-        }
+        for e in store.entries.values() { e.progress.snap(1.0); e.offset.snap([0.0, 0.0]); }
         store.entries.clear();
     }
 
@@ -703,6 +696,9 @@ pub fn press_fold<S: TimelineHost>(s: &mut S, tx: &mut Tx, key: &str, row: &str,
     let open = s.expanded().contains(key);
     if springing(s) && !(open && sweeps_end(s, row, hint)) {
         let opening = flip_fold(s, key);
+        if opening {
+            tx.color_motion(Spring::NONE);
+        }
         anchor(s, tx, opening, row, header);
         opening
     } else {
@@ -763,15 +759,15 @@ pub fn collapse_group<S: TimelineHost>(key: String) -> impl Fn(&mut S, &mut Tx) 
 /// Drops the bodies of folds that have finished shutting, settles staged tall-group opens once
 /// their trailing page finishes rising, and wakes for the next timer.
 pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
-    // Every poll comes here: the disclosures are written only when one finished shutting or rising.
-    let landed = s.expanded().0.values().any(|d| d.due().is_some_and(|until| until <= now + 1e-9));
+    // Every poll comes here: write disclosures only when one landed or eases its settle feather.
+    let settling = s.expanded().0.values().any(|d| matches!(d, Disclosure::SettlingTail { .. }));
+    let landed = settling || s.expanded().0.values().any(|d| d.due().is_some_and(|until| until <= now + 1e-9));
     if !landed {
-        if let Some(due) = s.expanded().next_due() {
-            tx.wake_at(due);
-        }
+        if let Some(due) = s.expanded().next_due() { tx.wake_at(due); }
         return false;
     }
-    let effects = s.expanded_mut().step("", Event::Tick { now });
+    let tick_now = if s.reduced_motion() && settling { now + TAIL_FEATHER_SETTLE } else { now };
+    let effects = s.expanded_mut().step("", Event::Tick { now: tick_now });
     let active = s.active_session_id().map(str::to_owned);
     let detached = active.as_deref().is_some_and(|id| !s.ends().at_end(id));
     for effect in effects {

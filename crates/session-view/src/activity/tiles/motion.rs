@@ -9,7 +9,7 @@ use super::{RX, SIZE, TileKind, TileOpts, TileRunning, TileState, TileStatus};
 use crate::palette::Pal;
 
 const PIP: f32 = 8.0;
-const PIP_CENTER: f32 = 20.0;
+const PIP_CENTER: f32 = 19.5;
 const HALO: f32 = 1.5;
 
 const SOFT_DOT: f32 = 5.0;

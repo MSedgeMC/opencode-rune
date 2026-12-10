@@ -467,7 +467,7 @@ fn render_car(
 /// self-verbed train cars gliding on one unified 0.30 s zero-bounce spring while `live`, and
 /// static `PaintKeep`-reusable text once the turn has settled.
 pub(super) fn activity_words<S: TimelineHost>(s: &S, p: &Pal, session: &str, key: &str, a: &activity::Activity, live: bool) -> El {
-    let animate = live && s.smooth_timeline();
+    let animate = live && s.smooth_timeline() && !s.reduced_motion();
     let seen_before = animate && SEEN_GROUPS.with_borrow_mut(|cache| cache.get_or_insert_with(seen_group_key(key), || ()).1);
 
     // Keep the single-line train-car strip bounded inside the trigger before the disclosure
@@ -600,7 +600,7 @@ pub fn label(steps: &[Step]) -> Label {
 
 /// "Used 2 Thoughts", "1 Notice", or "Updates" (`UsedTitle`).
 pub(super) fn used_words<S: TimelineHost>(s: &S, p: &Pal, key: &str, l: &Label, live: bool) -> El {
-    let animate = live && s.smooth_timeline();
+    let animate = live && s.smooth_timeline() && !s.reduced_motion();
     let words = |key: &'static str, words: &str| (!words.is_empty()).then(|| text(words.to_owned()).key(key).font(UI).color(p.muted));
     let count = |n: usize| {
         let count_key = format!("odo-{key}-count");

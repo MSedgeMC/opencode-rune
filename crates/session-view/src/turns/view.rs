@@ -115,7 +115,7 @@ pub fn group<S: TimelineHost>(
             let (hint, rows) = group_size_hint(steps);
             crate::disclosure::toggle_group_rows::<S>(key.to_owned(), hint, rows)
         });
-    if live && s.smooth_timeline() {
+    if live && s.smooth_timeline() && !s.reduced_motion() {
         trigger = trigger.animate_layout().animated_changes().motion(opencode_ui::roll::SLIDE);
     }
     // A card of files or an expanded thought in the group holds headers that stick under this one
@@ -151,8 +151,13 @@ pub fn group<S: TimelineHost>(
         // in the middle slides the ones under it rather than moving them at once (t1484).
         // They're virtual rows: an open group of a thousand calls builds the ones in view, each
         // found again from the transcript by its place (`Loc`), never the whole turn's fold.
-        let fold = crate::disclosure::fold(s.knobs());
-        let edge = rune::StreamEdge { word_fade: 0.0, ..rune::edge::FEATHER };
+        let springing = crate::disclosure::springing(s);
+        let fold = if springing { crate::disclosure::fold(s.knobs()) } else { rune::Spring::NONE };
+        let edge = if springing {
+            rune::StreamEdge { word_fade: 0.0, ..rune::edge::FEATHER }
+        } else {
+            rune::StreamEdge { word_fade: 0.0, mask_max: 0.0, ..rune::edge::FEATHER }
+        };
         let all_items = plan(steps);
         let tail_skip = s.expanded().opening_tail_skip(key);
         let skip = tail_skip.map_or(0, |n| n.min(all_items.len().saturating_sub(1)));
@@ -234,8 +239,12 @@ pub fn group<S: TimelineHost>(
                 // The gap is the row's own, so the list holds rows alone. Each step is the
                 // innermost owner of the row it opens, so it feathers its own moving edge, and
                 // one folding shut clips at once so its own height drop springs it.
-                let feather = s.knobs().get(&crate::disclosure::FOLD_FEATHER);
-                let row = col().w_full().pt(row_gaps[j]).child(built).fold_glide(crate::disclosure::fold(s.knobs())).fold_feather(feather);
+                let (step_fold, step_feather) = if crate::disclosure::springing(s) {
+                    (crate::disclosure::fold(s.knobs()), s.knobs().get(&crate::disclosure::FOLD_FEATHER))
+                } else {
+                    (rune::Spring::NONE, 0.0)
+                };
+                let row = col().w_full().pt(row_gaps[j]).child(built).fold_glide(step_fold).fold_feather(step_feather);
                 if closing { row.clip_soft(0.0) } else { row }
             })
             .virtual_rows_version(version)
@@ -259,10 +268,12 @@ pub fn group<S: TimelineHost>(
         // Shutting, the steps stay laid out below a row that is only the header, and the row's
         // clip folds them away as its height springs down to it. Keeping `steps-box -> tail-clip ->
         // steps` identical across every phase avoids remounting virtual rows on mid-rise retargets.
-        let feather = s.knobs().get(&crate::disclosure::FOLD_FEATHER);
+        let feather = if springing { s.knobs().get(&crate::disclosure::FOLD_FEATHER) } else { 0.0 };
+        let settle_feather = feather * (f32::from(s.expanded().tail_feather_scale(key)) / 255.0);
         let clip = col().key("tail-clip").w_full().transition(rune::Transition::none());
         let clip = match (open, rising_tail) {
             (true, true) => clip.clip_fade_linear(0.0, feather, 0.0, 0.0),
+            (true, false) if settle_feather > 0.0 => clip.clip_fade_linear(0.0, settle_feather, 0.0, 0.0),
             (true, false) | (false, false) => clip,
             (false, true) => clip
                 .pin(Some(0.0), Some(0.0), Some(0.0), None)

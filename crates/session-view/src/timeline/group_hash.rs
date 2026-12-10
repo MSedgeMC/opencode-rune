@@ -695,19 +695,27 @@ pub(super) fn subagent_row_stamp<S: TimelineHost>(s: &S, session: &str, step: &S
             crate::subagent_card::State::Done => 2,
             crate::subagent_card::State::Failed => 3,
             crate::subagent_card::State::Steered => 4,
-        } | (u8::from(run.result.is_some() || !run.steps.is_empty()) << 4);
+        } | (u8::from(run.result.is_some()) << 4);
         let live = event
             .as_ref()
             .is_some_and(|e| crate::activity::event_row::subagent_timer_live(e, run.state, waiting));
         let ms = crate::activity::tiles::stamp_ms(s.knobs(), run.ms, live);
         (resolved, can_open, Some((tag, ms, waiting)))
     } else {
-        let ms = resolved
+        let run = resolved
             .as_deref()
-            .map(|c| s.subagent_run(session, "", Some(c), &ToolStatus::Completed))
-            .filter(|run| run.state != crate::subagent_card::State::Running)
-            .and_then(|run| run.ms);
-        (resolved, can_open, Some((0, ms, false)))
+            .map(|c| s.subagent_run(session, "", Some(c), &ToolStatus::Completed));
+        let waiting = resolved.as_deref().is_some_and(|c| s.subagent_waiting(c));
+        let running = run.as_ref().is_some_and(|r| r.state == crate::subagent_card::State::Running);
+        let tag = match run.as_ref().map(|r| r.state) {
+            Some(crate::subagent_card::State::Running) => 1,
+            Some(crate::subagent_card::State::Done) => 2,
+            Some(crate::subagent_card::State::Failed) => 3,
+            Some(crate::subagent_card::State::Steered) => 4,
+            None => 0,
+        };
+        let ms = crate::activity::tiles::stamp_ms(s.knobs(), run.and_then(|r| r.ms), running || waiting);
+        (resolved, can_open, Some((tag, ms, waiting)))
     }
 }
 

@@ -12,6 +12,8 @@ use rune::{El, Image, Live, Spring, SpringPair, SurfaceFit, Transition, col, el,
 
 /// The width the block's row heights are drawn for; a wider block scales them up to `MAX_ROW`.
 pub const BASE: f32 = 360.0;
+/// Minimum narrow-pane block width so narrow split panes fit cleanly without horizontal overflow.
+const MIN_BLOCK_W: f32 = 180.0;
 /// The tallest a row grows in a wide column, so a pair doesn't fill the window.
 const MAX_ROW: f32 = 420.0;
 pub const GAP: f32 = 4.0;
@@ -144,7 +146,7 @@ pub(crate) fn bind_block(
     animate: bool,
 ) -> El {
     let count = ready.len();
-    let col_w = col_w.max(BASE);
+    let col_w = col_w.max(MIN_BLOCK_W);
     let base = col().key(gallery_key.to_owned()).gap(GAP).w(bw).clip_soft(0.0);
     if !animate {
         CACHE.with_borrow_mut(|c| {
@@ -367,7 +369,7 @@ pub(crate) fn bind_tile(
 pub fn layout_rows(sizes: &[(f32, f32)], width: f32) -> ((f32, f32), Vec<RowLayout>) {
     let aspect = |&(w, h): &(f32, f32)| (w / h.max(1.0)).clamp(0.4, 2.5);
     let aspects: Vec<f32> = sizes.iter().map(aspect).collect();
-    let b = Block { width: width.max(BASE) };
+    let b = Block { width: width.max(MIN_BLOCK_W) };
     match sizes {
         [] => ((0.0, 0.0), Vec::new()),
         [(w, h)] => ((*w, *h), vec![RowLayout { start: 0, height: *h, widths: vec![*w] }]),
@@ -403,7 +405,7 @@ pub fn tiles(sizes: &[(f32, f32)], width: f32) -> ((f32, f32), Vec<Tile>) {
     (size, out)
 }
 
-/// The block, never narrower than `BASE`.
+/// The block, bounded down to `MIN_BLOCK_W` for narrow split panes.
 struct Block {
     width: f32,
 }
@@ -416,25 +418,40 @@ impl Block {
 
     /// One append-only row of `1..=3` tiles: a lone trailing tile keeps its natural aspect inside
     /// a balanced slot so it neither stretches across the full column nor jumps height when a
-    /// second and third tile join its row; 2- and 3-tile rows justify cleanly across `self.width`.
+    /// second and third tile join its row; 2- and 3-tile rows justify cleanly across `self.width`,
+    /// distributing rounding remainder evenly across the largest fractional shares.
     fn row_widths(&self, aspects: &[f32]) -> (f32, Vec<f32>) {
         if let [a] = *aspects {
             let h = self.h(170.0).round();
-            let min_w = ((self.width - 2.0 * GAP) / 3.0).max(96.0);
-            let max_w = (self.width * 0.60).max(min_w);
+            let min_w = ((self.width - 2.0 * GAP) / 3.0).max(self.width.min(96.0));
+            let max_w = (self.width * 0.60).max(min_w).min(self.width);
             let w = (h * a).clamp(min_w, max_w).round();
             return (h, vec![w]);
         }
-        let room = self.width - GAP * (aspects.len() - 1) as f32;
-        let sum: f32 = aspects.iter().sum();
-        let ceiling = self.h(if aspects.len() == 2 { 200.0 } else { 170.0 });
+        let n = aspects.len();
+        let room = (self.width - GAP * (n - 1) as f32).max(0.0);
+        let sum = aspects.iter().sum::<f32>().max(1e-4);
+        let ceiling = self.h(if n == 2 { 200.0 } else { 170.0 });
         let h = (room / sum).clamp(self.h(96.0), ceiling).round();
-        let mut widths = Vec::with_capacity(aspects.len());
-        let mut x = 0.0;
-        for (i, a) in aspects.iter().enumerate() {
-            let w = if i + 1 == aspects.len() { self.width - x } else { (room * a / sum).round() };
-            widths.push(w);
-            x += w + GAP;
+        let mut widths = Vec::with_capacity(n);
+        let mut order: Vec<(usize, f32)> = Vec::with_capacity(n);
+        let mut used = 0.0;
+        for (i, &a) in aspects.iter().enumerate() {
+            let exact = room * a / sum;
+            let base = exact.floor();
+            used += base;
+            widths.push(base);
+            order.push((i, exact - base));
+        }
+        order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut rem = (room - used).max(0.0);
+        for (idx, _) in order {
+            if rem <= 1e-4 {
+                break;
+            }
+            let add = rem.min(1.0);
+            widths[idx] += add;
+            rem -= add;
         }
         (h, widths)
     }

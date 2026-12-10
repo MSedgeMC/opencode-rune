@@ -194,10 +194,10 @@ pub fn grouped_view<S: TimelineHost>(
     }
     // The trigger is the row's own `trigger`, which a fold holds in place (`disclosure::toggle_group`).
     let c = col().w_full().child(trigger);
-    // Shutting, the list stays mounted under the row's clip while its height falls; its wrapper
-    // is there open and shut alike, so the list never remounts on the way out.
-    let shutting = crate::disclosure::is_shutting(s, key);
-    if items.is_empty() || (!open && !shutting) {
+    // Shutting, the list stays mounted under the row's clip while its height falls; keep `body_slot`
+    // mounted through `is_shutting` independent of `items.is_empty()` so mid-close flips never drop it.
+    let shutting = !open && crate::disclosure::is_shutting(s, key);
+    if !(open && !items.is_empty()) && !shutting {
         return c;
     }
     // Rows 28 tall around a 16 pt line, 4 apart: 16 from text to text (`--timeline-gap-s`).
@@ -485,8 +485,8 @@ fn view_tiles<S: TimelineHost>(
             .on_press(press)
     };
     let c = col().w_full().child(trigger);
-    let shutting = crate::disclosure::is_shutting(s, key);
-    if items.is_empty() || (!open && !shutting) {
+    let shutting = !open && crate::disclosure::is_shutting(s, key);
+    if !(open && !items.is_empty()) && !shutting {
         return c;
     }
     let mut list = col().key("items").w_full().gap(ROW_GAP);
@@ -605,8 +605,7 @@ fn subagent_tile<S: TimelineHost>(
         let settled = matches!(e.verb, Verb::Ran | Verb::Finished)
             || run.state == crate::subagent_card::State::Steered
             || run.ms.is_some()
-            || run.result.is_some()
-            || !run.steps.is_empty();
+            || run.result.is_some();
         let stage = if waiting {
             SubagentStage::Waiting
         } else if failed {
@@ -624,22 +623,35 @@ fn subagent_tile<S: TimelineHost>(
         };
         (stage, run.ms.filter(|&ms| ms >= 0).map(|ms| (ms, running || waiting)))
     } else {
-        let stage = if e.failed {
+        let run = resolved
+            .as_deref()
+            .map(|c| s.subagent_run(session, "", Some(c), &opencode_kit::model::ToolStatus::Completed));
+        let child_waiting = resolved.as_deref().is_some_and(|c| s.subagent_waiting(c));
+        let running = run.as_ref().is_some_and(|r| r.state == crate::subagent_card::State::Running);
+        let waiting = child_waiting && !e.failed && !matches!(e.verb, Verb::Stopped | Verb::Finished);
+        let failed = e.verb != Verb::Stopped
+            && (e.failed || run.as_ref().is_some_and(|r| r.state == crate::subagent_card::State::Failed));
+        let settled = matches!(e.verb, Verb::Ran | Verb::Finished)
+            || run.as_ref().is_some_and(|r| r.ms.is_some() || r.result.is_some());
+        let stage = if waiting {
+            SubagentStage::Waiting
+        } else if failed {
             SubagentStage::Failed
+        } else if running {
+            if e.verb == Verb::Updated { SubagentStage::RunningUpdated } else { SubagentStage::Running }
         } else if e.verb == Verb::Stopped {
             SubagentStage::Stopped
         } else if e.verb == Verb::Updated {
             SubagentStage::Updated
-        } else {
+        } else if settled {
             SubagentStage::Done
+        } else {
+            SubagentStage::Started
         };
-        let time = resolved
-            .as_deref()
-            .map(|c| s.subagent_run(session, "", Some(c), &opencode_kit::model::ToolStatus::Completed))
-            .filter(|run| run.state != crate::subagent_card::State::Running)
-            .and_then(|run| run.ms)
-            .filter(|&ms| ms > 0)
-            .map(|ms| (ms, false));
+        let time = run
+            .and_then(|r| r.ms)
+            .filter(|&ms| if running || waiting { ms >= 0 } else { ms > 0 })
+            .map(|ms| (ms, running || waiting));
         (stage, time)
     };
     let opts = TileOpts::from_knobs(s.knobs(), stagger, s.reduced_motion());
@@ -672,12 +684,9 @@ fn subagent_tile<S: TimelineHost>(
     if animate {
         left = left.animate_layout().animated_changes().motion(SLIDE).frame_motion(rune::Anim::INSTANT);
     }
-    let odo_key = match (call, raw_time) {
-        (Some((id, _)), Some(_)) if opts.timer == SubagentTimer::Rolling && !opts.reduced_motion => {
-            Some(format!("tile-time-{session}-{id}"))
-        }
-        _ => None,
-    };
+    let odo_key = raw_time
+        .filter(|_| opts.timer == SubagentTimer::Rolling && !opts.reduced_motion)
+        .map(|_| format!("tile-time-{session}-{slot_id}"));
     let time = raw_time.map(|(ms, running)| TimeSpec {
         key: odo_key.as_deref(),
         ms,

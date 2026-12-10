@@ -260,17 +260,18 @@ impl RowSpec {
                                 let tile_ver = (!group.is_empty() && disclosure.contains(":events:"))
                                     .then(|| group_hash::events_tile_stamp(s, group, &t.messages[*start..range.end], script_diffs))
                                     .flatten();
+                                let tail_feather = s.expanded().tail_feather_scale(&disclosure);
                                 let ver = (
                                     turn_cx,
                                     slice_hash,
                                     (open || shutting).then_some((*start, range.end)),
                                     (group.is_empty().then_some(block), group.as_ref()),
-                                    ([live, open, shutting, after], s.expanded().opening_tail_skip(&disclosure)),
+                                    ([live, open, shutting, after], s.expanded().opening_tail_skip(&disclosure), tail_feather),
                                     [pt.to_bits(), fade.to_bits()],
                                     (open_aux, tile_ver),
                                 );
                                 let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_GROUP, ver);
-                                if let Some(w) = cache && !live && !group.is_empty() && !(ctx.tiles() && disclosure.contains(":events:")) {
+                                if let Some(w) = cache && !live && tail_feather == 0 && !group.is_empty() && !(ctx.tiles() && disclosure.contains(":events:")) {
                                     let ids = cached_steps.as_deref().map_or_else(|| Box::new([]) as Box<[Box<str>]>, stamp_cache::collect_action_ids);
                                     let shell_ver = (open || shutting).then(|| s.shell_output_version());
                                     stamp_cache::store(s, t, self, proj, ctx, w, ver_hash, range.end, group_has_math, false, shell_ver, ids);

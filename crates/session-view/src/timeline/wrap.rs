@@ -284,7 +284,7 @@ impl RowSpec {
             // clears the footer band before "Pending" eases in, keeps opacity at 1.0 while mounted
             // across subsequent steers, and fades smoothly out on delivery unmount.
             let row = row.fold_glide(opencode_ui::roll::SLIDE).fold_feather(12.0);
-            if s.smooth_timeline() && !s.reduced_motion() {
+            if !s.reduced_motion() {
                 let mut tr = rune::Transition::opacity()
                     .springs(rune::SpringPair::new(opencode_ui::roll::SLIDE, rune::Spring::new(0.16, 0.0)));
                 tr.insertion.opacity_window = (0.45, 1.0);

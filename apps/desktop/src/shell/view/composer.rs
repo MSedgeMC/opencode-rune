@@ -244,11 +244,16 @@ impl ComposerHost for App {
         let Some(label) = labels.get(key) else { return };
         let range = crate::mentions::query(self)
             .and_then(|q| crate::mentions::active_mention_range(&self.composer, &q));
+        let was_open = self.kernel.slots.get(&crate::suggestions::SUGGEST).state.is_open();
         crate::mentions::insert_attachment_mention(&mut self.composer, key, label, range);
         self.suggest(crate::suggestions::machine::Event::Close, tx);
         self.suggest_edited();
         self.composer.focused = true;
-        tx.instant();
+        if was_open {
+            tx.instant();
+        } else {
+            tx.follow_edge();
+        }
     }
     fn composer_stop(&mut self, tx: &mut Tx) {
         crate::stop::press(self, tx);
@@ -461,6 +466,7 @@ impl ComposerHost for App {
         crate::plugin_host::services::composer_state::on_composer_edit(self);
         crate::tab_hints::cancel(self, tx);
         if self.composer_typed() {
+            self.suggest_input(tx);
             // The + button and the pickers fade out over 200 ms (`editor.tsx:178-182`).
             tx.animated();
             return;

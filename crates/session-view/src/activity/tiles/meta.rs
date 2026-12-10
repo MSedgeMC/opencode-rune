@@ -119,12 +119,8 @@ pub fn present_script(
     present_subagent(p, stage, status, "")
 }
 
-fn format_duration(ms: i64, running: bool) -> String {
-    let ms = ms.max(0);
-    if !running && (100..10_000).contains(&ms) && (ms / 100) % 10 != 0 {
-        return format!("{:.1}s", ms as f64 / 1000.0);
-    }
-    subagent_card::elapsed(ms)
+fn format_duration(ms: i64) -> String {
+    subagent_card::elapsed(ms.max(0))
 }
 
 fn format_coarse(ms: i64) -> String {
@@ -150,11 +146,11 @@ pub struct TimeSpec<'a> {
 /// Tabular duration slot that hugs its natural width so `Explore · 1s` keeps symmetric spacing
 /// around `·`, while the outer `right` container smoothly glides on `SLIDE` across digit jumps.
 pub fn time_slot(p: &Pal, spec: TimeSpec<'_>) -> El {
-    let coarse = spec.running && spec.mode == SubagentTimer::Coarse;
+    let coarse = spec.mode == SubagentTimer::Coarse;
     let label = if coarse {
         format_coarse(spec.ms)
     } else {
-        format_duration(spec.ms, spec.running)
+        format_duration(spec.ms)
     };
     let animate = !spec.reduced_motion;
     let body = if !coarse
@@ -162,7 +158,7 @@ pub fn time_slot(p: &Pal, spec: TimeSpec<'_>) -> El {
         && animate
         && let Some(key) = spec.key
     {
-        let secs = spec.ms.max(0) as f64 / 1000.0;
+        let secs = (spec.ms.max(0) / 1000) as f64;
         crate::odometer::odometer_end(key, label, secs, TIME_FONT, p.faint)
     } else {
         text(label).key("time").font(TIME_FONT).color(p.faint)

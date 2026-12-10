@@ -182,9 +182,9 @@ pub fn knobs_stamp(knobs: &Knobs) -> u16 {
 
 /// Quantizes `ms` for `subagent_row_stamp` so `Coarse` mode skips wasted 1 Hz row rebuilds.
 /// Returns `None` when `ms < 0` so clock-skewed rows rebuild once elapsed time reaches zero.
-pub fn stamp_ms(knobs: &Knobs, ms: Option<i64>, running: bool) -> Option<i64> {
+pub fn stamp_ms(knobs: &Knobs, ms: Option<i64>, _running: bool) -> Option<i64> {
     let ms = ms.filter(|&ms| ms >= 0)?;
-    if running && timer_of(knobs) == SubagentTimer::Coarse {
+    if timer_of(knobs) == SubagentTimer::Coarse {
         let bucket = if ms < 60_000 { 10_000 } else { 60_000 };
         Some((ms / bucket) * bucket)
     } else {
